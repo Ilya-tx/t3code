@@ -344,6 +344,7 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+import { ReadAloudThreadWatch } from "./chat/ReadAloudToggle";
 import { silenceReadAloud } from "../readAloud/readAloud";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
@@ -3784,6 +3785,15 @@ export default function ChatView(props: ChatViewProps) {
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
             />
+            {/* Not in the composer, which hides its button on a collapsed phone layout. A view
+                without a composer has no way to turn the voice off, so it stays quiet. */}
+            {composerMounted ? (
+              <ReadAloudThreadWatch
+                environmentId={activeThread.environmentId}
+                threadId={activeThread.id}
+                isServerThread={isServerThread}
+              />
+            ) : null}
           </header>
         )}
 

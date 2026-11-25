@@ -2,20 +2,21 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
-import { Volume2Icon, VolumeXIcon } from "lucide-react";
 import { useEffect } from "react";
 
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import {
   readAloudProblemAtom,
+  readAloudSpeakingAtom,
   startReadAloud,
   watchReadAloudThread,
 } from "../../readAloud/readAloud";
+import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { Toggle } from "../ui/toggle";
+import { LiveVoiceIcon } from "./LiveVoiceIcon";
 
-/** The speaker button in the chat header. While on, it also speaks the thread it sits above. */
-export function ReadAloudToggle({
+/** While read aloud is on, speaks the thread this is mounted for. Renders nothing. */
+export function ReadAloudThreadWatch({
   environmentId,
   threadId,
   isServerThread,
@@ -24,35 +25,53 @@ export function ReadAloudToggle({
   threadId: ThreadId;
   isServerThread: boolean;
 }) {
-  const gt = useGT();
   const enabled = useClientSettings((settings) => settings.readAloudEnabled);
-  const problem = useAtomValue(readAloudProblemAtom);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes the audio player to the open thread's updates and releases it
   useEffect(() => {
     if (!enabled) return;
     return watchReadAloudThread(scopeThreadRef(environmentId, threadId), isServerThread);
   }, [enabled, environmentId, threadId, isServerThread]);
-  const label =
-    problem === "missing-key"
-      ? gt("No ElevenLabs key found")
-      : enabled
-        ? gt("Stop reading replies aloud")
-        : gt("Read replies aloud");
+  return null;
+}
+
+/** The live voice button beside the composer's microphone. */
+export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const enabled = useClientSettings((settings) => settings.readAloudEnabled);
+  const problem = useAtomValue(readAloudProblemAtom);
+  const speaking = useAtomValue(readAloudSpeakingAtom);
+  const label = gt("Live voice: read replies aloud");
   return (
-    <SharedTooltipTrigger render={<span className="flex shrink-0" />} label={label} side="bottom">
-      <Toggle
-        className="shrink-0 [-webkit-app-region:no-drag]"
-        pressed={enabled}
-        onPressedChange={(pressed) => {
-          if (pressed) void startReadAloud(environmentId);
-          else void updateClientSettings({ readAloudEnabled: false });
-        }}
-        aria-label={gt("Read replies aloud")}
-        variant="ghost"
-        size="sm"
-      >
-        {enabled ? <Volume2Icon className="size-4" /> : <VolumeXIcon className="size-4" />}
-      </Toggle>
-    </SharedTooltipTrigger>
+    <SharedTooltipTrigger
+      render={
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          aria-label={label}
+          aria-pressed={enabled}
+          data-pressed={enabled ? "" : undefined}
+          // Like the microphone, a press leaves the caret in the editor.
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => {
+            if (enabled) void updateClientSettings({ readAloudEnabled: false });
+            else void startReadAloud(environmentId);
+          }}
+          className="shrink-0"
+        >
+          <LiveVoiceIcon
+            className={enabled ? "text-primary" : undefined}
+            speaking={enabled && speaking}
+          />
+        </Button>
+      }
+      label={
+        problem === "missing-key"
+          ? gt("No ElevenLabs key found")
+          : enabled
+            ? label
+            : gt("Live voice: read replies aloud (off)")
+      }
+    />
   );
 }

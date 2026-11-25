@@ -25,6 +25,12 @@ export const readAloudProblemAtom = Atom.make<"missing-key" | null>(null).pipe(
   Atom.withLabel("read-aloud-problem"),
 );
 
+/** True while a reply is audible; the toggle animates its icon. */
+export const readAloudSpeakingAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("read-aloud-speaking"),
+);
+
 interface Watch {
   readonly key: string;
   readonly environmentId: EnvironmentId;
@@ -48,7 +54,9 @@ function voiceConnection(threadEnvironmentId: EnvironmentId) {
   return prepared;
 }
 
-const player = createAudioPlayer();
+const player = createAudioPlayer((speaking) =>
+  appAtomRegistry.set(readAloudSpeakingAtom, speaking),
+);
 const queue = createSpeechQueue({
   player,
   synthesize: async (text, signal) => {

@@ -37,11 +37,12 @@ In **Settings → Voice → Transcription**, filter by language, download a mode
 
 ## Read replies aloud
 
-On web and desktop, the speaker button above a chat reads new replies aloud
-while they are written. It is off until you turn it on, and each device
-remembers its choice. Code, links, and tool activity are not read. Sending a
-message, stopping the reply, or opening another thread silences it. A long reply
-stops being read after about 3,000 characters.
+On web and desktop, the live voice button beside the composer microphone reads
+new replies aloud while they are written. It is off until you turn it on, and
+each device remembers its choice. Code, links, and tool activity are not read,
+and neither are replies in a side chat. Sending a message, stopping the reply,
+or opening another thread silences it. A long reply stops being read after about
+3,000 characters.
 
 Speech comes from ElevenLabs, which receives the text being read and bills your
 account for it. Add your API key on the computer that runs T3 Code. On a Mac,

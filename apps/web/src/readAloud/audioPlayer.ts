@@ -1,14 +1,19 @@
 import type { SpeechPlayer } from "./speechQueue";
 
 /** Plays clips back to back on one Web Audio timeline, asleep while there is nothing to say. */
-export function createAudioPlayer() {
+export function createAudioPlayer(onSpeakingChange: (speaking: boolean) => void = () => {}) {
   let context: AudioContext | null = null;
   let nextStart = 0;
   // Clips still decoding; the context must not fall asleep under them.
   let pending = 0;
   const sources = new Set<AudioBufferSourceNode>();
+  // A clip scheduled before the browser allows sound is not audible yet.
+  const report = () => onSpeakingChange(sources.size > 0 && context?.state === "running");
   const wake = () => {
-    context ??= new AudioContext();
+    if (context === null) {
+      context = new AudioContext();
+      context.onstatechange = report;
+    }
     // Not awaited: before any user gesture a browser leaves this promise pending.
     if (context.state !== "running") void context.resume();
     return context;
@@ -34,6 +39,7 @@ export function createAudioPlayer() {
       source.onended = () => {
         source.disconnect();
         sources.delete(source);
+        report();
         if (sources.size === 0 && pending === 0) void output.suspend();
         resolve();
       };
@@ -42,6 +48,7 @@ export function createAudioPlayer() {
     sources.add(source);
     source.start(start);
     nextStart = start + buffer.duration;
+    report();
     return { ended };
   };
 
@@ -55,6 +62,7 @@ export function createAudioPlayer() {
       }
       sources.clear();
       nextStart = 0;
+      report();
       if (context?.state === "running") void context.suspend();
     },
     /** Call from a click or key press, which some browsers require before any sound. */

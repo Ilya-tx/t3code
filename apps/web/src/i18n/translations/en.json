@@ -36694,6 +36694,6 @@
   "a3ceaa562c14a0a0": "ElevenLabs is limiting requests. Try again shortly.",
   "0a728c38878c4a4f": "ElevenLabs could not make the audio.",
   "6cc368fe45c78007": "Could not read the reply aloud",
-  "2ba7719a628c9941": "Stop reading replies aloud",
-  "55d02091ec0c1637": "Read replies aloud"
+  "b9c44d0f70a80df5": "Live voice: read replies aloud",
+  "bf92fcd86f0a1129": "Live voice: read replies aloud (off)"
 }

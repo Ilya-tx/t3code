@@ -2,6 +2,7 @@ import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ThreadId } from "@t3tools/contr
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
+import { cdp } from "vite-plus/test/browser";
 
 const fake = vi.hoisted(() => ({
   available: true,
@@ -64,18 +65,25 @@ vi.mock(import("@t3tools/client-runtime/voice-input"), async (importOriginal) =>
 
 import { render } from "../../../test/render";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import stylesheet from "../../index.css?inline";
 import { createAudioPlayer } from "../../readAloud/audioPlayer";
 import { silenceReadAloud } from "../../readAloud/readAloud";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { toastManager } from "../ui/toast";
-import { ReadAloudToggle } from "./ReadAloudToggle";
+import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
 
-const toggle = (threadId: string) => (
-  <ReadAloudToggle
-    environmentId={EnvironmentId.make("environment")}
-    threadId={ThreadId.make(threadId)}
-    isServerThread
-  />
+const LABEL = "Live voice: read replies aloud";
+
+/** The composer's button beside the watch the chat view keeps on its thread. */
+const toggle = (threadId: string, isServerThread = true) => (
+  <AppAtomRegistryProvider>
+    <ReadAloudThreadWatch
+      environmentId={EnvironmentId.make("environment")}
+      threadId={ThreadId.make(threadId)}
+      isServerThread={isServerThread}
+    />
+    <ReadAloudToggle environmentId={EnvironmentId.make("environment")} />
+  </AppAtomRegistryProvider>
 );
 
 function receive(threadId: string, text: string, streaming = true) {
@@ -127,7 +135,7 @@ it("is off until clicked, then plays a streaming reply in order without overlap"
   });
   emptyThread("first");
   await using screen = await render(toggle("first"));
-  const button = screen.getByRole("button", { name: "Read replies aloud" });
+  const button = screen.getByRole("button", { name: LABEL });
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "true");
@@ -151,7 +159,7 @@ it("stays off and says why when there is no key", async () => {
   using add = vi.spyOn(toastManager, "add");
   emptyThread("keyless");
   await using screen = await render(toggle("keyless"));
-  const button = screen.getByRole("button", { name: "Read replies aloud" });
+  const button = screen.getByRole("button", { name: LABEL });
   await button.click();
   await expect
     .poll(() => add.mock.calls.map(([toast]) => toast.title))
@@ -168,7 +176,7 @@ it("cuts the playing clip on a thread switch and when the user interrupts", asyn
   emptyThread("left");
   emptyThread("right");
   await using screen = await render(toggle("left"));
-  await screen.getByRole("button", { name: "Read replies aloud" }).click();
+  await screen.getByRole("button", { name: LABEL }).click();
 
   receive("left", "From the left. ");
   expect(fake.spoken).toEqual(["From the left."]);
@@ -190,18 +198,45 @@ it("cuts the playing clip on a thread switch and when the user interrupts", asyn
 it("speaks a new thread's first reply while the draft turns into a saved thread", async () => {
   reset();
   emptyThread("draft");
-  const header = (isServerThread: boolean) => (
-    <ReadAloudToggle
-      environmentId={EnvironmentId.make("environment")}
-      threadId={ThreadId.make("draft")}
-      isServerThread={isServerThread}
-    />
-  );
-  await using screen = await render(header(false));
-  await screen.getByRole("button", { name: "Read replies aloud" }).click();
+  await using screen = await render(toggle("draft", false));
+  await screen.getByRole("button", { name: LABEL }).click();
   receive("draft", "First words. ");
-  await screen.rerender(header(true));
+  await screen.rerender(toggle("draft"));
   await expect.poll(() => fake.spoken).toEqual(["First words."]);
+});
+
+it("pulses the bars only while a reply is audible, and not with reduced motion", async () => {
+  reset({ seconds: 30 });
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  emptyThread("pulse");
+  await using screen = await render(toggle("pulse"));
+  const button = screen.getByRole("button", { name: LABEL });
+  const bars = () =>
+    [...button.element().querySelectorAll("line")].map((bar) => {
+      const { animationName, animationDelay } = getComputedStyle(bar);
+      return `${animationName} ${animationDelay}`;
+    });
+  const still = ["none 0s", "none 0s", "none 0s"];
+  await button.click();
+  expect(bars()).toEqual(still);
+
+  receive("pulse", "Something long to say. ");
+  await expect.poll(bars).toEqual(["live-voice 0s", "live-voice 0.15s", "live-voice 0.3s"]);
+  {
+    const motion = (value: string) =>
+      cdp().send("Emulation.setEmulatedMedia", {
+        features: [{ name: "prefers-reduced-motion", value }],
+      });
+    await motion("reduce");
+    await using _motion = { [Symbol.asyncDispose]: async () => void (await motion("")) };
+    expect(bars().map((bar) => bar.split(" ")[0])).toEqual(["none", "none", "none"]);
+  }
+
+  silenceReadAloud();
+  await expect.poll(bars).toEqual(still);
 });
 
 it("still plays a clip scheduled right after a stop", async () => {
