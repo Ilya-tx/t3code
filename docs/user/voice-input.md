@@ -34,3 +34,24 @@ In **Settings → Voice → Transcription**, filter by language, download a mode
 - **Microphone priority**: Rank built-in, wired, Bluetooth, and CarPlay (iOS) devices in **Settings → Voice**—T3 Code uses the first connected device in the list.
 - **Test**: Use **Test microphone** (local 10-second loopback, no transcription) to verify input, and **Test model** to preview raw transcription without cleanup.
 - Browser recording requires **HTTPS** or `localhost`—for plain-HTTP remote servers, use the desktop app.
+
+## Read replies aloud
+
+On web and desktop, the speaker button above a chat reads new replies aloud
+while they are written. It is off until you turn it on, and each device
+remembers its choice. Code, links, and tool activity are not read. Sending a
+message, stopping the reply, or opening another thread silences it. A long reply
+stops being read after about 3,000 characters.
+
+Speech comes from ElevenLabs, which receives the text being read and bills your
+account for it. Add your API key on the computer that runs T3 Code. On a Mac,
+run this and paste the key when asked:
+
+```sh
+security add-generic-password -a "$USER" -s elevenlabs-api-key -w
+```
+
+On other systems, set `ELEVENLABS_API_KEY` for the T3 Code server.
+
+If speech starts only when a reply is finished, open **Settings → Threads** and set
+**Response streaming** to **Show finished paragraphs**.
