@@ -242,3 +242,41 @@ describe("agentStatusOf", () => {
     expect(agentStatusOf({ ...idle, runtime: runtime("completed") })).toBe("done");
   });
 });
+
+describe("deep and cyclic chains", () => {
+  it("builds, lays out and lists a 2,500-deep chain without recursion", () => {
+    const depth = 2_500;
+    const chain = Array.from({ length: depth }, (_, index) =>
+      thread(PC, `agent-${index}`, index === 0 ? {} : { parentThreadId: `agent-${index - 1}` }),
+    );
+    const forest = buildAgentForest(chain);
+    const root = forest.nodes.get(agentKey(PC, "agent-0"))!;
+    expect(root.descendantCount).toBe(depth - 1);
+    expect(forest.nodes.get(agentKey(PC, `agent-${depth - 1}`))!.tier).toBe(depth - 1);
+    expect(forest.trees).toEqual([root.key]);
+
+    const shown = filterAgentForest(forest, {
+      scope: "all",
+      environmentId: null,
+      query: "",
+      machineLabel: labels,
+    });
+    const layout = layoutAgentForest(forest, shown, new Set());
+    expect(layout.cards.size).toBe(depth);
+    expect(layout.edges).toHaveLength(depth - 1);
+    const rows = agentListRows(forest, shown, new Set());
+    expect(rows.map((row) => row.level)).toEqual(Array.from({ length: depth }, (_, i) => i));
+  });
+
+  it("breaks a cycle at its first-listed member and keeps the tail that leads into it", () => {
+    const forest = buildAgentForest([
+      thread(PC, "a", { parentThreadId: "c" }),
+      thread(PC, "b", { parentThreadId: "a" }),
+      thread(PC, "c", { parentThreadId: "b" }),
+      thread(PC, "tail", { parentThreadId: "b" }),
+    ]);
+    expect(forest.trees).toEqual([agentKey(PC, "a")]);
+    expect(forest.nodes.get(agentKey(PC, "a"))!.descendantCount).toBe(3);
+    expect(forest.nodes.get(agentKey(PC, "tail"))!.parentKey).toBe(agentKey(PC, "b"));
+  });
+});

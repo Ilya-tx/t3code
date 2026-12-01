@@ -166,18 +166,26 @@ export function buildAgentForest(threads: ReadonlyArray<AgentThreadInput>): Agen
     }
   }
 
-  // Walk up from each node; meeting itself again means the last link closed a cycle.
+  // Walk up from each node, at most once overall; meeting the walk's own path closes a cycle,
+  // broken at its member listed first.
+  const order = new Map([...parentOf.keys()].map((key, index) => [key, index]));
+  const visited = new Map<string, "walking" | "done">();
   for (const start of parentOf.keys()) {
-    const seen = new Set([start]);
-    let current = parentOf.get(start)?.key;
-    while (current !== undefined) {
-      if (seen.has(current)) {
-        parentOf.delete(start);
-        break;
-      }
-      seen.add(current);
+    if (visited.has(start)) continue;
+    const path: string[] = [];
+    let current: string | undefined = start;
+    while (current !== undefined && !visited.has(current)) {
+      visited.set(current, "walking");
+      path.push(current);
       current = parentOf.get(current)?.key;
     }
+    if (current !== undefined && visited.get(current) === "walking") {
+      const cycle = path.slice(path.indexOf(current));
+      parentOf.delete(
+        cycle.reduce((first, key) => (order.get(key)! < order.get(first)! ? key : first)),
+      );
+    }
+    for (const key of path) visited.set(key, "done");
   }
 
   const childrenOf = new Map<string, string[]>();
@@ -189,9 +197,9 @@ export function buildAgentForest(threads: ReadonlyArray<AgentThreadInput>): Agen
 
   const nodes = new Map<string, AgentNode>();
   const all = new Map([...ghosts, ...byKey]);
-  const build = (key: string, tier: number): AgentNode => {
+  const makeNode = (key: string, tier: number): AgentNode => {
     const thread = all.get(key)!;
-    const children = (childrenOf.get(key) ?? []).map((child) => build(child, tier + 1));
+    const children = (childrenOf.get(key) ?? []).map((child) => nodes.get(child)!);
     children.sort(byCreated);
     const parent = parentOf.get(key);
     const node: AgentNode = {
@@ -218,8 +226,27 @@ export function buildAgentForest(threads: ReadonlyArray<AgentThreadInput>): Agen
     nodes.set(key, node);
     return node;
   };
+  // Children first, without recursion, so a chain thousands deep cannot overflow the stack.
+  const build = (rootKey: string): AgentNode => {
+    const stack: Array<{ readonly key: string; readonly tier: number; expanded: boolean }> = [
+      { key: rootKey, tier: 0, expanded: false },
+    ];
+    while (stack.length > 0) {
+      const top = stack.at(-1)!;
+      if (top.expanded) {
+        stack.pop();
+        makeNode(top.key, top.tier);
+        continue;
+      }
+      top.expanded = true;
+      for (const child of childrenOf.get(top.key) ?? []) {
+        stack.push({ key: child, tier: top.tier + 1, expanded: false });
+      }
+    }
+    return nodes.get(rootKey)!;
+  };
 
-  const roots = [...all.keys()].filter((key) => !parentOf.has(key)).map((key) => build(key, 0));
+  const roots = [...all.keys()].filter((key) => !parentOf.has(key)).map(build);
   const latest = (node: AgentNode) => node.updatedAt;
   const trees = roots
     .filter((root) => root.childKeys.length > 0)
@@ -265,6 +292,27 @@ export function agentSubtree(forest: AgentForest, rootKey: string): ReadonlyArra
     const node = forest.nodes.get(stack.pop()!);
     if (node === undefined) continue;
     out.push(node);
+    for (let index = node.childKeys.length - 1; index >= 0; index -= 1) {
+      stack.push(node.childKeys[index]!);
+    }
+  }
+  return out;
+}
+
+/** Keys under `rootKey` in reading order, skipping what collapsed branches hide. */
+function agentSubtreeKeys(
+  forest: AgentForest,
+  rootKey: string,
+  collapsed: ReadonlySet<string>,
+): ReadonlyArray<string> {
+  const out: string[] = [];
+  const stack = [rootKey];
+  while (stack.length > 0) {
+    const key = stack.pop()!;
+    const node = forest.nodes.get(key);
+    if (node === undefined) continue;
+    out.push(key);
+    if (collapsed.has(key)) continue;
     for (let index = node.childKeys.length - 1; index >= 0; index -= 1) {
       stack.push(node.childKeys[index]!);
     }
@@ -356,49 +404,67 @@ export function layoutAgentForest(
   const childrenShown = (node: AgentNode) => (collapsed.has(node.key) ? [] : node.childKeys);
 
   const slotWidth = new Map<string, number>();
-  const measure = (key: string): number => {
-    const node = forest.nodes.get(key)!;
-    const children = childrenShown(node);
-    const width =
-      children.length === 0
-        ? W
-        : Math.max(
-            W,
-            children.reduce((sum, child) => sum + measure(child), 0) +
-              GAP_X * (children.length - 1),
-          );
-    slotWidth.set(key, width);
-    return width;
+  // Iterative throughout, so a very deep chain cannot overflow the stack.
+  const measure = (rootKey: string): number => {
+    const order = agentSubtreeKeys(forest, rootKey, collapsed);
+    for (let index = order.length - 1; index >= 0; index -= 1) {
+      const key = order[index]!;
+      const children = childrenShown(forest.nodes.get(key)!);
+      slotWidth.set(
+        key,
+        children.length === 0
+          ? W
+          : Math.max(
+              W,
+              children.reduce((sum, child) => sum + slotWidth.get(child)!, 0) +
+                GAP_X * (children.length - 1),
+            ),
+      );
+    }
+    return slotWidth.get(rootKey)!;
   };
-  const place = (key: string, left: number, top: number) => {
-    const node = forest.nodes.get(key)!;
-    const slot = slotWidth.get(key)!;
-    const rect = { x: left + (slot - W) / 2, y: top, width: W, height: H };
-    cards.set(key, rect);
-    const children = childrenShown(node);
-    const childrenWidth =
-      children.reduce((sum, child) => sum + slotWidth.get(child)!, 0) +
-      GAP_X * Math.max(0, children.length - 1);
-    let cursor = left + (slot - childrenWidth) / 2;
-    for (const childKey of children) {
-      place(childKey, cursor, top + H + GAP_Y);
-      cursor += slotWidth.get(childKey)! + GAP_X;
-      const child = cards.get(childKey)!;
-      const x1 = rect.x + W / 2;
-      const y1 = rect.y + H;
-      const x2 = child.x + W / 2;
-      const y2 = child.y;
-      const bend = (y2 - y1) / 2;
-      const childNode = forest.nodes.get(childKey)!;
-      edges.push({
-        id: `${key}->${childKey}`,
-        from: key,
-        to: childKey,
-        d: `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}`,
-        active: childNode.branchActive,
-        crossMachine: childNode.crossMachine,
-        mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
+  const place = (rootKey: string, rootLeft: number, rootTop: number) => {
+    const pending = [{ key: rootKey, left: rootLeft, top: rootTop }];
+    while (pending.length > 0) {
+      const { key, left, top } = pending.pop()!;
+      const node = forest.nodes.get(key)!;
+      const slot = slotWidth.get(key)!;
+      cards.set(key, { x: left + (slot - W) / 2, y: top, width: W, height: H });
+      const children = childrenShown(node);
+      const childrenWidth =
+        children.reduce((sum, child) => sum + slotWidth.get(child)!, 0) +
+        GAP_X * Math.max(0, children.length - 1);
+      let cursor = left + (slot - childrenWidth) / 2;
+      const placed = children.map((childKey) => {
+        const at = { key: childKey, left: cursor, top: top + H + GAP_Y };
+        cursor += slotWidth.get(childKey)! + GAP_X;
+        return at;
       });
+      // Reversed, so cards are placed in reading order.
+      pending.push(...placed.reverse());
+    }
+  };
+  const connect = (rootKey: string) => {
+    for (const key of agentSubtreeKeys(forest, rootKey, collapsed)) {
+      const rect = cards.get(key)!;
+      for (const childKey of childrenShown(forest.nodes.get(key)!)) {
+        const child = cards.get(childKey)!;
+        const x1 = rect.x + W / 2;
+        const y1 = rect.y + H;
+        const x2 = child.x + W / 2;
+        const y2 = child.y;
+        const bend = (y2 - y1) / 2;
+        const childNode = forest.nodes.get(childKey)!;
+        edges.push({
+          id: `${key}->${childKey}`,
+          from: key,
+          to: childKey,
+          d: `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}`,
+          active: childNode.branchActive,
+          crossMachine: childNode.crossMachine,
+          mid: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 },
+        });
+      }
     }
   };
 
@@ -407,6 +473,7 @@ export function layoutAgentForest(
   for (const root of shown.trees) {
     const width = measure(root);
     place(root, cursor, PAD);
+    connect(root);
     cursor += width + TREE_GAP;
   }
   for (const rect of cards.values()) bottom = Math.max(bottom, rect.y + rect.height);
@@ -464,14 +531,16 @@ export function agentListRows(
   collapsed: ReadonlySet<string>,
 ): ReadonlyArray<AgentListRow> {
   const rows: AgentListRow[] = [];
-  const visit = (key: string, level: number) => {
+  const stack = [...shown.trees, ...shown.standalone].reverse().map((key) => ({ key, level: 0 }));
+  while (stack.length > 0) {
+    const { key, level } = stack.pop()!;
     const node = forest.nodes.get(key);
-    if (node === undefined) return;
+    if (node === undefined) continue;
     rows.push({ node, level });
-    if (collapsed.has(key)) return;
-    for (const child of node.childKeys) visit(child, level + 1);
-  };
-  for (const root of shown.trees) visit(root, 0);
-  for (const key of shown.standalone) visit(key, 0);
+    if (collapsed.has(key)) continue;
+    for (let index = node.childKeys.length - 1; index >= 0; index -= 1) {
+      stack.push({ key: node.childKeys[index]!, level: level + 1 });
+    }
+  }
   return rows;
 }

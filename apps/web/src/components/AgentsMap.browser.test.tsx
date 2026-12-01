@@ -148,4 +148,38 @@ describe("AgentsMapView", () => {
     await userEvent.click(list.getByRole("button", { name: /^Write the changelog,/ }));
     expect(onOpen).toHaveBeenCalledWith(PC, "builder");
   });
+
+  it("falls back to all machines when the filtered machine's last thread goes", async () => {
+    const BOX = "env-box";
+    const three: ReadonlyArray<AgentsMapMachine> = [
+      ...machines,
+      { environmentId: BOX, label: "buildbox", kind: "server", remote: true },
+    ];
+    const boxThread = thread(BOX, "box-job", "Nightly build", { status: "running" });
+    const view = (shown: ReadonlyArray<AgentThreadInput>) => (
+      <div style={{ width: 1200, height: 800, display: "flex" }}>
+        <AgentsMapView threads={shown} machines={three} onOpen={vi.fn()} />
+      </div>
+    );
+    await using screen = await render(view([...threads, boxThread]));
+    await userEvent.click(screen.getByRole("button", { name: "buildbox", exact: true }));
+    await expect.poll(() => card(screen, "Fix the flaky test")).toBeNull();
+    expect(card(screen, "Nightly build")).not.toBeNull();
+
+    // Archived: its machine leaves the filter, and the map shows every machine again.
+    await screen.rerender(view(threads));
+    await expect.poll(() => card(screen, "Fix the flaky test")).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "All machines", exact: true }).element().ariaPressed,
+    ).toBe("true");
+
+    // Filtering to the only machine left still offers the way back.
+    await userEvent.click(screen.getByRole("button", { name: "devbox", exact: true }));
+    await screen.rerender(view(threads.filter((entry) => entry.environmentId === PC)));
+    await expect
+      .element(screen.getByRole("button", { name: "All machines", exact: true }))
+      .toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "All machines", exact: true }));
+    await expect.poll(() => card(screen, "Build the release notes")).not.toBeNull();
+  });
 });

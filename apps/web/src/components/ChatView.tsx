@@ -3504,6 +3504,7 @@ export default function ChatView(props: ChatViewProps) {
   const activeWatchdogs = deriveActiveWatchdogs(
     serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     nowMinuteMs,
+    serverProjection?.runs,
   );
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || activeWatchdogs.length > 0;

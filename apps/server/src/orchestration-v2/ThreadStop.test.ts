@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -45,6 +46,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { pendingStoppedDelegatedTasks } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ThreadStopHooks from "../watchdog/ThreadStopHooks.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -2461,4 +2463,50 @@ it.effect(
         [childTask.id],
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("Stop and a move away signal ThreadStopHooks; a steer and a replay do not", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const hooks = yield* ThreadStopHooks.ThreadStopHooks;
+    const signalled: Array<ThreadId> = [];
+    yield* hooks.register((threadId) => Effect.sync(() => signalled.push(threadId)));
+
+    const stoppedThreadId = ThreadId.make("thread:stop-hooks");
+    yield* createWatchingThread(stoppedThreadId, 1);
+    yield* send(stoppedThreadId, "first", "start_immediately");
+    const run = (yield* orchestrator.getThreadProjection(stoppedThreadId)).runs.at(-1)!;
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make("stop-hooks:interrupt"),
+      threadId: stoppedThreadId,
+      runId: run.id,
+    });
+    assert.deepEqual(signalled, []);
+    const stop = {
+      type: "thread.stop" as const,
+      commandId: CommandId.make("stop-hooks:stop"),
+      threadId: stoppedThreadId,
+    };
+    yield* orchestrator.dispatch(stop);
+    yield* orchestrator.dispatch(stop);
+    assert.deepEqual(signalled, [stoppedThreadId]);
+
+    const movedThreadId = ThreadId.make("thread:stop-hooks-moved");
+    yield* createWatchingThread(movedThreadId, 2);
+    yield* orchestrator.dispatch({
+      type: "thread.handoff.update",
+      commandId: CommandId.make("stop-hooks:departing"),
+      threadId: movedThreadId,
+      expected: null,
+      handoff: {
+        state: "departing",
+        handoffId: "stop-hooks-move",
+        environmentId: EnvironmentId.make("box"),
+        label: "Box",
+        projectId: ProjectId.make("project:thread-stop"),
+      },
+    });
+    assert.deepEqual(signalled, [stoppedThreadId, movedThreadId]);
+  }).pipe(Effect.scoped, Effect.provide(layerTest.pipe(Layer.provideMerge(ThreadStopHooks.layer)))),
 );

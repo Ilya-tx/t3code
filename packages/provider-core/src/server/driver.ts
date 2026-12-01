@@ -60,6 +60,11 @@ export interface ProviderInstance {
     cwd: string,
   ) => Effect.Effect<ReadonlyArray<ProviderRuntimeModeLimit>>;
   /**
+   * True when this instance's own settings run a full-access thread in `cwd` with approvals,
+   * e.g. Claude's disabled bypass-permissions mode. Unreadable settings count as true.
+   */
+  readonly fullAccessDowngradedForCwd?: (cwd: string) => Effect.Effect<boolean>;
+  /**
    * Cwds whose workspace skills or models may have changed. The registry rescans only cwds already
    * requested. The stream must end when the instance is torn down.
    */

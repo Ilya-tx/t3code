@@ -1,0 +1,64 @@
+import { READ_ALOUD_PREPARE_MAX_CHARS } from "@t3tools/contracts";
+import { createSpeechBudget, prepareReadAloudText } from "@t3tools/shared/readAloud";
+import { describe, expect, it } from "vite-plus/test";
+
+import { cleanUpReply } from "./cleanUpReply";
+import { createSpeakableFeed } from "./speakableFeed";
+
+async function settle() {
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+}
+
+// A 21,000-character code dump ahead of the verdict.
+const CODE = `\`\`\`ts\n${"const value = 'x';\n".repeat(1_105)}\`\`\``;
+const REPLY = `${CODE}\nAll checks passed.`;
+
+/** Speaks one reply through the feed with a fake cleanup endpoint; returns what it heard. */
+async function speakWith(outcome: "cleaned" | "skipped" | "failed") {
+  const sent: string[] = [];
+  const spoken: string[][] = [];
+  const feed = createSpeakableFeed({
+    prepare: (reply) =>
+      cleanUpReply(reply, async (text) => {
+        sent.push(text);
+        if (outcome === "failed") throw new Error("timed out");
+        // The server's own fallback only ever sees the text it was sent.
+        return outcome === "cleaned"
+          ? { text: "All checks passed.", cleaned: true }
+          : { text: prepareReadAloudText(text), cleaned: false };
+      }),
+    speak: (sentences) => spoken.push([...sentences]),
+  });
+  feed.push([{ reply: REPLY, budget: createSpeechBudget() }]);
+  await settle();
+  return { sent, spoken };
+}
+
+describe("cleanUpReply", () => {
+  it("never sends code and keeps the verdict when a code dump leads the reply", async () => {
+    expect(CODE.length).toBeGreaterThan(21_000);
+    const { sent, spoken } = await speakWith("cleaned");
+    expect(sent).toEqual(["[code snippet omitted]\nAll checks passed."]);
+    expect(sent[0]!.length).toBeLessThan(READ_ALOUD_PREPARE_MAX_CHARS);
+    expect(spoken).toEqual([["All checks passed."]]);
+  });
+
+  it("reads the whole reply as written when cleanup is skipped", async () => {
+    const { spoken } = await speakWith("skipped");
+    expect(spoken).toEqual([["All checks passed."]]);
+  });
+
+  it("reads the whole reply as written when cleanup fails", async () => {
+    const { spoken } = await speakWith("failed");
+    expect(spoken).toEqual([["All checks passed."]]);
+  });
+
+  it("skips the request when nothing but code is left", async () => {
+    const calls: string[] = [];
+    const reply = "```\nonly code\n```";
+    expect(
+      await cleanUpReply(reply, async (text) => (calls.push(text), { text, cleaned: true })),
+    ).toBe(reply);
+    expect(calls).toEqual([]);
+  });
+});

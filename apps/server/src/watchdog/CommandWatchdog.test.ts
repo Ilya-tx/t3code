@@ -13,7 +13,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as CommandWatchdog from "./CommandWatchdog.ts";
+import * as ThreadStopHooks from "./ThreadStopHooks.ts";
 
 const services = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 const threadId = ThreadId.make("thread:watchdog-test");
@@ -150,6 +152,114 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CommandWatchdo
       const wake = yield* Queue.take(wakes);
       expect(wake).toMatchObject({ status: "timed_out", exitCode: null, stdoutTail: "waiting\n" });
       expect(CommandWatchdog.outcomeSummary(wake)).toContain("timed out after 2s");
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("concurrent starts never pass the per-thread limit", () =>
+    Effect.gen(function* () {
+      const { watchdog, dir } = yield* setup;
+      const gate = makeGate(dir);
+      const starts = CommandWatchdog.MAX_RUNNING_PER_THREAD + 4;
+      // Every start checks the limit before any spawn finishes.
+      const results = yield* Effect.forEach(
+        Array.from({ length: starts }, (_, index) => index),
+        (index) =>
+          watchdog
+            .run({
+              threadId,
+              command: `cat "${gate.path}"`,
+              cwd: dir,
+              label: `job ${index}`,
+              waitSeconds: 1,
+            })
+            .pipe(Effect.result),
+        { concurrency: "unbounded" },
+      );
+      const started = results.filter((result) => result._tag === "Success");
+      const refused = results.filter(
+        (result) => result._tag === "Failure" && result.failure.code === "limit",
+      );
+      expect(started).toHaveLength(CommandWatchdog.MAX_RUNNING_PER_THREAD);
+      expect(refused).toHaveLength(starts - CommandWatchdog.MAX_RUNNING_PER_THREAD);
+      const running = (yield* watchdog.status({ threadId })).filter(
+        (task) => task.status === "running",
+      );
+      expect(running).toHaveLength(CommandWatchdog.MAX_RUNNING_PER_THREAD);
+
+      expect(yield* watchdog.cancelForThread(threadId)).toBe(
+        CommandWatchdog.MAX_RUNNING_PER_THREAD,
+      );
+      // Slots free up once they end.
+      const next = yield* watchdog.run({ threadId, command: "true", cwd: dir });
+      expect(next).toMatchObject({ status: "completed" });
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("cancelForThread ends only that thread's commands, without waking it", () =>
+    Effect.gen(function* () {
+      const { watchdog, wakes, dir } = yield* setup;
+      const gate = makeGate(dir);
+      const mine = yield* watchdog.run({
+        threadId,
+        command: `cat "${gate.path}"`,
+        cwd: dir,
+        waitSeconds: 1,
+      });
+      const theirs = yield* watchdog.run({
+        threadId: otherThreadId,
+        command: `cat "${gate.path}"`,
+        cwd: dir,
+        waitSeconds: 1,
+      });
+      if (mine.status !== "backgrounded" || theirs.status !== "backgrounded") {
+        throw new Error("expected both commands backgrounded");
+      }
+
+      expect(yield* watchdog.cancelForThread(threadId)).toBe(1);
+      const [stopped] = yield* watchdog.status({ threadId, taskId: mine.taskId });
+      expect(stopped?.status).toBe("cancelled");
+      const [other] = yield* watchdog.status({ threadId: otherThreadId, taskId: theirs.taskId });
+      expect(other?.status).toBe("running");
+      expect(yield* Queue.size(wakes)).toBe(0);
+      expect(yield* watchdog.cancelForThread(threadId)).toBe(0);
+      yield* watchdog.cancelForThread(otherThreadId);
+    }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live("a thread stop signalled through ThreadStopHooks cancels its commands", () =>
+    Effect.gen(function* () {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-watchdog-"));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+      );
+      const gate = makeGate(dir);
+      const dispatched: Array<unknown> = [];
+      // The orchestrator and the watchdog name the same layer, so they share one instance.
+      const layer = Layer.mergeAll(CommandWatchdog.layer, ThreadStopHooks.layer).pipe(
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            dispatch: (command) => {
+              dispatched.push(command);
+              return Effect.die("no wake expected");
+            },
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const watchdog = yield* CommandWatchdog.CommandWatchdog;
+        const hooks = yield* ThreadStopHooks.ThreadStopHooks;
+        const result = yield* watchdog.run({
+          threadId,
+          command: `cat "${gate.path}"`,
+          cwd: dir,
+          waitSeconds: 1,
+        });
+        if (result.status !== "backgrounded") throw new Error("expected backgrounded");
+        yield* hooks.stopped(threadId);
+        const [task] = yield* watchdog.status({ threadId, taskId: result.taskId });
+        expect(task?.status).toBe("cancelled");
+      }).pipe(Effect.provide(layer));
+      expect(dispatched).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(services)),
   );
 

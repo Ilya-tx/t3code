@@ -83,4 +83,16 @@ describe("deriveActiveWatchdogs", () => {
       ).map((task) => task.taskId),
     ).toEqual(["watchdog:c", "watchdog:d"]);
   });
+
+  it("clears a command whose wake is queued behind the active turn", () => {
+    const items = [
+      toolCall("watchdog_run", { command: "make", label: "build" }, { taskId: "watchdog:a" }),
+      toolCall("watchdog_run", { command: "make test" }, { taskId: "watchdog:b" }),
+    ];
+    // The server names the wake's message after the task, before any notice is written.
+    const runs = [{ userMessageId: "message:watchdog:a" }, { userMessageId: "message:user:1" }];
+    expect(deriveActiveWatchdogs(items, 30_000, runs).map((task) => task.taskId)).toEqual([
+      "watchdog:b",
+    ]);
+  });
 });

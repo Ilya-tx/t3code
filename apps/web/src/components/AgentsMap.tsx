@@ -180,6 +180,9 @@ export function AgentsMapPage() {
   );
 }
 
+// An empty toggle value never shows as pressed; environment ids never take this one.
+const ALL_MACHINES = "all";
+
 /** Who started whom, across every machine: a map to pan around, or the same tree as a list. */
 export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps) {
   const gt = useGT();
@@ -193,8 +196,14 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
   const machineLabel = (environmentId: string) =>
     machineById.get(environmentId)?.label ?? gt("Not connected");
   const forest = buildAgentForest(threads);
-  // A machine filter for a machine that went away falls back to all of them.
-  const machineShown = machine !== null && machineById.has(machine) ? machine : null;
+  const machinesWithWork = machines.filter((entry) =>
+    threads.some((thread) => thread.environmentId === entry.environmentId),
+  );
+  // A filter for a machine that went away or has no threads left falls back to all of them.
+  const machineShown =
+    machine !== null && machinesWithWork.some((entry) => entry.environmentId === machine)
+      ? machine
+      : null;
   const shown = filterAgentForest(forest, {
     scope,
     environmentId: machineShown,
@@ -209,9 +218,6 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
   const linkCount = shown.trees.reduce(
     (sum, root) => sum + (forest.nodes.get(root)?.descendantCount ?? 0),
     0,
-  );
-  const machinesWithWork = machines.filter((entry) =>
-    threads.some((thread) => thread.environmentId === entry.environmentId),
   );
   const toggle = (key: string) =>
     setCollapsed((current) => {
@@ -283,13 +289,15 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
           </Toggle>
           <Toggle value="all">{gt("All", { $context: "filter: every agent" })}</Toggle>
         </ToggleGroup>
-        {machinesWithWork.length > 1 ? (
+        {machinesWithWork.length > 1 || machineShown !== null ? (
           <ToggleGroup
             aria-label={gt("Machine")}
-            value={[machineShown ?? ""]}
-            onValueChange={(next) => setMachine(next[0] ? next[0] : null)}
+            value={[machineShown ?? ALL_MACHINES]}
+            onValueChange={(next) =>
+              setMachine(next[0] && next[0] !== ALL_MACHINES ? next[0] : null)
+            }
           >
-            <Toggle value="">{gt("All machines")}</Toggle>
+            <Toggle value={ALL_MACHINES}>{gt("All machines")}</Toggle>
             {machinesWithWork.map((entry) => (
               <Toggle key={entry.environmentId} value={entry.environmentId}>
                 <EnvironmentMachineIcon kind={entry.kind ?? "server"} className="size-3.5" />

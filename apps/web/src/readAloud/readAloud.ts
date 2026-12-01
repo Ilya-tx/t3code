@@ -4,12 +4,7 @@ import {
   prepareReadAloud,
   synthesizeReadAloud,
 } from "@t3tools/client-runtime/voice-input";
-import {
-  READ_ALOUD_PREPARE_MAX_CHARS,
-  ReadAloudError,
-  type EnvironmentId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { ReadAloudError, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -23,6 +18,7 @@ import { readPrimaryEnvironmentId } from "../state/environments";
 import { readPreparedConnection } from "../state/session";
 import { environmentThreadDetails } from "../state/threads";
 import { createAudioPlayer } from "./audioPlayer";
+import { cleanUpReply } from "./cleanUpReply";
 import { createReplyTracker } from "./replyTracker";
 import { createSpeakableFeed } from "./speakableFeed";
 import { createSpeechQueue } from "./speechQueue";
@@ -83,18 +79,18 @@ const queue = createSpeechQueue({
 });
 // One cleanup request per finished message, never per sentence; it falls back to the plain text.
 const feed = createSpeakableFeed({
-  prepare: async (text, signal) => {
-    if (watch === null) throw new ReadAloudError({ reason: "unavailable" });
-    const result = await runEnvironmentSpeech(
-      prepareReadAloud(
-        voiceConnection(watch.environmentId),
-        text.slice(0, READ_ALOUD_PREPARE_MAX_CHARS),
-        getClientSettings().readAloudCleanupPrompt,
-      ),
-      { signal },
-    );
-    return result.text;
-  },
+  prepare: (reply, signal) =>
+    cleanUpReply(reply, (text) => {
+      if (watch === null) throw new ReadAloudError({ reason: "unavailable" });
+      return runEnvironmentSpeech(
+        prepareReadAloud(
+          voiceConnection(watch.environmentId),
+          text,
+          getClientSettings().readAloudCleanupPrompt,
+        ),
+        { signal },
+      );
+    }),
   speak: (sentences) => queue.enqueue(sentences),
 });
 

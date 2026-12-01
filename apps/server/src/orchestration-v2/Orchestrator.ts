@@ -103,6 +103,7 @@ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullR
 import { outputRequestProblem } from "./runOutput.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as ThreadStopHooks from "../watchdog/ThreadStopHooks.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -1752,6 +1753,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+  const threadStopHooks = yield* ThreadStopHooks.ThreadStopHooks;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
@@ -17672,13 +17674,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   }, withCommandMetrics);
 
   // An accepted Stop must invalidate waiting retries before releasing the thread lock.
+  // Stop and a move away also end work the thread started outside its provider.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
     const dispatch = dispatchCommandWithReceipt(...args);
+    if (command.type === "thread.handoff.update" && command.handoff?.state === "departing") {
+      return dispatch.pipe(
+        Effect.tap((result) =>
+          result.replayed ? Effect.void : threadStopHooks.stopped(command.threadId),
+        ),
+      );
+    }
     if (command.type !== "thread.stop") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) =>
-        result.replayed ? Effect.void : worktreeSetupTracker.stopWorkspaceRetries(command.threadId),
+        result.replayed
+          ? Effect.void
+          : worktreeSetupTracker
+              .stopWorkspaceRetries(command.threadId)
+              .pipe(Effect.andThen(threadStopHooks.stopped(command.threadId))),
       ),
       Effect.uninterruptible,
     );
@@ -18630,5 +18644,7 @@ export const layer: Layer.Layer<
   | ThreadForkServiceV2
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
-  Layer.provide(Layer.merge(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer)),
+  Layer.provide(
+    Layer.mergeAll(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer, ThreadStopHooks.layer),
+  ),
 );

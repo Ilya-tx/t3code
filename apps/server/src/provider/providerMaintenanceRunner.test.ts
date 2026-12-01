@@ -237,6 +237,7 @@ function makeRegistry(
       },
       refreshWorkspaceSnapshot: () => Ref.get(providersRef),
       runtimeModeLimits: () => Effect.succeed([]),
+      fullAccessDowngraded: () => Effect.succeed(false),
       invalidateModelCaches: () => Effect.void,
       refreshModelCatalog: Effect.void,
       refreshUsageLimits: () => Effect.void,

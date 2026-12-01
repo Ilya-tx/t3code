@@ -16,6 +16,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
+import * as ThreadStopHooks from "./ThreadStopHooks.ts";
 
 export const DEFAULT_WAIT_SECONDS = 5;
 export const MIN_WAIT_SECONDS = 1;
@@ -24,7 +25,7 @@ export const DEFAULT_TIMEOUT_SECONDS = 600;
 const MAX_TIMEOUT_SECONDS = 24 * 60 * 60;
 /** Per stream, so a report's two tails stay within 8 KB together. */
 const TAIL_BYTES = 4 * 1024;
-const MAX_RUNNING_PER_THREAD = 16;
+export const MAX_RUNNING_PER_THREAD = 16;
 const MAX_FINISHED_KEPT = 64;
 const FORCE_KILL_AFTER = "2 seconds";
 /** Output a child's grandchildren still hold open must not keep a finished task from reporting. */
@@ -106,6 +107,8 @@ export class CommandWatchdog extends Context.Service<
       readonly threadId: ThreadId;
       readonly taskId: string;
     }) => Effect.Effect<WatchdogTaskView, WatchdogError>;
+    /** Ends every command the thread has running, without waking it. Returns how many. */
+    readonly cancelForThread: (threadId: ThreadId) => Effect.Effect<number>;
   }
 >()("t3/watchdog/CommandWatchdog") {}
 
@@ -225,6 +228,12 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
   const now = options.now ?? Date.now;
   const random = yield* SecureRandom.SecureRandom;
   const tasks = new Map<string, Task>();
+  // Slots held by starts still spawning, counted with running tasks so concurrent starts
+  // cannot pass the limit.
+  const reserved = new Map<ThreadId, number>();
+  // Bumped by cancelForThread while starts are spawning, so those end too. Kept only while
+  // the thread holds a slot.
+  const stopEpochs = new Map<ThreadId, number>();
 
   const view = (task: Task, withOutput: boolean): WatchdogTaskView => ({
     taskId: task.taskId,
@@ -269,20 +278,55 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
       : Effect.succeed(task);
   };
 
+  const markCancelled = (task: Task) => {
+    if (task.status !== "running") return false;
+    task.status = "cancelled";
+    task.endedAt = now();
+    return true;
+  };
+
   const run = Effect.fn("CommandWatchdog.run")(function* (input: WatchdogRunInput) {
     const command = input.command.trim();
     if (command.length === 0) {
       return yield* new WatchdogError({ code: "invalid_request", message: "`command` is empty." });
     }
-    const running = [...tasks.values()].filter(
-      (task) => task.threadId === input.threadId && task.status === "running",
-    ).length;
+    // Checked and reserved in one synchronous step; the slot is released once the task is
+    // registered or the start fails.
+    const held = reserved.get(input.threadId) ?? 0;
+    const running =
+      held +
+      [...tasks.values()].filter(
+        (task) => task.threadId === input.threadId && task.status === "running",
+      ).length;
     if (running >= MAX_RUNNING_PER_THREAD) {
       return yield* new WatchdogError({
         code: "limit",
         message: `This thread already has ${running} watchdog commands running. Cancel one or wait for its wake.`,
       });
     }
+    reserved.set(input.threadId, held + 1);
+    let holding = true;
+    const release = () => {
+      if (!holding) return;
+      holding = false;
+      const left = (reserved.get(input.threadId) ?? 1) - 1;
+      if (left > 0) {
+        reserved.set(input.threadId, left);
+      } else {
+        reserved.delete(input.threadId);
+        stopEpochs.delete(input.threadId);
+      }
+    };
+    const epoch = stopEpochs.get(input.threadId) ?? 0;
+    return yield* start(input, command, epoch, release).pipe(Effect.ensuring(Effect.sync(release)));
+  });
+
+  const start = Effect.fnUntraced(function* (
+    input: WatchdogRunInput,
+    command: string,
+    epoch: number,
+    release: () => void,
+  ) {
     const waitSeconds = clamp(
       input.waitSeconds,
       DEFAULT_WAIT_SECONDS,
@@ -351,6 +395,9 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
         .pipe(Effect.ignore),
     };
     tasks.set(task.taskId, task);
+    // The thread was stopped while this command was starting.
+    const stoppedMeanwhile = (stopEpochs.get(input.threadId) ?? 0) !== epoch && markCancelled(task);
+    release();
     prune();
 
     const drain = (stream: typeof child.stdout, tail: Tail) =>
@@ -403,6 +450,7 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
       yield* Deferred.succeed(task.done, outcome);
     });
     yield* supervise.pipe(withoutParentSpan, Effect.forkIn(serviceScope));
+    if (stoppedMeanwhile) yield* task.kill;
 
     const finished = yield* Deferred.await(task.done).pipe(
       Effect.timeoutOption(Duration.seconds(waitSeconds)),
@@ -457,12 +505,7 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
     readonly taskId: string;
   }) {
     const task = yield* ownedTask(input.threadId, input.taskId);
-    const stopping = yield* Effect.sync(() => {
-      if (task.status !== "running") return false;
-      task.status = "cancelled";
-      task.endedAt = now();
-      return true;
-    });
+    const stopping = yield* Effect.sync(() => markCancelled(task));
     if (stopping) {
       yield* task.kill;
       yield* Deferred.await(task.done).pipe(Effect.timeoutOption("5 seconds"));
@@ -470,7 +513,26 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
     return view(task, true);
   });
 
-  return CommandWatchdog.of({ run, status, cancel });
+  // Marks first, in one step, so none of them wakes the thread; the kills finish in the background.
+  const cancelForThread = Effect.fn("CommandWatchdog.cancelForThread")(function* (
+    threadId: ThreadId,
+  ) {
+    const stopping = yield* Effect.sync(() => {
+      if (reserved.has(threadId)) stopEpochs.set(threadId, (stopEpochs.get(threadId) ?? 0) + 1);
+      return [...tasks.values()].filter(
+        (task) => task.threadId === threadId && markCancelled(task),
+      );
+    });
+    if (stopping.length > 0) {
+      yield* Effect.forEach(stopping, (task) => task.kill, {
+        concurrency: "unbounded",
+        discard: true,
+      }).pipe(withoutParentSpan, Effect.forkIn(serviceScope));
+    }
+    return stopping.length;
+  });
+
+  return CommandWatchdog.of({ run, status, cancel, cancelForThread });
 });
 
 /** Wakes the owning thread the way other server notices do: queued, or steered into a goal. */
@@ -512,6 +574,10 @@ export const layer = Layer.effect(
   CommandWatchdog,
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
-    return yield* make({ notify: notifyThread(threads) });
+    const watchdog = yield* make({ notify: notifyThread(threads) });
+    const stopHooks = yield* ThreadStopHooks.ThreadStopHooks;
+    yield* stopHooks.register((threadId) => Effect.asVoid(watchdog.cancelForThread(threadId)));
+    return watchdog;
   }),
-);
+  // Layers memoize by reference, so this is the instance the orchestrator signals.
+).pipe(Layer.provide(ThreadStopHooks.layer));

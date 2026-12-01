@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as CommandWatchdog from "../../../watchdog/CommandWatchdog.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
@@ -14,6 +15,7 @@ const shared = {
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
     Project.ProjectService,
+    ProviderRegistry.ProviderRegistry,
     CommandWatchdog.CommandWatchdog,
   ],
 };

@@ -33,13 +33,18 @@ const labelOf = (input: unknown) => {
   return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
 };
 
+// The server names a wake's message after its task, so a queued wake shows the command ended.
+const WAKE_MESSAGE = /^message:(watchdog:\S+)$/;
+
 /**
  * Watchdog commands this thread backgrounded that have not woken it yet. A wake's notice
- * starts with the task id, and a cancel's result names it.
+ * starts with the task id, a wake still queued behind the active turn is a run whose message
+ * is named after it, and a cancel's result names it.
  */
 export function deriveActiveWatchdogs(
   turnItems: ReadonlyArray<ThreadStructureTurnItem>,
   nowMs: number,
+  runs: ReadonlyArray<{ readonly userMessageId: string }> = [],
 ): ReadonlyArray<ActiveWatchdog> {
   const started = new Map<string, ActiveWatchdog & { readonly expiresAtMs: number }>();
   const ended = new Set<string>();
@@ -71,6 +76,10 @@ export function deriveActiveWatchdogs(
       startedAtMs,
       expiresAtMs: startedAtMs + timeoutSeconds * 1000 + STALE_GRACE_MS,
     });
+  }
+  for (const run of runs) {
+    const taskId = WAKE_MESSAGE.exec(run.userMessageId)?.[1];
+    if (taskId !== undefined) ended.add(taskId);
   }
   for (const notice of notices) {
     const taskId = /^Watchdog (watchdog:\S+) /.exec(notice)?.[1];

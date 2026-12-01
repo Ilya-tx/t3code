@@ -6,6 +6,7 @@ import * as Stream from "effect/Stream";
 
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as CommandWatchdog from "../../../watchdog/CommandWatchdog.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -15,8 +16,15 @@ import { WatchdogToolkit } from "./tools.ts";
 
 const threadId = ThreadId.make("thread:watchdog");
 
-const handle = (runtimeMode: RuntimeMode) => {
+const handle = (
+  runtimeMode: RuntimeMode,
+  options: {
+    readonly runtimeModeCeiling?: RuntimeMode;
+    readonly providerDowngradesFullAccess?: boolean;
+  } = {},
+) => {
   const runs: Array<CommandWatchdog.WatchdogRunInput> = [];
+  const downgradeChecks: Array<string> = [];
   const layer = McpToolAccess.HandlersLayer.layer(WatchdogHandlers.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
@@ -31,6 +39,9 @@ const handle = (runtimeMode: RuntimeMode) => {
           client: undefined,
           capabilities: new Set(["orchestration" as const]),
           issuedAt: 0,
+          ...(options.runtimeModeCeiling === undefined
+            ? {}
+            : { runtimeModeCeiling: options.runtimeModeCeiling }),
         }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: () =>
@@ -38,6 +49,13 @@ const handle = (runtimeMode: RuntimeMode) => {
         }),
         Layer.mock(Project.ProjectService)({
           getById: () => Effect.succeedNone,
+          workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          fullAccessDowngraded: ({ scanCwd }) => {
+            downgradeChecks.push(scanCwd);
+            return Effect.succeed(options.providerDowngradesFullAccess === true);
+          },
         }),
         Layer.mock(CommandWatchdog.CommandWatchdog)({
           run: (input) => {
@@ -77,17 +95,18 @@ const handle = (runtimeMode: RuntimeMode) => {
       Effect.map((parts) => parts.at(-1)?.result),
       Effect.provide(layer),
     );
-  return { runs, run, cancel };
+  return { runs, downgradeChecks, run, cancel };
 };
 
 it.effect("runs commands for full-access threads in the thread's checkout", () =>
   Effect.gen(function* () {
-    const { runs, run, cancel } = handle("full-access");
+    const { runs, downgradeChecks, run, cancel } = handle("full-access");
     expect(yield* run({ command: "make", cwd: "web" })).toMatchObject({
       status: "backgrounded",
       taskId: "watchdog:1",
     });
     expect(runs).toEqual([{ command: "make", cwd: "web", baseCwd: "/wt", threadId }]);
+    expect(downgradeChecks).toEqual(["/wt"]);
     expect(yield* cancel("watchdog:2")).toMatchObject({
       code: "task_not_found",
     });
@@ -101,5 +120,34 @@ it.effect("refuses threads whose commands need approval", () =>
       code: "capability_denied",
     });
     expect(runs).toEqual([]);
+  }),
+);
+
+it.effect("refuses full-access threads an administrator's ceiling holds below full access", () =>
+  Effect.gen(function* () {
+    const { runs, run } = handle("full-access", { runtimeModeCeiling: "auto-accept-edits" });
+    const result = yield* run({ command: "make" });
+    expect(result).toMatchObject({ code: "capability_denied" });
+    expect(JSON.stringify(result)).toContain("auto-accept-edits");
+    expect(runs).toEqual([]);
+  }),
+);
+
+it.effect("refuses full-access threads whose provider settings downgrade full access", () =>
+  Effect.gen(function* () {
+    const { runs, downgradeChecks, run } = handle("full-access", {
+      providerDowngradesFullAccess: true,
+    });
+    expect(yield* run({ command: "make" })).toMatchObject({ code: "capability_denied" });
+    expect(downgradeChecks).toEqual(["/wt"]);
+    expect(runs).toEqual([]);
+  }),
+);
+
+it.effect("runs under a full-access ceiling", () =>
+  Effect.gen(function* () {
+    const { runs, run } = handle("full-access", { runtimeModeCeiling: "full-access" });
+    expect(yield* run({ command: "make" })).toMatchObject({ status: "backgrounded" });
+    expect(runs).toHaveLength(1);
   }),
 );

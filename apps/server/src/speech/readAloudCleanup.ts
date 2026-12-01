@@ -3,7 +3,7 @@ import {
   type ReadAloudPrepareRequest,
   type ReadAloudPrepareResult,
 } from "@t3tools/contracts";
-import { prepareReadAloudText } from "@t3tools/shared/readAloud";
+import { omitCodeBlocks, prepareReadAloudText } from "@t3tools/shared/readAloud";
 import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -43,7 +43,8 @@ const make = Effect.gen(function* () {
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-read-aloud-" });
     const generated = yield* textGeneration.generateTranscriptionPostProcessing({
       cwd,
-      prompt: buildReadAloudCleanupPrompt(instructions, input.text),
+      // Code never reaches the model, whichever client sent the reply.
+      prompt: buildReadAloudCleanupPrompt(instructions, omitCodeBlocks(input.text)),
       modelSelection: resolveSpeechPostProcessingModelSelection(settings, providers),
     });
     return generated.transcription.trim();

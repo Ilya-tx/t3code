@@ -543,6 +543,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.orElseSucceed(() => []),
           Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         ),
+      // Mirrors the adapter: unreadable settings downgrade bypass, so they count as downgraded.
+      fullAccessDowngradedForCwd: (cwd: string) =>
+        resolveClaudeModeAvailability({
+          settings: effectiveConfig,
+          homePath: configDir,
+          customHome,
+          cwd,
+          fileSystem,
+          path,
+        }).pipe(
+          Effect.map((availability) => availability.bypassDisabled),
+          Effect.orElseSucceed(() => true),
+          Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+        ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>

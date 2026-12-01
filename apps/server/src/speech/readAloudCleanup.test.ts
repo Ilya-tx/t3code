@@ -181,3 +181,24 @@ it.effect("uses the configured cleanup model", () =>
     );
   }),
 );
+
+it.effect("never sends fenced code to the cleanup model", () =>
+  Effect.gen(function* () {
+    const prompts = yield* Ref.make<string[]>([]);
+    yield* prepare(
+      request("Set the key:\n\n```sh\nexport API_KEY=sk-secret-value\n```\n\nAll checks passed."),
+    ).pipe(
+      Effect.provide(
+        cleanupWith((input) =>
+          Ref.update(prompts, (all) => [...all, input.prompt]).pipe(
+            Effect.as({ transcription: "All checks passed." }),
+          ),
+        ),
+      ),
+    );
+    const [prompt] = yield* Ref.get(prompts);
+    assert.isFalse(prompt?.includes("sk-secret-value"));
+    assert.isTrue(prompt?.includes("[code snippet omitted]"));
+    assert.isTrue(prompt?.includes("All checks passed."));
+  }),
+);

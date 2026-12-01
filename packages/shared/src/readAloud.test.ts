@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   createSpeechBudget,
   createSpeechTextStream,
+  omitCodeBlocks,
   prepareReadAloudText,
   READ_ALOUD_MAX_REPLY_CHARS,
 } from "./readAloud.ts";
@@ -354,5 +355,23 @@ describe("prepareReadAloudText", () => {
 
   it("is empty for a reply with nothing to say", () => {
     expect(prepareReadAloudText("```ts\nconst a = 1;\n```")).toBe("");
+  });
+});
+
+describe("omitting code blocks", () => {
+  it("replaces each fenced block, quoted or unclosed, with a placeholder", () => {
+    expect(
+      omitCodeBlocks(
+        "Before.\n```ts\nconst key = 'secret';\n```\nAfter.\n> ```\n> quoted secret\n> ```\n> Quoted after.\n~~~~\nx\n~~~\nstill code\n~~~~\nEnd.\n```\nunclosed secret",
+      ),
+    ).toBe(
+      "Before.\n[code snippet omitted]\nAfter.\n> [code snippet omitted]\n> Quoted after.\n[code snippet omitted]\nEnd.\n[code snippet omitted]",
+    );
+  });
+
+  it("leaves inline code and prose alone", () => {
+    expect(omitCodeBlocks("Run `make` now.\nThen ```x``` runs.")).toBe(
+      "Run `make` now.\nThen ```x``` runs.",
+    );
   });
 });

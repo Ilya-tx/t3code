@@ -113,6 +113,12 @@ export class ProviderRegistry extends Context.Service<
       readonly scanCwd: string;
     }) => Effect.Effect<ReadonlyArray<ProviderRuntimeModeLimit>>;
 
+    /** True when the instance's own settings would run a full-access thread in `scanCwd` with approvals. */
+    readonly fullAccessDowngraded: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly scanCwd: string;
+    }) => Effect.Effect<boolean>;
+
     /**
      * Drop T3-owned model caches before an explicit model refresh. Pass the
      * target of the refresh that follows. Background and ordinary refreshes
@@ -1432,6 +1438,15 @@ export const layer = Layer.effect(
         : yield* instance.runtimeModeLimitsForCwd(input.scanCwd);
     });
 
+    const fullAccessDowngraded = Effect.fn("ProviderRegistry.fullAccessDowngraded")(
+      function* (input: { readonly instanceId: ProviderInstanceId; readonly scanCwd: string }) {
+        const instance = yield* instanceRegistry.getInstance(input.instanceId);
+        return instance?.fullAccessDowngradedForCwd === undefined
+          ? false
+          : yield* instance.fullAccessDowngradedForCwd(input.scanCwd);
+      },
+    );
+
     const invalidateModelCaches = Effect.fn("ProviderRegistry.invalidateModelCaches")(function* (
       input: Parameters<ProviderRegistry["Service"]["invalidateModelCaches"]>[0],
     ) {
@@ -1577,6 +1592,7 @@ export const layer = Layer.effect(
         refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshAfterUpdate,
       runtimeModeLimits,
+      fullAccessDowngraded,
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(
         Effect.catchCause(recoverRefreshFailure),
