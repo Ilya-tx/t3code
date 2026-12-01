@@ -71,7 +71,13 @@ import {
   EnvironmentSpeechStatus,
   EnvironmentSpeechTranscriptionResult,
 } from "./speech.ts";
-import { ReadAloudError, ReadAloudRequest, ReadAloudStatus } from "./readAloud.ts";
+import {
+  ReadAloudError,
+  ReadAloudPrepareRequest,
+  ReadAloudPrepareResult,
+  ReadAloudRequest,
+  ReadAloudStatus,
+} from "./readAloud.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -1004,6 +1010,15 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
       payload: ReadAloudRequest,
       success: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
       error: [...EnvironmentScopedOperationErrors, ReadAloudError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    // Never fails over the model: the deterministic text is the fallback.
+    HttpApiEndpoint.post("prepareReadAloud", "/api/voice/read-aloud/prepare", {
+      headers: OptionalBearerHeaders,
+      payload: ReadAloudPrepareRequest,
+      success: ReadAloudPrepareResult,
+      error: EnvironmentScopedOperationErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

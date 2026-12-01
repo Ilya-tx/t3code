@@ -209,3 +209,61 @@ describe("what read aloud says", () => {
     ).toEqual(["New reply."]);
   });
 });
+
+describe("read aloud with cleanup", () => {
+  const whole = (enabled: { value: boolean }) => {
+    const tracker = createReplyTracker({
+      threadId,
+      startsEmpty: false,
+      wholeMessages: () => enabled.value,
+    });
+    tracker.observe(state([]));
+    return tracker;
+  };
+  const replies = (step: { speak: ReadonlyArray<unknown> }) =>
+    step.speak.map((item) => (typeof item === "string" ? item : (item as { reply: string }).reply));
+
+  it("waits for a message to finish and hands it over whole", () => {
+    const tracker = whole({ value: true });
+    expect(tracker.observe(state([said("a", "# Plan\n\nFirst. Sec")]))).toEqual(quiet);
+    expect(tracker.observe(state([said("a", "# Plan\n\nFirst. Second.")]))).toEqual(quiet);
+    const step = tracker.observe(state([done("a", "# Plan\n\nFirst. Second.")]));
+    expect(replies(step)).toEqual(["# Plan\n\nFirst. Second."]);
+    expect(tracker.observe(state([done("a", "# Plan\n\nFirst. Second.")]))).toEqual(quiet);
+  });
+
+  it("streams sentences as before when cleanup is off", () => {
+    const tracker = whole({ value: false });
+    expect(tracker.observe(state([said("a", "First. Sec")])).speak).toEqual(["First."]);
+  });
+
+  it("decides per message, so a toggle applies from the next message", () => {
+    const enabled = { value: false };
+    const tracker = whole(enabled);
+    expect(tracker.observe(state([said("a", "One. Tw")])).speak).toEqual(["One."]);
+    enabled.value = true;
+    expect(tracker.observe(state([done("a", "One. Two.")])).speak).toEqual(["Two."]);
+    const step = tracker.observe(state([done("a", "One. Two."), done("b", "Three.")]));
+    expect(replies(step)).toEqual(["Three."]);
+  });
+
+  it("drops an interrupted or blank message without cleaning it up", () => {
+    const tracker = whole({ value: true });
+    tracker.observe(state([said("a", "Half")]));
+    expect(
+      tracker.observe(state([said("a", "Half", { streaming: false, status: "interrupted" })])),
+    ).toEqual({ stop: true, speak: [] });
+    tracker.observe(state([said("b", "")]));
+    expect(tracker.observe(state([done("b", "  ")]))).toEqual(quiet);
+  });
+
+  it("shares one budget between the messages of a run", () => {
+    const tracker = whole({ value: true });
+    tracker.observe(state([said("a", "")]));
+    const first = tracker.observe(state([done("a", "One.")])).speak[0];
+    tracker.observe(state([done("a", "One."), said("b", "")]));
+    const second = tracker.observe(state([done("a", "One."), done("b", "Two.")])).speak[0];
+    expect(typeof first === "object" && typeof second === "object").toBe(true);
+    expect((first as { budget: unknown }).budget).toBe((second as { budget: unknown }).budget);
+  });
+});

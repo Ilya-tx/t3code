@@ -442,3 +442,11 @@ export function createSpeechBudget(limit: number = READ_ALOUD_MAX_REPLY_CHARS) {
     },
   };
 }
+
+/**
+ * The whole of a finished Markdown reply as plain speakable text, one sentence per paragraph so
+ * splitting it again keeps the same sentences.
+ */
+export function prepareReadAloudText(markdown: string): string {
+  return createSpeechTextStream().finish(markdown).join("\n\n");
+}

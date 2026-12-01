@@ -1,0 +1,82 @@
+import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/shell";
+import * as DateTime from "effect/DateTime";
+import * as Predicate from "effect/Predicate";
+
+export interface ActiveWatchdog {
+  readonly taskId: string;
+  readonly label: string;
+  readonly startedAtMs: number;
+}
+
+const DEFAULT_TIMEOUT_SECONDS = 600;
+// A server restart ends its commands without a wake, so a row past its timeout is stale.
+const STALE_GRACE_MS = 60_000;
+
+// Bare, or after an MCP server prefix such as `mcp__t3-code__`.
+const WATCHDOG_RUN = /(?:^|[_/.:-])watchdog_run$/;
+const WATCHDOG_CANCEL = /(?:^|[_/.:-])watchdog_cancel$/;
+
+const taskIdOf = (output: unknown) => {
+  if (!Predicate.isObject(output)) return undefined;
+  const taskId = Reflect.get(output, "taskId");
+  return typeof taskId === "string" && taskId.startsWith("watchdog:") ? taskId : undefined;
+};
+
+const field = (input: unknown, key: string) =>
+  Predicate.isObject(input) ? Reflect.get(input, key) : undefined;
+
+const labelOf = (input: unknown) => {
+  const label = field(input, "label");
+  if (typeof label === "string" && label.trim()) return label.trim();
+  const command = field(input, "command");
+  const firstLine = typeof command === "string" ? (command.trim().split("\n")[0] ?? "") : "";
+  return firstLine.length > 80 ? `${firstLine.slice(0, 79)}…` : firstLine;
+};
+
+/**
+ * Watchdog commands this thread backgrounded that have not woken it yet. A wake's notice
+ * starts with the task id, and a cancel's result names it.
+ */
+export function deriveActiveWatchdogs(
+  turnItems: ReadonlyArray<ThreadStructureTurnItem>,
+  nowMs: number,
+): ReadonlyArray<ActiveWatchdog> {
+  const started = new Map<string, ActiveWatchdog & { readonly expiresAtMs: number }>();
+  const ended = new Set<string>();
+  const notices: Array<string> = [];
+  for (const item of turnItems) {
+    if (item.type === "notification") {
+      if (item.source.kind === "command" && item.detail?.startsWith("Watchdog watchdog:")) {
+        notices.push(item.detail);
+      }
+      continue;
+    }
+    if (item.type !== "dynamic_tool" || item.status !== "completed") continue;
+    const taskId = taskIdOf(item.output);
+    if (taskId === undefined) continue;
+    if (WATCHDOG_CANCEL.test(item.toolName ?? "")) {
+      ended.add(taskId);
+      continue;
+    }
+    if (!WATCHDOG_RUN.test(item.toolName ?? "")) continue;
+    const at = item.startedAt ?? item.completedAt;
+    if (at === null) continue;
+    const startedAtMs = DateTime.toEpochMillis(at);
+    const timeout = field(item.input, "timeoutSeconds");
+    const timeoutSeconds =
+      typeof timeout === "number" && timeout > 0 ? timeout : DEFAULT_TIMEOUT_SECONDS;
+    started.set(taskId, {
+      taskId,
+      label: labelOf(item.input) || taskId,
+      startedAtMs,
+      expiresAtMs: startedAtMs + timeoutSeconds * 1000 + STALE_GRACE_MS,
+    });
+  }
+  for (const notice of notices) {
+    const taskId = /^Watchdog (watchdog:\S+) /.exec(notice)?.[1];
+    if (taskId !== undefined) ended.add(taskId);
+  }
+  return [...started.values()]
+    .filter((task) => !ended.has(task.taskId) && task.expiresAtMs > nowMs)
+    .map(({ taskId, label, startedAtMs }) => ({ taskId, label, startedAtMs }));
+}

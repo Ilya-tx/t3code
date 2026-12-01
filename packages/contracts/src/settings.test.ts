@@ -550,6 +550,26 @@ describe("voice settings", () => {
     }
   });
 
+  it("makes replies speakable by default with the built-in prompt", () => {
+    const decoded = decodeClientSettings({});
+    expect(decoded.readAloudCleanupEnabled).toBe(true);
+    expect(decoded.readAloudCleanupPrompt).toEqual({ mode: "default", customInstructions: "" });
+    expect(
+      decodeClientSettingsPatch({
+        readAloudCleanupEnabled: false,
+        readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
+      }),
+    ).toEqual({
+      readAloudCleanupEnabled: false,
+      readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
+    });
+    expect(() =>
+      decodeClientSettingsPatch({
+        readAloudCleanupPrompt: { mode: "custom", customInstructions: "x".repeat(10_001) },
+      }),
+    ).toThrow();
+  });
+
   it("keeps the correction cue personal and project vocabulary on the environment", () => {
     expect(decodeClientSettings({}).speechCorrectionWord).toBe("");
     expect(() => decodeClientSettingsPatch({ speechCorrectionWord: "x".repeat(51) })).toThrow();

@@ -1,0 +1,183 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  type ReadAloudPrepareRequest,
+  TextGenerationError,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+import { TestClock } from "effect/testing";
+
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as ReadAloudCleanup from "./readAloudCleanup.ts";
+
+const REPLY =
+  "## Result\n\n- All **12** tests passed in `apps/server`.\n- See https://example.com.";
+const DETERMINISTIC = "Result\n\nAll 12 tests passed in.\n\nSee.";
+
+const request = (
+  text: string,
+  prompt: ReadAloudPrepareRequest["options"]["readAloudCleanupPrompt"] = {
+    mode: "default",
+    customInstructions: "",
+  },
+): ReadAloudPrepareRequest => ({ text, options: { readAloudCleanupPrompt: prompt } });
+
+const cleanupWith = (
+  generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
+) =>
+  ReadAloudCleanup.layer.pipe(
+    Layer.provide(
+      Layer.mock(TextGeneration.TextGeneration)({ generateTranscriptionPostProcessing: generate }),
+    ),
+    Layer.provide(
+      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+    ),
+    Layer.provide(
+      Layer.mock(ServerSettings.ServerSettingsService)({
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      }),
+    ),
+    Layer.provide(NodeServices.layer),
+  );
+
+const prepare = (input: ReadAloudPrepareRequest) =>
+  Effect.flatMap(ReadAloudCleanup.ReadAloudCleanup, (cleanup) => cleanup.prepare(input));
+
+it.effect("rewrites the whole reply with the cleanup model and its default prompt", () =>
+  Effect.gen(function* () {
+    const prompts = yield* Ref.make<string[]>([]);
+    const result = yield* prepare(request(REPLY)).pipe(
+      Effect.provide(
+        cleanupWith((input) =>
+          Ref.update(prompts, (all) => [...all, input.prompt]).pipe(
+            Effect.as({ transcription: "  All twelve tests passed.  " }),
+          ),
+        ),
+      ),
+    );
+    assert.deepStrictEqual(result, { text: "All twelve tests passed.", cleaned: true });
+    const [prompt] = yield* Ref.get(prompts);
+    assert.isTrue(prompt?.startsWith(DEFAULT_READ_ALOUD_CLEANUP_PROMPT));
+    assert.isTrue(prompt?.includes(`<reply>\n${REPLY}\n</reply>`));
+    assert.isTrue(prompt?.includes(`"transcription"`));
+  }),
+);
+
+it.effect("uses custom instructions, and the default when they are blank", () =>
+  Effect.gen(function* () {
+    const prompts = yield* Ref.make<string[]>([]);
+    const layer = cleanupWith((input) =>
+      Ref.update(prompts, (all) => [...all, input.prompt]).pipe(
+        Effect.as({ transcription: "Okay." }),
+      ),
+    );
+    yield* prepare(request(REPLY, { mode: "custom", customInstructions: "Be brief." })).pipe(
+      Effect.provide(layer),
+    );
+    yield* prepare(request(REPLY, { mode: "custom", customInstructions: "   " })).pipe(
+      Effect.provide(layer),
+    );
+    const [custom, blank] = yield* Ref.get(prompts);
+    assert.isTrue(custom?.startsWith("Be brief.\n\n<reply>"));
+    assert.isTrue(blank?.startsWith(DEFAULT_READ_ALOUD_CLEANUP_PROMPT));
+  }),
+);
+
+it.effect("falls back to the deterministic text when the model fails", () =>
+  Effect.gen(function* () {
+    const result = yield* prepare(request(REPLY)).pipe(
+      Effect.provide(
+        cleanupWith(() =>
+          Effect.fail(
+            new TextGenerationError({
+              operation: "generateTranscriptionPostProcessing",
+              detail: "No provider.",
+            }),
+          ),
+        ),
+      ),
+    );
+    assert.deepStrictEqual(result, { text: DETERMINISTIC, cleaned: false });
+  }),
+);
+
+it.effect("falls back when the model dies or returns nothing", () =>
+  Effect.gen(function* () {
+    const died = yield* prepare(request(REPLY)).pipe(
+      Effect.provide(cleanupWith(() => Effect.die("boom"))),
+    );
+    assert.deepStrictEqual(died, { text: DETERMINISTIC, cleaned: false });
+    const empty = yield* prepare(request(REPLY)).pipe(
+      Effect.provide(cleanupWith(() => Effect.succeed({ transcription: "  \n " }))),
+    );
+    assert.deepStrictEqual(empty, { text: DETERMINISTIC, cleaned: false });
+  }),
+);
+
+it.effect("falls back when the model is slower than the timeout", () =>
+  Effect.gen(function* () {
+    const fiber = yield* prepare(request(REPLY)).pipe(
+      Effect.provide(cleanupWith(() => Effect.never)),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust(ReadAloudCleanup.READ_ALOUD_CLEANUP_TIMEOUT);
+    assert.deepStrictEqual(yield* Fiber.join(fiber), { text: DETERMINISTIC, cleaned: false });
+  }),
+);
+
+it.effect("skips the model for a blank reply", () =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make(0);
+    const result = yield* prepare(request("  \n")).pipe(
+      Effect.provide(
+        cleanupWith(() => Ref.update(calls, (n) => n + 1).pipe(Effect.as({ transcription: "x" }))),
+      ),
+    );
+    assert.deepStrictEqual(result, { text: "", cleaned: false });
+    assert.strictEqual(yield* Ref.get(calls), 0);
+  }),
+);
+
+it.effect("uses the configured cleanup model", () =>
+  Effect.gen(function* () {
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "fast" };
+    const used = yield* Ref.make<unknown>(null);
+    yield* prepare(request(REPLY)).pipe(
+      Effect.provide(
+        ReadAloudCleanup.layer.pipe(
+          Layer.provide(
+            Layer.mock(TextGeneration.TextGeneration)({
+              generateTranscriptionPostProcessing: (input) =>
+                Ref.set(used, input.modelSelection).pipe(Effect.as({ transcription: "Done." })),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          ),
+          Layer.provide(
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                textGenerationModelSelection: selection,
+              }),
+            }),
+          ),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    const chosen = (yield* Ref.get(used)) as { instanceId: string; model: string } | null;
+    assert.deepStrictEqual(
+      { instanceId: chosen?.instanceId, model: chosen?.model },
+      { instanceId: "codex", model: "fast" },
+    );
+  }),
+);

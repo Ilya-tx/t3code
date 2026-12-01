@@ -1,12 +1,21 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { getReadAloudStatus, synthesizeReadAloud } from "@t3tools/client-runtime/voice-input";
-import { ReadAloudError, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  getReadAloudStatus,
+  prepareReadAloud,
+  synthesizeReadAloud,
+} from "@t3tools/client-runtime/voice-input";
+import {
+  READ_ALOUD_PREPARE_MAX_CHARS,
+  ReadAloudError,
+  type EnvironmentId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 
 import { toastManager } from "../components/ui/toast";
-import { updateClientSettings } from "../hooks/useSettings";
+import { getClientSettings, updateClientSettings } from "../hooks/useSettings";
 import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { runEnvironmentSpeech } from "../speech/runEnvironmentSpeech";
@@ -15,6 +24,7 @@ import { readPreparedConnection } from "../state/session";
 import { environmentThreadDetails } from "../state/threads";
 import { createAudioPlayer } from "./audioPlayer";
 import { createReplyTracker } from "./replyTracker";
+import { createSpeakableFeed } from "./speakableFeed";
 import { createSpeechQueue } from "./speechQueue";
 
 const isReadAloudError = Schema.is(ReadAloudError);
@@ -67,13 +77,31 @@ const queue = createSpeechQueue({
   },
   onError: (error) => {
     watch?.tracker.silence();
+    feed.stop();
     reportProblem(error);
   },
+});
+// One cleanup request per finished message, never per sentence; it falls back to the plain text.
+const feed = createSpeakableFeed({
+  prepare: async (text, signal) => {
+    if (watch === null) throw new ReadAloudError({ reason: "unavailable" });
+    const result = await runEnvironmentSpeech(
+      prepareReadAloud(
+        voiceConnection(watch.environmentId),
+        text.slice(0, READ_ALOUD_PREPARE_MAX_CHARS),
+        getClientSettings().readAloudCleanupPrompt,
+      ),
+      { signal },
+    );
+    return result.text;
+  },
+  speak: (sentences) => queue.enqueue(sentences),
 });
 
 function reportProblem(error: unknown) {
   if (isReadAloudError(error) && error.reason === "missing-key") {
     appAtomRegistry.set(readAloudProblemAtom, "missing-key");
+    feed.stop();
     queue.stop();
     void updateClientSettings({ readAloudEnabled: false });
     toastManager.add({
@@ -101,6 +129,7 @@ function reportProblem(error: unknown) {
 function release() {
   watch?.unsubscribe?.();
   watch = null;
+  feed.stop();
   queue.stop();
 }
 
@@ -115,7 +144,11 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
     watch = {
       key,
       environmentId: threadRef.environmentId,
-      tracker: createReplyTracker({ threadId: threadRef.threadId, startsEmpty: !isServerThread }),
+      tracker: createReplyTracker({
+        threadId: threadRef.threadId,
+        startsEmpty: !isServerThread,
+        wholeMessages: () => getClientSettings().readAloudCleanupEnabled,
+      }),
       holders: 0,
       unsubscribe: null,
     };
@@ -127,8 +160,11 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
       environmentThreadDetails.stateAtom(threadRef),
       (state) => {
         const step = current.tracker.observe(state);
-        if (step.stop) queue.stop();
-        queue.enqueue(step.speak);
+        if (step.stop) {
+          feed.stop();
+          queue.stop();
+        }
+        feed.push(step.speak);
       },
       { immediate: true },
     );
@@ -145,6 +181,7 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
 export function silenceReadAloud() {
   if (watch === null) return;
   watch.tracker.silence();
+  feed.stop();
   queue.stop();
   // Some browsers only allow sound after a gesture, such as this one.
   player.unlock();

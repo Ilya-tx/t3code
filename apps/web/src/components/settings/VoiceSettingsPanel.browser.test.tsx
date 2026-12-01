@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import type * as Effect from "effect/Effect";
 import {
+  DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
   EnvironmentId,
   type EnvironmentSpeechModel,
   type EnvironmentSpeechStatus,
@@ -703,6 +704,39 @@ it("keeps a missing destination selected without claiming it cannot transcribe",
     .element(screen.getByRole("combobox", { name: "Transcribe with" }))
     .toHaveTextContent("Chosen environment (unavailable)");
   await expect.element(screen.getByText(/can’t transcribe audio/)).not.toBeInTheDocument();
+});
+
+it("makes replies speakable by default and edits its own instructions", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloudCleanupEnabled: true,
+    readAloudCleanupPrompt: { mode: "default", customInstructions: "" },
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  const toggle = screen.getByRole("switch", { name: "Make replies speakable" });
+  await expect.element(toggle).toBeChecked();
+  const instructions = screen.getByRole("combobox", { name: "Read-aloud cleanup instructions" });
+  await expect.element(instructions).toHaveTextContent("Built-in");
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  const flip = () => act(() => (toggle.element() as HTMLElement).click());
+  await flip();
+  await expect.element(toggle).not.toBeChecked();
+  await expect.element(instructions).not.toBeInTheDocument();
+  expect(getClientSettings().readAloudCleanupEnabled).toBe(false);
+
+  await flip();
+  await instructions.click();
+  await screen.getByRole("option", { name: "Custom" }).click();
+  const custom = screen.getByRole("textbox", { name: "Custom read-aloud cleanup instructions" });
+  await expect.element(custom).toHaveValue(DEFAULT_READ_ALOUD_CLEANUP_PROMPT);
+  expect(getClientSettings().readAloudCleanupPrompt.mode).toBe("custom");
 });
 
 it("shows the model's effective language and restores the saved preference when supported again", async () => {

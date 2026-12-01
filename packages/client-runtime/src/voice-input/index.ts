@@ -23,6 +23,7 @@ export {
   getEnvironmentSpeechStatus,
   getEnvironmentSpeechStreamUrl,
   getReadAloudStatus,
+  prepareReadAloud,
   synthesizeReadAloud,
   getSpeechModelDownloadOutcome,
   installEnvironmentSpeechModel,

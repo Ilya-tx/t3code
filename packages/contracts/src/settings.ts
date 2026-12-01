@@ -54,6 +54,7 @@ import {
   ProviderDriverKind,
 } from "./providerInstance.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
+import { ReadAloudCleanupPromptSettings } from "./readAloud.ts";
 import {
   CloudSpeechModelId,
   SpeechAcceleration,
@@ -618,6 +619,13 @@ export const ClientSettingsSchema = Schema.Struct({
   speechCorrectionWord: SpeechCorrectionCue.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** This device speaks assistant replies aloud as they arrive. */
   readAloudEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Rewrite each reply into speakable prose with the cleanup model before it is read aloud. */
+  readAloudCleanupEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  readAloudCleanupPrompt: ReadAloudCleanupPromptSettings.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({ mode: "default" as const, customInstructions: "" }),
+    ),
+  ),
   // A locale code or "system". Open string so new locales and downgrades need no migration.
   language: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("en"))),
   snapShotEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
@@ -2252,6 +2260,8 @@ export const ClientSettingsPatch = Schema.Struct({
   speechPostProcessingPrompt: Schema.optionalKey(SpeechPostProcessingPromptSettings),
   speechCorrectionWord: Schema.optionalKey(SpeechCorrectionCue),
   readAloudEnabled: Schema.optionalKey(Schema.Boolean),
+  readAloudCleanupEnabled: Schema.optionalKey(Schema.Boolean),
+  readAloudCleanupPrompt: Schema.optionalKey(ReadAloudCleanupPromptSettings),
   language: Schema.optionalKey(Schema.String),
   snapShotEnabled: Schema.optionalKey(Schema.Boolean),
   snapShotIncludeAccessibility: Schema.optionalKey(Schema.Boolean),

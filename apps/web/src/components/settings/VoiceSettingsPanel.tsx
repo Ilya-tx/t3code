@@ -19,6 +19,7 @@ import {
   AuthSettingsWriteScope,
   CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
+  DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
   DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
   type EnvironmentId,
   type EnvironmentSpeechModel,
@@ -1919,6 +1920,86 @@ export function VoiceSettingsPanel() {
               />
             }
           />
+        ) : null}
+      </SettingsSection>
+
+      <SettingsSection id="voice-read-aloud" title={gt("Read aloud")}>
+        <SettingsRow
+          {...setting("read-aloud-cleanup")}
+          description={gt(
+            "Turns Markdown, file paths, and jargon into natural spoken English before a reply is read aloud. Sends each finished reply to the cleanup model.",
+          )}
+          control={
+            <Switch
+              aria-label={gt("Make replies speakable")}
+              checked={settings.readAloudCleanupEnabled}
+              onCheckedChange={(checked) =>
+                void updateClientSettings({ readAloudCleanupEnabled: checked })
+              }
+            />
+          }
+        />
+        {settings.readAloudCleanupEnabled ? (
+          <SettingsRow
+            title={gt("Instructions")}
+            description={
+              settings.readAloudCleanupPrompt.mode === "custom"
+                ? gt("Your own instructions for spoken replies.")
+                : gt("Keep every verdict, number, and question; drop code, paths, and links.")
+            }
+            control={
+              <Select
+                value={settings.readAloudCleanupPrompt.mode}
+                onValueChange={(value) => {
+                  if (value === "default" || value === "custom")
+                    void updateClientSettings({
+                      readAloudCleanupPrompt: {
+                        mode: value,
+                        customInstructions:
+                          value === "custom" &&
+                          !settings.readAloudCleanupPrompt.customInstructions.trim()
+                            ? DEFAULT_READ_ALOUD_CLEANUP_PROMPT
+                            : settings.readAloudCleanupPrompt.customInstructions,
+                      },
+                    });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt("Read-aloud cleanup instructions")}>
+                  <SelectValue>
+                    {settings.readAloudCleanupPrompt.mode === "custom"
+                      ? gt("Custom")
+                      : gt("Built-in")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="default">
+                    <T>Built-in</T>
+                  </SelectItem>
+                  <SelectItem value="custom">
+                    <T>Custom</T>
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          >
+            {settings.readAloudCleanupPrompt.mode === "custom" ? (
+              <div className="mt-3 pb-2">
+                <Textarea
+                  aria-label={gt("Custom read-aloud cleanup instructions")}
+                  maxLength={10_000}
+                  value={settings.readAloudCleanupPrompt.customInstructions}
+                  onChange={(event) =>
+                    void updateClientSettings({
+                      readAloudCleanupPrompt: {
+                        mode: "custom",
+                        customInstructions: event.target.value,
+                      },
+                    })
+                  }
+                />
+              </div>
+            ) : null}
+          </SettingsRow>
         ) : null}
       </SettingsSection>
     </SettingsPageContainer>

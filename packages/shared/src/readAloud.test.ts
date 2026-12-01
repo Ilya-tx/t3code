@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   createSpeechBudget,
   createSpeechTextStream,
+  prepareReadAloudText,
   READ_ALOUD_MAX_REPLY_CHARS,
 } from "./readAloud.ts";
 
@@ -339,5 +340,19 @@ describe("reply cost cap", () => {
     const early = createSpeechBudget(10);
     expect(early.take(["abcd.", "too long.", "x."])).toEqual(["abcd."]);
     expect(early.take(["y."])).toEqual([]);
+  });
+});
+
+describe("prepareReadAloudText", () => {
+  it("gives a whole reply as plain sentences that split back the same way", () => {
+    const text = prepareReadAloudText(
+      "## Result\n\n- All **12** tests passed.\n- See [the docs](https://example.com).\n\n```sh\nvp test\n```\nDone",
+    );
+    expect(text).toBe("Result\n\nAll 12 tests passed.\n\nSee the docs.\n\nDone");
+    expect(speak(text)).toEqual(["Result", "All 12 tests passed.", "See the docs.", "Done"]);
+  });
+
+  it("is empty for a reply with nothing to say", () => {
+    expect(prepareReadAloudText("```ts\nconst a = 1;\n```")).toBe("");
   });
 });

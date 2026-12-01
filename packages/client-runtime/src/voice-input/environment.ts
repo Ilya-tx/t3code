@@ -12,6 +12,7 @@ import type {
   SpeechModelUnloadTimeout,
   SpeechTranscriptionOptions,
   SpeechPostProcessingOptions,
+  ReadAloudCleanupPromptSettings,
 } from "@t3tools/contracts";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
@@ -29,6 +30,8 @@ const isCloudSpeechError = Schema.is(CloudSpeechError);
 const isReadAloudError = Schema.is(ReadAloudError);
 // The environment may spend 30s on a Keychain prompt and 30s on synthesis.
 const READ_ALOUD_TIMEOUT_MS = 70_000;
+// The environment gives up on its cleanup model after 8s and answers with the plain text.
+const READ_ALOUD_PREPARE_TIMEOUT_MS = 15_000;
 type EnvironmentApiClient<G extends "voice" | "auth"> = Effect.Success<
   ReturnType<typeof makeEnvironmentHttpApiGroupClient<G>>
 >;
@@ -361,3 +364,22 @@ export const synthesizeReadAloud = (prepared: PreparedConnection, text: string) 
         : error,
     ),
   );
+
+/**
+ * A finished reply rewritten as speakable prose by the environment's cleanup model, or its plain
+ * text when the model is unavailable or slow. One request per reply, before it is split up.
+ */
+export const prepareReadAloud = (
+  prepared: PreparedConnection,
+  text: string,
+  readAloudCleanupPrompt: ReadAloudCleanupPromptSettings,
+) =>
+  request({
+    group: "voice",
+    prepared,
+    method: "POST",
+    timeoutMs: READ_ALOUD_PREPARE_TIMEOUT_MS,
+    path: (urls) => urls.prepareReadAloud(),
+    run: ({ client, headers }) =>
+      client.prepareReadAloud({ headers, payload: { text, options: { readAloudCleanupPrompt } } }),
+  });

@@ -514,3 +514,79 @@ effectIt.effect("tells the client why transcript cleanup failed", () =>
     expect(yield* Effect.promise(() => response.text())).toContain(detail);
   }),
 );
+
+effectIt.effect("prepares speakable read-aloud text, falling back when cleanup fails", () =>
+  Effect.gen(function* () {
+    const scopes = new Set<AuthEnvironmentScope>();
+    const generate = vi.fn((input: { prompt: string }) =>
+      input.prompt.includes("break")
+        ? Effect.fail(
+            new TextGenerationError({
+              operation: "generateTranscriptionPostProcessing",
+              detail: "",
+            }),
+          )
+        : Effect.succeed({ transcription: " I updated the main speech file. " }),
+    );
+    const cleanup = Layer.mergeAll(
+      dependencies,
+      Layer.succeed(
+        TextGeneration.TextGeneration,
+        TextGeneration.TextGeneration.of({
+          generateCommitMessage: () => Effect.die("not used"),
+          generatePrContent: () => Effect.die("not used"),
+          generateBranchName: () => Effect.die("not used"),
+          generateThreadTitle: () => Effect.die("not used"),
+          generateReviewGuide: () => Effect.die("not used"),
+          generateTranscriptionPostProcessing: generate,
+        }),
+      ),
+    );
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      HttpApiBuilder.layer(HttpApi.make("environment").add(EnvironmentVoiceHttpApi)).pipe(
+        Layer.provide(speechHttpApiLayer),
+        Layer.provide(principalWith(scopes)),
+        Layer.provide(Layer.mock(SpeechService.SpeechService)({})),
+        Layer.provide(cleanup),
+        Layer.provide(NodeServices.layer),
+        Layer.provide(HttpServer.layerServices),
+      ),
+      { disableLogger: true },
+    );
+    yield* Effect.addFinalizer(() => Effect.promise(dispose));
+    const context = yield* Layer.build(Layer.mergeAll(cleanup, NodeServices.layer));
+    const prepare = (text: string) =>
+      Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/voice/read-aloud/prepare", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              text,
+              options: { readAloudCleanupPrompt: { mode: "default", customInstructions: "" } },
+            }),
+          }),
+          context,
+        ),
+      );
+    const markdown = "## Done\n\nI updated `apps/server/src/speech/http.ts`.";
+    expect((yield* prepare(markdown)).status).toBe(403);
+    expect(generate).not.toHaveBeenCalled();
+
+    scopes.add(AuthOrchestrationOperateScope);
+    const cleaned = yield* prepare(markdown);
+    expect(cleaned.status).toBe(200);
+    expect(yield* Effect.promise(() => cleaned.json())).toEqual({
+      text: "I updated the main speech file.",
+      cleaned: true,
+    });
+    const failed = yield* prepare("**Please break** this.");
+    expect(failed.status).toBe(200);
+    expect(yield* Effect.promise(() => failed.json())).toEqual({
+      text: "Please break this.",
+      cleaned: false,
+    });
+    expect((yield* prepare("")).status).toBe(400);
+    expect(generate).toHaveBeenCalledTimes(2);
+  }),
+);

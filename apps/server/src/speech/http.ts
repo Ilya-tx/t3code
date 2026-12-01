@@ -30,6 +30,7 @@ import {
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as ReadAloud from "./ReadAloud.ts";
+import * as ReadAloudCleanup from "./readAloudCleanup.ts";
 import * as SpeechService from "./SpeechService.ts";
 
 const MAX_TRANSCRIBE_BODY_BYTES = SpeechService.MAX_SPEECH_BYTES + SPEECH_MAX_OPTIONS_BYTES + 4;
@@ -85,6 +86,7 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
     const cloud = yield* CloudSpeech.CloudSpeech;
     const postProcessing = yield* SpeechPostProcessing.SpeechPostProcessing;
     const readAloud = yield* ReadAloud.ReadAloud;
+    const readAloudCleanup = yield* ReadAloudCleanup.ReadAloudCleanup;
     const guard = Effect.fnUntraced(function* (
       endpoint: string,
       scope: AuthEnvironmentScope = AuthOrchestrationOperateScope,
@@ -257,6 +259,13 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         }),
       )
       .handle(
+        "prepareReadAloud",
+        Effect.fn("environment.voice.prepareReadAloud")(function* (args) {
+          yield* guard(args.endpoint.name);
+          return yield* readAloudCleanup.prepare(args.payload);
+        }),
+      )
+      .handle(
         "postProcess",
         Effect.fn("environment.voice.postProcess")(function* (args) {
           yield* guard(args.endpoint.name);
@@ -274,4 +283,7 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         }),
       );
   }),
-).pipe(Layer.provide(bodyLimit), Layer.provide(SpeechPostProcessing.layer));
+).pipe(
+  Layer.provide(bodyLimit),
+  Layer.provide(Layer.mergeAll(SpeechPostProcessing.layer, ReadAloudCleanup.layer)),
+);
