@@ -71,9 +71,11 @@ between turns.
 - A cough or a tap does not count as speech, and a turn with nothing said is
   not sent.
 - Live voice stays on after a reload, but the microphone only opens after you
-  turn it on or press **Start listening** in that thread.
-- If the composer holds text you typed, listening pauses so nothing you said is
-  merged into it. Send or clear the draft and it listens again.
+  turn it on or press **Start listening** in that thread. Switching to another
+  thread stops listening until you press it there.
+- If the composer holds text you typed, or the agent asked a question, listening
+  pauses so nothing you said is merged into it. Send or clear the draft, or
+  answer the question, and it listens again.
 - After several turns in a row with nothing heard, or repeated errors,
   listening pauses until you press **Resume listening**.
 - **Pause before sending** sets how long you can stop talking before the turn is

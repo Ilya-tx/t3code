@@ -442,4 +442,18 @@ describe("hands-free turn taking", () => {
     c.result("empty");
     expect(c.state.phase).toBe("cooldown");
   });
+
+  it("ends an interrupt when a new reply starts while paused, so resuming waits for it", () => {
+    const c = conversation(RUNNING);
+    c.gate({ threadRunning: true, replyActive: true });
+    c.send({ type: "interrupt", now: c.now });
+    c.gate(RUNNING);
+    c.result("blocked");
+    expect(c.state.phase).toBe("paused");
+    expect(c.state.bargeIn).toBe(true);
+    c.gate({ threadRunning: true, replyActive: true });
+    expect(c.state.bargeIn).toBe(false);
+    c.send({ type: "resume", now: c.now });
+    expect(c.state.phase).toBe("speaking");
+  });
 });

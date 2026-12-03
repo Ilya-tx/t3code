@@ -12,13 +12,13 @@ export type HandsFreePhase =
   | "waiting-reply"
   | "speaking"
   | "cooldown"
-  /** Waiting on the person: a typed draft or missing voice setup keeps the microphone shut. */
+  /** Waiting on the person: a typed draft, a question to answer, or voice setup keeps it shut. */
   | "held"
   /** Stopped retrying after repeated failures or silence; only the person resumes it. */
   | "paused";
 
 /** Why the microphone may not open now, whatever the conversation wants. */
-export type HandsFreeHold = "draft" | "setup";
+export type HandsFreeHold = "draft" | "question" | "setup";
 
 export type HandsFreePauseReason = "errors" | "no-speech" | "blocked";
 
@@ -327,15 +327,17 @@ export function transitionHandsFree(
     }
 
     case "gate": {
+      // A new reply ends an interrupt in every phase, so resuming waits for it to finish.
+      const newReply = event.gate.replyActive && !state.gate.replyActive;
       const next = {
         ...state,
         gate: event.gate,
         sentAt: busy(event.gate) ? null : state.sentAt,
+        bargeIn: newReply ? false : state.bargeIn,
       };
       if (state.phase === "paused" || state.phase === "submitting") return step(next);
       // A new reply starting after an interrupt must not be heard as the person's next turn.
-      if (state.bargeIn && event.gate.replyActive && !state.gate.replyActive)
-        return step(closeForAgent({ ...next, bargeIn: false }));
+      if (state.bargeIn && newReply) return step(closeForAgent(next));
       if (handsFreeWantsMicrophone(state.phase)) {
         return step(busy(event.gate) && !state.bargeIn ? closeForAgent(next) : next);
       }

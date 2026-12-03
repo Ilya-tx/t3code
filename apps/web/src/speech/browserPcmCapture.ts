@@ -18,6 +18,19 @@ type PreparedBrowserTranscription = PreparedVoiceTranscription & {
   readonly streaming?: VoiceStreamingSession & { readonly feed: (pcm: Float32Array) => void };
 };
 
+/**
+ * Settles with `work`, or rejects as soon as `signal` aborts: a browser call that never settles
+ * must not keep a cancelled capture, and the next recording waiting on it, pending forever.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 export function createBrowserPcmCapture(
   input: {
     readonly getMicrophoneId: () => string | Promise<string>;
@@ -101,8 +114,7 @@ export function createBrowserPcmCapture(
       try {
         const context = new AudioContext();
         audioContext = context;
-        await context.audioWorklet.addModule(workletUrl);
-        captureSignal.throwIfAborted();
+        await untilAborted(context.audioWorklet.addModule(workletUrl), captureSignal);
         const node = new AudioWorkletNode(context, "t3-pcm-capture", { channelCount: 1 });
         worklet = node;
         node.port.onmessage = ({
@@ -139,8 +151,7 @@ export function createBrowserPcmCapture(
         context.createMediaStreamSource(captured).connect(node);
         // The processor emits silence, keeping the graph active without microphone playback.
         node.connect(context.destination);
-        await context.resume();
-        captureSignal.throwIfAborted();
+        await untilAborted(context.resume(), captureSignal);
       } catch (error) {
         cleanupCapture();
         throw error;

@@ -2554,12 +2554,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const handsFreeSilenceMs = useClientSettings((current) => current.readAloudHandsFreeSilenceMs);
   const speechMissingModel =
     speechInput.status?.supported === true && speechInput.status.state === "missing-model";
+  // What the editor shows: a question's typed answer, or the thread's prompt.
+  const editorText = isLiteralPendingAnswer
+    ? (activePendingProgress?.customAnswer ?? prompt)
+    : prompt;
   const handsFree = useHandsFreeConversation({
     liveVoiceOn,
     allowed: handsFreeAllowed,
     ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
+    armKey: composerDraftTargetKey,
+    armIsDraft: typeof composerDraftTarget === "string",
     threadRunning: phase === "running" || phase === "connecting",
-    draftHasText: prompt.trim().length > 0,
+    draftHasText: editorText.trim().length > 0,
+    questionPending: incomingPendingUserInputs.length > 0,
     silenceMs: handsFreeSilenceMs,
     speech: {
       ...speechInput,
@@ -4334,6 +4341,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             {handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
               <LiveVoiceBar
                 phase={handsFree.phase}
+                hold={handsFree.hold}
                 pauseReason={handsFree.pauseReason}
                 level={speechInput.level}
                 microphoneReady={handsFree.microphoneReady}

@@ -54,7 +54,7 @@ it("falls back to the system default when the saved microphone is gone, and repo
   expect(microphone).toHaveBeenCalledTimes(3);
 });
 
-it("releases the microphone at once when cancelled while the audio worklet is still loading", async () => {
+it("releases the microphone and fails the start at once when cancelled while the audio worklet is still loading", async () => {
   const stop = vi.fn();
   using _microphone = vi
     .spyOn(navigator.mediaDevices, "getUserMedia")
@@ -74,9 +74,11 @@ it("releases the microphone at once when cancelled while the audio worklet is st
   );
   const abort = new AbortController();
   await capture.transcriber.prepare({ signal: abort.signal });
-  void capture.recorder.prepareToRecordAsync(abort.signal);
+  const preparing = capture.recorder.prepareToRecordAsync(abort.signal);
   await vi.waitFor(() => expect(AudioWorklet.prototype.addModule).toHaveBeenCalledOnce());
   expect(stop).not.toHaveBeenCalled();
   abort.abort();
   expect(stop).toHaveBeenCalledOnce();
+  // The next recording waits for this one to settle, so it must not hang on the stalled load.
+  await expect(preparing).rejects.toBe(abort.signal.reason);
 });

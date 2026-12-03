@@ -69,14 +69,20 @@ function Conversation({
   speech,
   threadRunning = false,
   ownerKey = "thread-a",
+  armKey = ownerKey,
+  armIsDraft = false,
   allowed = true,
   draftHasText = false,
+  questionPending = false,
 }: {
   speech: FakeSpeech;
   threadRunning?: boolean;
   ownerKey?: string;
+  armKey?: string;
+  armIsDraft?: boolean;
   allowed?: boolean;
   draftHasText?: boolean;
+  questionPending?: boolean;
 }) {
   const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
   const live = useSyncExternalStore(speech.subscribe, () => speech.snapshot);
@@ -85,8 +91,11 @@ function Conversation({
     liveVoiceOn,
     allowed,
     ownerKey,
+    armKey,
+    armIsDraft,
     threadRunning,
     draftHasText,
+    questionPending,
     silenceMs: 1_400,
     speech: {
       ready: speech.ready,
@@ -101,6 +110,7 @@ function Conversation({
   return handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
     <LiveVoiceBar
       phase={handsFree.phase}
+      hold={handsFree.hold}
       pauseReason={handsFree.pauseReason}
       level={live.level}
       microphoneReady={handsFree.microphoneReady}
@@ -217,7 +227,7 @@ it("lets the person interrupt a reply and ends live voice on Escape, releasing t
   await activity(false);
 });
 
-it("releases the microphone when the thread changes", async () => {
+it("releases the microphone and stops listening when the composer switches threads", async () => {
   setup();
   const speech = fakeSpeech();
   // The hook's tick starts at mount, so the clock is faked first and restored after unmount.
@@ -226,6 +236,67 @@ it("releases the microphone when the thread changes", async () => {
   expect(speech.starts).toBe(1);
   await screen.rerender(<Harness speech={speech} ownerKey="thread-b" />);
   expect(speech.cancelled).toContain("thread-a");
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("button", { name: "Start listening" })).toBeVisible();
+  // Switching back does not bring it back either.
+  await screen.rerender(<Harness speech={speech} />);
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+});
+
+it("keeps listening when the draft it spoke into becomes a thread", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  await act(() => speech.transcribed("Start a new project."));
+  // The send created the thread; the same composer now writes to it.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" threadRunning />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("thread-1");
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
+  await advance(1_000);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(2);
+});
+
+it("needs a new press after the composer remounts", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  const first = await render(<Harness speech={speech} />);
+  expect(speech.starts).toBe(1);
+  await first[Symbol.asyncDispose]();
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+  await using screen = await render(<Harness speech={speech} />);
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("button", { name: "Start listening" })).toBeVisible();
+});
+
+it("waits while the agent's question is open, without merging speech into the answer", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  expect(speech.starts).toBe(1);
+  // The question takes over the editor, whose answer owns any recording.
+  await screen.rerender(
+    <Harness speech={speech} ownerKey="question-1" armKey="thread-a" questionPending />,
+  );
+  expect(speech.cancelled).toContain("thread-a");
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("Paused while a question waits for your answer");
+  await say(speech, 0.4, 3_000);
+  expect(speech.starts).toBe(1);
+  expect(speech.submits).toBe(0);
+  // Answered: the thread's draft is back and it listens again without another press.
+  await screen.rerender(<Harness speech={speech} />);
+  await advance(500);
   await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
   expect(speech.starts).toBe(2);
 });

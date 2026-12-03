@@ -5,6 +5,7 @@ import type { PointerEvent } from "react";
 import { cn } from "~/lib/utils";
 import {
   handsFreeWantsMicrophone,
+  type HandsFreeHold,
   type HandsFreePauseReason,
   type HandsFreePhase,
 } from "../../readAloud/handsFreeVad";
@@ -39,6 +40,7 @@ function LevelMeter({ level, active }: { level: number; active: boolean }) {
  */
 export function LiveVoiceBar({
   phase,
+  hold,
   pauseReason,
   level,
   microphoneReady,
@@ -48,6 +50,7 @@ export function LiveVoiceBar({
   onStop,
 }: {
   phase: HandsFreePhase;
+  hold: HandsFreeHold | null;
   pauseReason: HandsFreePauseReason | null;
   level: number;
   microphoneReady: boolean;
@@ -73,7 +76,9 @@ export function LiveVoiceBar({
               : phase === "speaking"
                 ? gt({ context: "live voice: a reply is being read aloud" })`Speaking`
                 : phase === "held"
-                  ? gt`Paused while the draft has text`
+                  ? hold === "question"
+                    ? gt`Paused while a question waits for your answer`
+                    : gt`Paused while the draft has text`
                   : phase === "paused"
                     ? pauseReason === "no-speech"
                       ? gt`Paused after hearing nothing`
