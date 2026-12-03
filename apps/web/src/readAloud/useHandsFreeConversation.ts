@@ -241,7 +241,12 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     get phase() {
       return state.phase;
     },
-    hold: (hold: HandsFreeHold | null) => dispatch({ type: "hold", hold, now: performance.now() }),
+    hold: (hold: HandsFreeHold | null) => {
+      // Text back in the draft after a spoken send means it failed and was restored, or the
+      // person is typing their own first message: neither creates the thread this turn sent.
+      if (hold === "draft") promotingDraft = null;
+      dispatch({ type: "hold", hold, now: performance.now() });
+    },
     level: (level: number) => {
       if (own) dispatch({ type: "level", level, now: performance.now() });
     },
@@ -267,7 +272,13 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       cancelMicrophone(ownerKey);
     },
     noteSent: () => {
-      sent = true;
+      // A send outside a spoken turn is the person's own, which a later promotion must not follow.
+      if (state.phase === "submitting") sent = true;
+      else promotingDraft = null;
+    },
+    /** The person cancelled dictation, e.g. Escape while a turn transcribes: live voice ends. */
+    cancelledByPerson: () => {
+      if (state.phase !== "off") stop();
     },
     interrupt: () => {
       setArmedOwner(read().armKey);
@@ -374,6 +385,8 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
     microphoneReady: ready,
     /** The composer dispatched a send. */
     noteSent: driver.noteSent,
+    /** Call before cancelling dictation for the person, so live voice ends instead of re-arming. */
+    cancelledByPerson: driver.cancelledByPerson,
     /** Stop the reply and listen now, even while the agent works. Call from a press. */
     interrupt: driver.interrupt,
     /** Listen again after a pause. Call from a press. */

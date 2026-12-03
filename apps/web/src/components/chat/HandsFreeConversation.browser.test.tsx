@@ -1,5 +1,6 @@
 import type { VoiceInputPhase, VoiceInputState } from "@t3tools/client-runtime/voice-input";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { useSyncExternalStore } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -13,6 +14,7 @@ import {
 import { handsFreeArmedOwnerAtom, readAloudActiveAtom } from "../../readAloud/readAloud";
 import { useHandsFreeConversation } from "../../readAloud/useHandsFreeConversation";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import { useDictationShortcut } from "../../speech/useDictationShortcut";
 import { LiveVoiceBar } from "./LiveVoiceBar";
 
 /** The composer's dictation, reduced to what hands-free drives: start, cancel, and the meter. */
@@ -118,6 +120,23 @@ function Conversation({
     submitTurn: speech.submitTurn,
   });
   speech.bindSent(handsFree.noteSent);
+  // The composer's dictation shortcut, which takes Escape while a recording or transcript is live.
+  useDictationShortcut({
+    keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+    speech: {
+      available: speech.ready,
+      state,
+      start: speech.start,
+      stop: async () => {},
+      cancel: () => {
+        handsFree.cancelledByPerson();
+        speech.cancelOwner(ownerKey);
+      },
+    },
+    disabled: false,
+    terminalOpen: false,
+    modelPickerOpen: false,
+  });
   return handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
     <LiveVoiceBar
       phase={handsFree.phase}
@@ -301,6 +320,54 @@ it("does not carry listening to another draft after a sent turn on an existing t
   await act(() => speech.transcribed("Use the staging database."));
   await screen.rerender(<Harness speech={speech} ownerKey="thread-a" />);
   expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("does not carry listening into a thread when the spoken send failed and its text came back", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  await act(() => speech.transcribed("Start a new project."));
+  // The server refused the send and the draft got its text back.
+  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft draftHasText />);
+  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  // A later typed send creates the thread.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("does not carry listening into a thread the person's own typed send created", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  await act(() => speech.transcribed("Start a new project."));
+  // The spoken send was refused before it cleared the draft; the person sends by hand.
+  await advance(1_000);
+  await act(() => speech.onSent());
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("ends live voice on Escape while a turn is transcribing, and stays shut", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  expect(speech.snapshot.phase).toBe("transcribing");
+  await userEvent.keyboard("{Escape}");
+  expect(speech.cancelled).toContain("thread-a");
+  expect(speech.snapshot.phase).toBe("idle");
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+  await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+  await advance(10_000);
+  expect(speech.starts).toBe(1);
 });
 
 it("needs a new press after the composer remounts", async () => {

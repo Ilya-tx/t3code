@@ -2130,9 +2130,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const primaryActionEnvironmentUnavailable =
     environmentUnavailable !== null ||
     (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+  // Hands-free is set up further down; a cancel from the person must end it, not re-arm it.
+  const handsFreeCancelledRef = useRef(() => {});
+  const cancelDictation = () => {
+    handsFreeCancelledRef.current();
+    speechInput.cancel();
+  };
   const dictationShortcutLabel = useDictationShortcut({
     keybindings,
-    speech: speechInput,
+    speech: { ...speechInput, cancel: cancelDictation },
     disabled: dictationDisabled,
     terminalOpen,
     modelPickerOpen: isComposerModelPickerOpen,
@@ -2577,10 +2583,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     submitTurn: () => submitComposerRef.current(),
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes hands-free's send report to the submit handler declared above it
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes hands-free's send and cancel reports to the handlers declared above it
   useLayoutEffect(() => {
     noteHandsFreeSentRef.current = handsFree.noteSent;
-  }, [handsFree.noteSent]);
+    handsFreeCancelledRef.current = handsFree.cancelledByPerson;
+  }, [handsFree.noteSent, handsFree.cancelledByPerson]);
   useDictationSubmissionShortcut({
     enabled: voiceInputActive && !speechInput.preparing,
     formRef: composerFormRef,
@@ -4455,7 +4462,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           disabled={dictationDisabled}
                           onStart={() => void speechInput.start()}
                           onStop={() => void speechInput.stop()}
-                          onCancel={() => speechInput.cancel()}
+                          onCancel={cancelDictation}
                           onSkipPostProcessing={() => speechInput.skipPostProcessing()}
                         />
                         <ComposerSpeechButton
