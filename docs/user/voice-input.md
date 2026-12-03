@@ -70,6 +70,12 @@ between turns.
   after the reply ends.
 - A cough or a tap does not count as speech, and a turn with nothing said is
   not sent.
+- Live voice stays on after a reload, but the microphone only opens after you
+  turn it on or press **Start listening** in that thread.
+- If the composer holds text you typed, listening pauses so nothing you said is
+  merged into it. Send or clear the draft and it listens again.
+- After several turns in a row with nothing heard, or repeated errors,
+  listening pauses until you press **Resume listening**.
 - **Pause before sending** sets how long you can stop talking before the turn is
   sent. Choose a longer pause if you are cut off mid-thought.
 - The bar above the composer shows what is happening. **Speak now** (or

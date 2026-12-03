@@ -53,3 +53,30 @@ it("falls back to the system default when the saved microphone is gone, and repo
   await expect(requestMicrophone("blue-yeti")).rejects.toBe(denied);
   expect(microphone).toHaveBeenCalledTimes(3);
 });
+
+it("releases the microphone at once when cancelled while the audio worklet is still loading", async () => {
+  const stop = vi.fn();
+  using _microphone = vi
+    .spyOn(navigator.mediaDevices, "getUserMedia")
+    .mockResolvedValue({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+  // The module load never settles, as on a stalled worker fetch.
+  using _module = vi
+    .spyOn(AudioWorklet.prototype, "addModule")
+    .mockReturnValue(new Promise<void>(() => {}));
+  const capture = createBrowserPcmCapture(
+    {
+      getMicrophoneId: async () => "",
+      onLevel: vi.fn(),
+      onDurationLimit: vi.fn(),
+      onError: vi.fn(),
+    },
+    async () => ({ locale: "en", transcribe: async () => "" }),
+  );
+  const abort = new AbortController();
+  await capture.transcriber.prepare({ signal: abort.signal });
+  void capture.recorder.prepareToRecordAsync(abort.signal);
+  await vi.waitFor(() => expect(AudioWorklet.prototype.addModule).toHaveBeenCalledOnce());
+  expect(stop).not.toHaveBeenCalled();
+  abort.abort();
+  expect(stop).toHaveBeenCalledOnce();
+});

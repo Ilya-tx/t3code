@@ -2552,12 +2552,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     !dictationDisabled &&
     !backgroundThread;
   const handsFreeSilenceMs = useClientSettings((current) => current.readAloudHandsFreeSilenceMs);
+  const speechMissingModel =
+    speechInput.status?.supported === true && speechInput.status.state === "missing-model";
   const handsFree = useHandsFreeConversation({
-    enabled: liveVoiceOn && handsFreeAllowed,
+    liveVoiceOn,
+    allowed: handsFreeAllowed,
     ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
     threadRunning: phase === "running" || phase === "connecting",
+    draftHasText: prompt.trim().length > 0,
     silenceMs: handsFreeSilenceMs,
-    speech: speechInput,
+    speech: {
+      ...speechInput,
+      ready: speechInput.ready && !speechInput.setup.open && !speechMissingModel,
+    },
     submitTurn: () => submitComposerRef.current(),
   });
   useDictationSubmissionShortcut({
@@ -4324,12 +4331,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </div>
             ) : null}
 
-            {handsFree.phase === "off" ? null : (
+            {handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
               <LiveVoiceBar
                 phase={handsFree.phase}
+                pauseReason={handsFree.pauseReason}
                 level={speechInput.level}
                 microphoneReady={handsFree.microphoneReady}
+                onStart={handsFree.begin}
                 onInterrupt={handsFree.interrupt}
+                onResume={handsFree.resume}
                 onStop={handsFree.stop}
               />
             )}

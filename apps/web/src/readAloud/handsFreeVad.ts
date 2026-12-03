@@ -12,7 +12,15 @@ export type HandsFreePhase =
   | "waiting-reply"
   | "speaking"
   | "cooldown"
+  /** Waiting on the person: a typed draft or missing voice setup keeps the microphone shut. */
+  | "held"
+  /** Stopped retrying after repeated failures or silence; only the person resumes it. */
   | "paused";
+
+/** Why the microphone may not open now, whatever the conversation wants. */
+export type HandsFreeHold = "draft" | "setup";
+
+export type HandsFreePauseReason = "errors" | "no-speech" | "blocked";
 
 /** How a turn ended. `blocked` means the microphone itself is refused, so retrying cannot help. */
 export type TurnResult = "sent" | "empty" | "error" | "blocked";
@@ -36,6 +44,8 @@ export interface HandsFreeOptions {
   readonly sendGraceMs: number;
   /** Consecutive failed turns before hands-free waits for the person. */
   readonly maxErrors: number;
+  /** Consecutive turns with nothing transcribed before hands-free waits for the person. */
+  readonly maxEmpty: number;
 }
 
 export const DEFAULT_HANDS_FREE_OPTIONS: HandsFreeOptions = {
@@ -48,6 +58,7 @@ export const DEFAULT_HANDS_FREE_OPTIONS: HandsFreeOptions = {
   maxTurnMs: 90_000,
   sendGraceMs: 8_000,
   maxErrors: 4,
+  maxEmpty: 5,
 };
 
 const EMPTY_BACKOFF_MS = 300;
@@ -90,10 +101,20 @@ export interface HandsFreeState {
   readonly sentAt: number | null;
   readonly emptyStreak: number;
   readonly errorStreak: number;
+  readonly hold: HandsFreeHold | null;
+  readonly pauseReason: HandsFreePauseReason | null;
 }
 
 export type HandsFreeEvent =
-  | { readonly type: "enable"; readonly gate: HandsFreeGate; readonly now: number }
+  | {
+      readonly type: "enable";
+      readonly gate: HandsFreeGate;
+      readonly hold: HandsFreeHold | null;
+      readonly now: number;
+    }
+  | { readonly type: "hold"; readonly hold: HandsFreeHold | null; readonly now: number }
+  /** The person asked to listen again after a pause. */
+  | { readonly type: "resume"; readonly now: number }
   | { readonly type: "disable" }
   | { readonly type: "gate"; readonly gate: HandsFreeGate; readonly now: number }
   | { readonly type: "level"; readonly level: number; readonly now: number }
@@ -133,6 +154,8 @@ export const INITIAL_HANDS_FREE_STATE: HandsFreeState = {
   sentAt: null,
   emptyStreak: 0,
   errorStreak: 0,
+  hold: null,
+  pauseReason: null,
 };
 
 /** The microphone should be recording in this phase. */
@@ -160,6 +183,17 @@ function listen(state: HandsFreeState, now: number): HandsFreeState {
     quietSince: null,
     cooldownUntil: null,
   };
+}
+
+/** Opens the microphone for the person's turn, unless something holds it shut. */
+function arm(state: HandsFreeState, now: number): HandsFreeState {
+  const listening = listen({ ...state, pauseReason: null }, now);
+  return state.hold === null ? listening : { ...listening, phase: "held", listeningSince: null };
+}
+
+/** The person's turn, or the agent's if it is busy and they did not ask to talk over it. */
+function nextTurn(state: HandsFreeState, now: number): HandsFreeState {
+  return busy(state.gate) && !state.bargeIn ? closeForAgent(state) : arm(state, now);
 }
 
 function cooldown(state: HandsFreeState, until: number): HandsFreeState {
@@ -266,15 +300,30 @@ export function transitionHandsFree(
   if (event.type === "disable") return step({ ...INITIAL_HANDS_FREE_STATE });
   if (event.type === "enable") {
     if (state.phase !== "off") return step(state);
-    const enabled = { ...INITIAL_HANDS_FREE_STATE, gate: event.gate };
-    return step(busy(event.gate) ? closeForAgent(enabled) : listen(enabled, event.now));
+    const enabled = { ...INITIAL_HANDS_FREE_STATE, gate: event.gate, hold: event.hold };
+    return step(nextTurn(enabled, event.now));
   }
   if (state.phase === "off") return step(state);
 
   switch (event.type) {
     case "interrupt": {
       const resumed = { ...state, bargeIn: true, emptyStreak: 0, errorStreak: 0 };
-      return step(handsFreeWantsMicrophone(state.phase) ? resumed : listen(resumed, event.now));
+      return step(handsFreeWantsMicrophone(state.phase) ? resumed : arm(resumed, event.now));
+    }
+
+    case "resume": {
+      if (state.phase !== "paused") return step(state);
+      return step(nextTurn({ ...state, emptyStreak: 0, errorStreak: 0 }, event.now));
+    }
+
+    case "hold": {
+      const next = { ...state, hold: event.hold };
+      // The transcript itself fills the draft while a turn is being sent.
+      if (state.phase === "submitting" || state.phase === "paused") return step(next);
+      if (event.hold !== null && handsFreeWantsMicrophone(state.phase))
+        return step(arm(next, event.now));
+      if (event.hold === null && state.phase === "held") return step(nextTurn(next, event.now));
+      return step(next);
     }
 
     case "gate": {
@@ -284,9 +333,13 @@ export function transitionHandsFree(
         sentAt: busy(event.gate) ? null : state.sentAt,
       };
       if (state.phase === "paused" || state.phase === "submitting") return step(next);
+      // A new reply starting after an interrupt must not be heard as the person's next turn.
+      if (state.bargeIn && event.gate.replyActive && !state.gate.replyActive)
+        return step(closeForAgent({ ...next, bargeIn: false }));
       if (handsFreeWantsMicrophone(state.phase)) {
         return step(busy(event.gate) && !state.bargeIn ? closeForAgent(next) : next);
       }
+      if (state.phase === "held") return step(busy(event.gate) ? closeForAgent(next) : next);
       if (busy(event.gate)) {
         // Cooldown after a failed turn is not the agent's: a run starting now still closes it.
         return step(closeForAgent(next));
@@ -319,7 +372,7 @@ export function transitionHandsFree(
       }
       if (state.phase === "cooldown" && state.cooldownUntil !== null) {
         if (event.now < state.cooldownUntil) return step(state);
-        return step(busy(state.gate) ? closeForAgent(state) : listen(state, event.now));
+        return step(busy(state.gate) ? closeForAgent(state) : arm(state, event.now));
       }
       return step(state);
     }
@@ -337,7 +390,8 @@ export function transitionHandsFree(
         event.result !== "sent" &&
         event.result !== "empty";
       if (state.phase !== "submitting" && !failedToListen) return step(state);
-      if (event.result === "blocked") return step({ ...state, phase: "paused" });
+      if (event.result === "blocked")
+        return step({ ...state, phase: "paused", pauseReason: "blocked" });
       if (event.result === "sent") {
         return step({
           ...closeForAgent({ ...state, bargeIn: false, emptyStreak: 0, errorStreak: 0 }),
@@ -347,6 +401,8 @@ export function transitionHandsFree(
       }
       if (event.result === "empty") {
         const emptyStreak = state.emptyStreak + 1;
+        if (emptyStreak >= options.maxEmpty)
+          return step({ ...state, phase: "paused", pauseReason: "no-speech", emptyStreak });
         return step(
           cooldown(
             { ...state, emptyStreak },
@@ -355,7 +411,8 @@ export function transitionHandsFree(
         );
       }
       const errorStreak = state.errorStreak + 1;
-      if (errorStreak >= options.maxErrors) return step({ ...state, phase: "paused", errorStreak });
+      if (errorStreak >= options.maxErrors)
+        return step({ ...state, phase: "paused", pauseReason: "errors", errorStreak });
       return step(
         cooldown(
           { ...state, errorStreak },

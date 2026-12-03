@@ -96,6 +96,8 @@ export function createBrowserPcmCapture(
         captureSignal.throwIfAborted();
       }
       stream = captured;
+      // A worklet module that never loads would otherwise hold the microphone after a cancel.
+      captureSignal.addEventListener("abort", cleanupCapture, { once: true });
       try {
         const context = new AudioContext();
         audioContext = context;
@@ -142,6 +144,8 @@ export function createBrowserPcmCapture(
       } catch (error) {
         cleanupCapture();
         throw error;
+      } finally {
+        captureSignal.removeEventListener("abort", cleanupCapture);
       }
     },
     record: ({ forDuration }) => {

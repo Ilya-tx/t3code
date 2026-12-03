@@ -5,14 +5,18 @@ import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../../test/render";
-import { __setClientSettingsForTests, useClientSettings } from "../../hooks/useSettings";
-import { readAloudActiveAtom } from "../../readAloud/readAloud";
+import {
+  __setClientSettingsForTests,
+  updateClientSettings,
+  useClientSettings,
+} from "../../hooks/useSettings";
+import { handsFreeArmedOwnerAtom, readAloudActiveAtom } from "../../readAloud/readAloud";
 import { useHandsFreeConversation } from "../../readAloud/useHandsFreeConversation";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { LiveVoiceBar } from "./LiveVoiceBar";
 
 /** The composer's dictation, reduced to what hands-free drives: start, cancel, and the meter. */
-function fakeSpeech(ready = true) {
+function fakeSpeech(ready = true, { opens = true } = {}) {
   let snapshot = { phase: "idle" as VoiceInputPhase, level: 0, errorCode: undefined as never };
   const listeners = new Set<() => void>();
   const set = (next: Partial<typeof snapshot>) => {
@@ -36,9 +40,10 @@ function fakeSpeech(ready = true) {
     get snapshot() {
       return snapshot;
     },
+    /** `opens: false` is a start refused without a trace, as when a setup step takes over. */
     start: async () => {
       fake.starts++;
-      set({ phase: "recording", level: 0 });
+      if (opens) set({ phase: "recording", level: 0 });
     },
     cancelOwner: (ownerKey: string) => {
       fake.cancelled.push(ownerKey);
@@ -64,18 +69,24 @@ function Conversation({
   speech,
   threadRunning = false,
   ownerKey = "thread-a",
+  allowed = true,
+  draftHasText = false,
 }: {
   speech: FakeSpeech;
   threadRunning?: boolean;
   ownerKey?: string;
+  allowed?: boolean;
+  draftHasText?: boolean;
 }) {
-  const enabled = useClientSettings((settings) => settings.readAloudEnabled);
+  const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
   const live = useSyncExternalStore(speech.subscribe, () => speech.snapshot);
   const state: VoiceInputState = { phase: live.phase, error: null, errorAction: null };
   const handsFree = useHandsFreeConversation({
-    enabled,
+    liveVoiceOn,
+    allowed,
     ownerKey,
     threadRunning,
+    draftHasText,
     silenceMs: 1_400,
     speech: {
       ready: speech.ready,
@@ -87,12 +98,15 @@ function Conversation({
     submitTurn: speech.submitTurn,
   });
   speech.bindSent(handsFree.noteSent);
-  return handsFree.phase === "off" ? null : (
+  return handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
     <LiveVoiceBar
       phase={handsFree.phase}
+      pauseReason={handsFree.pauseReason}
       level={live.level}
       microphoneReady={handsFree.microphoneReady}
+      onStart={handsFree.begin}
       onInterrupt={handsFree.interrupt}
+      onResume={handsFree.resume}
       onStop={handsFree.stop}
     />
   );
@@ -106,9 +120,11 @@ function Harness(props: Parameters<typeof Conversation>[0]) {
   );
 }
 
-function setup() {
+/** Live voice saved on, as after a reload; `armedFor` is the composer last told to listen. */
+function setup(armedFor: string | null = "thread-a") {
   __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, readAloudEnabled: true });
   appAtomRegistry.set(readAloudActiveAtom, false);
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, armedFor);
 }
 
 /** Speaks at `level` for `ms`, one meter sample every 50 ms, as the capture worklet sends them. */
@@ -197,6 +213,7 @@ it("lets the person interrupt a reply and ends live voice on Escape, releasing t
   await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
   expect(speech.cancelled).toContain("thread-a");
   expect(speech.snapshot.phase).toBe("idle");
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
   await activity(false);
 });
 
@@ -223,4 +240,139 @@ it("still reads replies aloud without voice input, and points to its setup", asy
     .element(screen.getByRole("button", { name: "Set up voice input to talk hands-free" }))
     .toBeVisible();
   expect(speech.starts).toBe(0);
+});
+
+it("never opens the microphone on load with live voice saved on, only after a press", async () => {
+  setup(null);
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Reading replies aloud");
+  await advance(10_000);
+  expect(speech.starts).toBe(0);
+
+  await screen.getByRole("button", { name: "Start listening" }).click();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(1);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("thread-a");
+});
+
+it("keeps a press in one composer from opening another's microphone", async () => {
+  setup(null);
+  const main = fakeSpeech();
+  const side = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <div data-testid="main">
+        <Conversation speech={main} ownerKey="thread-a" />
+      </div>
+      <div data-testid="side">
+        <Conversation speech={side} ownerKey="side-chat" />
+      </div>
+      {/* A side chat cannot send hands-free; it only reads replies aloud. */}
+      <Conversation speech={side} ownerKey="background" allowed={false} />
+    </AppAtomRegistryProvider>,
+  );
+  await screen.getByTestId("side").getByRole("button", { name: "Start listening" }).click();
+  await advance(1_000);
+  expect(side.starts).toBe(1);
+  expect(main.starts).toBe(0);
+  await expect
+    .element(screen.getByTestId("main").getByRole("status"))
+    .toHaveTextContent("Reading replies aloud");
+});
+
+it("stays shut while the draft has typed text, and listens once it is sent or cleared", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} draftHasText />);
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("Paused while the draft has text");
+  await say(speech, 0.4, 3_000);
+  expect(speech.starts).toBe(0);
+  expect(speech.submits).toBe(0);
+
+  await screen.rerender(<Harness speech={speech} />);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(1);
+
+  // Typing while it listens closes the microphone and sends nothing.
+  await say(speech, 0.3, 400);
+  await screen.rerender(<Harness speech={speech} draftHasText />);
+  expect(speech.cancelled).toEqual(["thread-a"]);
+  await say(speech, 0.01, 3_000);
+  expect(speech.submits).toBe(0);
+});
+
+it("waits for voice setup instead of retrying, and stops retrying a start that never opens", async () => {
+  setup();
+  const notReady = fakeSpeech(false);
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={notReady} />);
+  await advance(30_000);
+  expect(notReady.starts).toBe(0);
+
+  const refused = fakeSpeech(true, { opens: false });
+  await screen.rerender(<Harness speech={refused} />);
+  // Step the clock so each start's promise settles between ticks, as it would in real time.
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 500) await advance(500);
+  expect(refused.starts).toBe(4);
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("Paused after repeated errors");
+});
+
+it("pauses after five turns with nothing heard, and resumes on a press", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  for (let turn = 0; turn < 5; turn++) {
+    await say(speech, 0.3, 400);
+    await say(speech, 0.01, 1_500);
+    await act(() => speech.transcribed(""));
+    await advance(8_000);
+  }
+  expect(speech.submits).toBe(5);
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("Paused after hearing nothing");
+  await advance(60_000);
+  expect(speech.starts).toBe(5);
+
+  await screen.getByRole("button", { name: "Resume listening" }).click();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(6);
+});
+
+it("does not listen when live voice is turned on from a side chat or from settings", async () => {
+  setup(null);
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, readAloudEnabled: false });
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  expect(screen.container.textContent).toBe("");
+  // A side chat's toggle saves the setting but has no microphone of its own to start.
+  await act(() => updateClientSettings({ readAloudEnabled: true }));
+  await advance(5_000);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Reading replies aloud");
+  expect(speech.starts).toBe(0);
+});
+
+it("forgets which composer may listen once live voice is turned off", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  expect(speech.starts).toBe(1);
+  await act(() => updateClientSettings({ readAloudEnabled: false }));
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+  expect(speech.cancelled).toEqual(["thread-a"]);
+  await act(() => updateClientSettings({ readAloudEnabled: true }));
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("button", { name: "Start listening" })).toBeVisible();
 });

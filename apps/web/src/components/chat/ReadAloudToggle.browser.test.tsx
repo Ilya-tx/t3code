@@ -67,7 +67,11 @@ import { render } from "../../../test/render";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import stylesheet from "../../index.css?inline";
 import { createAudioPlayer } from "../../readAloud/audioPlayer";
-import { readAloudActiveAtom, silenceReadAloud } from "../../readAloud/readAloud";
+import {
+  handsFreeArmedOwnerAtom,
+  readAloudActiveAtom,
+  silenceReadAloud,
+} from "../../readAloud/readAloud";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { toastManager } from "../ui/toast";
 import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
@@ -179,6 +183,7 @@ it("starts hands-free listening inside the press that turns live voice on", asyn
 
 it("stays off and says why when there is no key", async () => {
   reset({ available: false });
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, "keyless");
   using add = vi.spyOn(toastManager, "add");
   emptyThread("keyless");
   await using screen = await render(toggle("keyless"));
@@ -188,6 +193,8 @@ it("stays off and says why when there is no key", async () => {
     .poll(() => add.mock.calls.map(([toast]) => toast.title))
     .toContain("No ElevenLabs key found");
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
+  // Live voice failed to start, so no composer may go on to open its microphone.
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
   receive("keyless", "Nobody hears this. ", false);
   expect(fake.spoken).toEqual([]);
 });

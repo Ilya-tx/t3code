@@ -47,6 +47,15 @@ export const readAloudActiveAtom = Atom.make(false).pipe(
   Atom.withLabel("read-aloud-active"),
 );
 
+/**
+ * The composer the person last told to listen hands-free. Kept in memory only, so a reload or an
+ * upgrade with live voice saved on reads replies aloud but never opens the microphone unasked.
+ */
+export const handsFreeArmedOwnerAtom = Atom.make<string | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("hands-free-armed-owner"),
+);
+
 let audible = false;
 const refreshActive = () =>
   appAtomRegistry.set(readAloudActiveAtom, audible || feed.busy() || queue.busy());
@@ -116,6 +125,7 @@ const feed = createSpeakableFeed({
 function reportProblem(error: unknown) {
   if (isReadAloudError(error) && error.reason === "missing-key") {
     appAtomRegistry.set(readAloudProblemAtom, "missing-key");
+    appAtomRegistry.set(handsFreeArmedOwnerAtom, null);
     feed.stop();
     queue.stop();
     void updateClientSettings({ readAloudEnabled: false });

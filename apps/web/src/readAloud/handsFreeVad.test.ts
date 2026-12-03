@@ -7,6 +7,8 @@ import {
   type HandsFreeEffect,
   type HandsFreeEvent,
   type HandsFreeGate,
+  type HandsFreeHold,
+  type HandsFreeOptions,
   type HandsFreeState,
   type TurnResult,
 } from "./handsFreeVad";
@@ -16,16 +18,20 @@ const RUNNING: HandsFreeGate = { threadRunning: true, replyActive: false };
 const SPEAKING: HandsFreeGate = { threadRunning: false, replyActive: true };
 
 /** Drives the machine and keeps every effect it asks for. */
-function conversation(gate: HandsFreeGate = IDLE, start = 0) {
+function conversation(
+  gate: HandsFreeGate = IDLE,
+  hold: HandsFreeHold | null = null,
+  options: HandsFreeOptions = DEFAULT_HANDS_FREE_OPTIONS,
+) {
   let state: HandsFreeState = INITIAL_HANDS_FREE_STATE;
-  let now = start;
+  let now = 0;
   const effects: HandsFreeEffect[] = [];
   const send = (event: HandsFreeEvent) => {
-    const step = transitionHandsFree(state, event);
+    const step = transitionHandsFree(state, event, options);
     state = step.state;
     effects.push(...step.effects);
   };
-  send({ type: "enable", gate, now });
+  send({ type: "enable", gate, hold, now });
   return {
     effects,
     get state() {
@@ -54,6 +60,14 @@ function conversation(gate: HandsFreeGate = IDLE, start = 0) {
     },
     result(result: TurnResult) {
       send({ type: "turn-result", result, now });
+    },
+    hold(next: HandsFreeHold | null) {
+      send({ type: "hold", hold: next, now });
+    },
+    /** One spoken turn: speech, then the silence that ends it. */
+    speak() {
+      this.level(0.3, 400);
+      this.level(0.01, 1_500);
     },
   };
 }
@@ -127,6 +141,7 @@ describe("hands-free turn taking", () => {
     let state = transitionHandsFree(INITIAL_HANDS_FREE_STATE, {
       type: "enable",
       gate: IDLE,
+      hold: null,
       now: 0,
     }).state;
     const options = { ...DEFAULT_HANDS_FREE_OPTIONS, silenceMs: 3_000 };
@@ -226,7 +241,7 @@ describe("hands-free turn taking", () => {
   });
 
   it("caps the empty backoff", () => {
-    const c = conversation();
+    const c = conversation(IDLE, null, { ...DEFAULT_HANDS_FREE_OPTIONS, maxEmpty: 100 });
     let delay = 0;
     for (let turn = 0; turn < 10; turn++) {
       c.level(0.3, 400);
@@ -325,5 +340,106 @@ describe("hands-free turn taking", () => {
     c.wait(5_000);
     expect(c.state).toEqual(INITIAL_HANDS_FREE_STATE);
     expect(c.effects).toEqual([]);
+  });
+
+  it("never opens the microphone while the draft has typed text, and listens once it clears", () => {
+    const c = conversation(IDLE, "draft");
+    expect(c.state.phase).toBe("held");
+    c.level(0.5, 1_000);
+    c.wait(5_000);
+    expect(c.state.phase).toBe("held");
+    expect(c.effects).toEqual([]);
+    c.hold(null);
+    expect(c.state.phase).toBe("listening");
+    // Typing while listening shuts the microphone without sending what it heard.
+    c.level(0.3, 400);
+    c.hold("draft");
+    expect(c.state.phase).toBe("held");
+    c.wait(3_000);
+    expect(c.effects).toEqual([]);
+  });
+
+  it("keeps a typed draft held across the agent's turn, and lets its own transcript through", () => {
+    const c = conversation();
+    c.level(0.3, 400);
+    c.level(0.01, 1_500);
+    expect(c.state.phase).toBe("submitting");
+    // The transcript lands in the draft before it is sent.
+    c.hold("draft");
+    expect(c.state.phase).toBe("submitting");
+    c.result("empty");
+    c.wait(400);
+    expect(c.state.phase).toBe("held");
+    c.gate(RUNNING);
+    expect(c.state.phase).toBe("waiting-reply");
+    c.gate(IDLE);
+    c.wait(1_000);
+    expect(c.state.phase).toBe("held");
+    c.hold(null);
+    expect(c.state.phase).toBe("listening");
+  });
+
+  it("waits for voice setup without retrying, then listens when it is ready", () => {
+    const c = conversation(IDLE, "setup");
+    expect(c.state.phase).toBe("held");
+    c.wait(60_000);
+    expect(c.state.phase).toBe("held");
+    expect(c.state.errorStreak).toBe(0);
+    expect(c.effects).toEqual([]);
+    c.hold(null);
+    expect(c.state.phase).toBe("listening");
+  });
+
+  it("closes the microphone when a new reply starts after an interrupt", () => {
+    const c = conversation(RUNNING);
+    c.gate({ threadRunning: true, replyActive: true });
+    c.send({ type: "interrupt", now: c.now });
+    c.gate(RUNNING);
+    expect(c.state.phase).toBe("listening");
+    // The agent's next message starts reading aloud: the speakers must not be heard as the person.
+    c.gate({ threadRunning: true, replyActive: true });
+    expect(c.state.phase).toBe("speaking");
+    expect(c.state.bargeIn).toBe(false);
+    c.level(0.6, 2_000);
+    expect(c.effects).toEqual([]);
+  });
+
+  it("pauses after five turns in a row with nothing heard, until the person resumes", () => {
+    const c = conversation();
+    for (let turn = 1; turn < DEFAULT_HANDS_FREE_OPTIONS.maxEmpty; turn++) {
+      c.speak();
+      c.result("empty");
+      expect(c.state.phase).toBe("cooldown");
+      c.wait(c.state.cooldownUntil! - c.now);
+    }
+    c.speak();
+    c.result("empty");
+    expect(c.state.phase).toBe("paused");
+    expect(c.state.pauseReason).toBe("no-speech");
+    c.wait(60_000);
+    c.gate(RUNNING);
+    c.gate(IDLE);
+    c.wait(2_000);
+    expect(c.state.phase).toBe("paused");
+    c.send({ type: "resume", now: c.now });
+    expect(c.state.phase).toBe("listening");
+    expect(c.state.emptyStreak).toBe(0);
+    expect(c.state.pauseReason).toBeNull();
+  });
+
+  it("resets the silence count when a turn is sent", () => {
+    const c = conversation();
+    for (let turn = 1; turn < DEFAULT_HANDS_FREE_OPTIONS.maxEmpty; turn++) {
+      c.speak();
+      c.result("empty");
+      c.wait(c.state.cooldownUntil! - c.now);
+    }
+    c.speak();
+    c.result("sent");
+    c.wait(DEFAULT_HANDS_FREE_OPTIONS.sendGraceMs + 1_000);
+    expect(c.state.phase).toBe("listening");
+    c.speak();
+    c.result("empty");
+    expect(c.state.phase).toBe("cooldown");
   });
 });

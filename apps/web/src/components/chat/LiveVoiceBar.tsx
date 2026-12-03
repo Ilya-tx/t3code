@@ -1,8 +1,13 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
+import type { PointerEvent } from "react";
 
 import { cn } from "~/lib/utils";
-import { handsFreeWantsMicrophone, type HandsFreePhase } from "../../readAloud/handsFreeVad";
+import {
+  handsFreeWantsMicrophone,
+  type HandsFreePauseReason,
+  type HandsFreePhase,
+} from "../../readAloud/handsFreeVad";
 import { Button } from "../ui/button";
 
 const METER_BARS = [0.6, 1, 0.75];
@@ -28,44 +33,58 @@ function LevelMeter({ level, active }: { level: number; active: boolean }) {
   );
 }
 
-/** The hands-free conversation's state, with a way to talk now and a way out. */
+/**
+ * The hands-free conversation's state, with a way to talk now and a way out. `off` means live
+ * voice reads replies aloud here and waits for a press before it listens.
+ */
 export function LiveVoiceBar({
   phase,
+  pauseReason,
   level,
   microphoneReady,
+  onStart,
   onInterrupt,
+  onResume,
   onStop,
 }: {
   phase: HandsFreePhase;
+  pauseReason: HandsFreePauseReason | null;
   level: number;
   microphoneReady: boolean;
+  onStart: () => void;
   onInterrupt: () => void;
+  onResume: () => void;
   onStop: () => void;
 }) {
   const gt = useGT();
   const navigate = useNavigate();
   const listening = handsFreeWantsMicrophone(phase);
-  const label = !microphoneReady
-    ? gt`Reading replies aloud`
-    : phase === "listening"
-      ? gt`Listening`
-      : phase === "hearing"
-        ? gt`Hearing you`
-        : phase === "submitting"
-          ? gt({ context: "live voice: the spoken message is being sent" })`Sending`
-          : phase === "waiting-reply"
-            ? gt({ context: "live voice: the agent is working on a reply" })`Thinking`
-            : phase === "speaking"
-              ? gt({ context: "live voice: a reply is being read aloud" })`Speaking`
-              : phase === "paused"
-                ? gt`Paused after repeated errors`
-                : gt`One moment`;
+  const label =
+    !microphoneReady || phase === "off"
+      ? gt`Reading replies aloud`
+      : phase === "listening"
+        ? gt`Listening`
+        : phase === "hearing"
+          ? gt`Hearing you`
+          : phase === "submitting"
+            ? gt({ context: "live voice: the spoken message is being sent" })`Sending`
+            : phase === "waiting-reply"
+              ? gt({ context: "live voice: the agent is working on a reply" })`Thinking`
+              : phase === "speaking"
+                ? gt({ context: "live voice: a reply is being read aloud" })`Speaking`
+                : phase === "held"
+                  ? gt`Paused while the draft has text`
+                  : phase === "paused"
+                    ? pauseReason === "no-speech"
+                      ? gt`Paused after hearing nothing`
+                      : pauseReason === "blocked"
+                        ? gt`Microphone blocked`
+                        : gt`Paused after repeated errors`
+                    : gt`One moment`;
   const canTalkNow =
-    microphoneReady &&
-    (phase === "waiting-reply" ||
-      phase === "speaking" ||
-      phase === "cooldown" ||
-      phase === "paused");
+    microphoneReady && (phase === "waiting-reply" || phase === "speaking" || phase === "cooldown");
+  // Like the microphone, a press leaves the caret in the editor.
+  const keepFocus = (event: PointerEvent) => event.preventDefault();
   return (
     <div
       data-live-voice-bar={phase}
@@ -93,11 +112,21 @@ export function LiveVoiceBar({
             type="button"
             size="compact"
             variant="ghost-muted"
-            // Like the microphone, a press leaves the caret in the editor.
-            onPointerDown={(event) => event.preventDefault()}
+            onPointerDown={keepFocus}
             onClick={onInterrupt}
           >
             {phase === "speaking" ? gt`Interrupt` : gt`Speak now`}
+          </Button>
+        ) : null}
+        {microphoneReady && (phase === "off" || phase === "paused") ? (
+          <Button
+            type="button"
+            size="compact"
+            variant="ghost-muted"
+            onPointerDown={keepFocus}
+            onClick={phase === "off" ? onStart : onResume}
+          >
+            {phase === "off" ? gt`Start listening` : gt`Resume listening`}
           </Button>
         ) : null}
         <Button
@@ -105,7 +134,7 @@ export function LiveVoiceBar({
           size="compact"
           variant="ghost-muted"
           aria-label={gt`Stop live voice`}
-          onPointerDown={(event) => event.preventDefault()}
+          onPointerDown={keepFocus}
           onClick={onStop}
         >
           {gt({ context: "verb, turns live voice off" })`Stop`}

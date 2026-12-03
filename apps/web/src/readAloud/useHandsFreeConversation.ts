@@ -14,16 +14,20 @@ import {
   INITIAL_HANDS_FREE_STATE,
   transitionHandsFree,
   type HandsFreeEvent,
+  type HandsFreeHold,
+  type HandsFreePauseReason,
   type HandsFreePhase,
 } from "./handsFreeVad";
-import { readAloudActiveAtom, silenceReadAloud } from "./readAloud";
+import { handsFreeArmedOwnerAtom, readAloudActiveAtom, silenceReadAloud } from "./readAloud";
 
 // Timers in the machine (silence, cooldown, backoff) advance on this beat; nothing repaints on it.
 const TICK_MS = 100;
+// A start that leaves the recording idle this long was refused without a trace.
+const START_GRACE_MS = 1_000;
 
 /** The composer's dictation, as hands-free drives it. */
 export interface HandsFreeSpeech {
-  /** A transcription destination is chosen and the microphone can record here. */
+  /** Recording can start here now: a destination is chosen and no setup is in the way. */
   readonly ready: boolean;
   readonly state: VoiceInputState;
   readonly level: number;
@@ -33,18 +37,34 @@ export interface HandsFreeSpeech {
 }
 
 interface HandsFreeInput {
-  /** Live voice and hands-free are on and this composer can send. */
-  readonly enabled: boolean;
+  readonly liveVoiceOn: boolean;
+  /** Hands-free is on and this composer is the one in front that can send. */
+  readonly allowed: boolean;
   readonly ownerKey: string;
   readonly threadRunning: boolean;
+  /** Typed text is waiting: a spoken turn must never be merged into it and sent. */
+  readonly draftHasText: boolean;
   readonly silenceMs: number;
   readonly speech: HandsFreeSpeech;
   /** Ends the recording and sends its transcript once it lands in the draft. */
   readonly submitTurn: () => void;
 }
 
+export interface HandsFreeView {
+  readonly phase: HandsFreePhase;
+  readonly pauseReason: HandsFreePauseReason | null;
+}
+
+const OFF_VIEW: HandsFreeView = { phase: "off", pauseReason: null };
+
+const holdFor = (ready: boolean, draftHasText: boolean): HandsFreeHold | null =>
+  !ready ? "setup" : draftHasText ? "draft" : null;
+
+const setArmedOwner = (ownerKey: string | null) =>
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, ownerKey);
+
 /** Runs the turn-taking machine against the composer's microphone, outside React's render. */
-function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFreePhase) => void) {
+function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFreeView) => void) {
   // The committed props; timers and microphone callbacks run between renders.
   let input = initial;
   const read = () => input;
@@ -53,23 +73,31 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
   let sent = false;
   // A recording this driver cancelled, so it is not read as the person's Escape.
   let ownCancel = false;
+  // The recording is one this driver opened; the person's own dictation is never sent or cut off.
+  let own = false;
   let starting = false;
+  let startSettledAt: number | null = null;
   let speechPhase: VoiceInputPhase = "idle";
 
+  const holdNow = () => holdFor(read().speech.ready, read().draftHasText);
+
   const cancelMicrophone = (ownerKey = read().ownerKey) => {
+    if (!own) return;
     const { speech } = read();
     if (voiceInputBlocksSubmission(speech.state)) ownCancel = true;
     speech.cancelOwner(ownerKey);
   };
 
-  /** `pressed`: from the person's press, before the setting that enables this has saved. */
-  const openMicrophone = (pressed = false) => {
-    const { speech, enabled } = read();
-    if ((!enabled && !pressed) || !speech.ready || starting) return;
+  const openMicrophone = () => {
+    const { speech } = read();
+    // A start that returned with nothing recording waits for its verdict on the tick.
+    if (holdNow() !== null || starting || startSettledAt !== null) return;
     if (speech.state.phase !== "idle" && speech.state.phase !== "error") return;
     starting = true;
+    own = true;
     void speech.start().finally(() => {
       starting = false;
+      if (speechPhase === "idle") startSettledAt = performance.now();
     });
   };
 
@@ -80,20 +108,21 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
   };
 
   function dispatch(event: HandsFreeEvent) {
-    const before = state.phase;
+    const before = state;
     const step = transitionHandsFree(state, event, {
       ...DEFAULT_HANDS_FREE_OPTIONS,
       silenceMs: read().silenceMs,
     });
     state = step.state;
-    if (state.phase !== before) onPhase(state.phase);
+    if (state.phase !== before.phase || state.pauseReason !== before.pauseReason)
+      onView({ phase: state.phase, pauseReason: state.pauseReason });
     for (const effect of step.effects) {
       if (effect === "recycle-mic") {
         cancelMicrophone();
         continue;
       }
-      // commit-turn: a turn with no recording behind it has nothing to send.
-      if (!voiceInputBlocksSubmission(read().speech.state)) {
+      // commit-turn: a turn with no recording of ours behind it has nothing to send.
+      if (!own || !voiceInputBlocksSubmission(read().speech.state)) {
         queueMicrotask(() =>
           dispatch({ type: "turn-result", result: "empty", now: performance.now() }),
         );
@@ -102,7 +131,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
       sent = false;
       read().submitTurn();
     }
-    if (state.phase !== before) syncMicrophone();
+    if (state.phase !== before.phase) syncMicrophone();
   }
 
   const gateNow = () => ({
@@ -113,15 +142,14 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
   const stop = () => {
     silenceReadAloud();
     dispatch({ type: "disable" });
+    startSettledAt = null;
     cancelMicrophone();
+    setArmedOwner(null);
     void updateClientSettings({ readAloudEnabled: false });
   };
 
-  /** Reads how the composer's recording moved on, then opens or closes the microphone. */
-  const onSpeechPhase = (next: VoiceInputPhase) => {
-    const previous = speechPhase;
-    speechPhase = next;
-    if (state.phase === "off" || next === previous) return;
+  /** How one of this driver's recordings moved on: a turn ended, failed, or was cancelled. */
+  const followOwnRecording = (previous: VoiceInputPhase, next: VoiceInputPhase) => {
     const now = performance.now();
     if (next === "error") {
       const code = read().speech.state.errorCode;
@@ -139,24 +167,45 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
       if (next === "idle") dispatch({ type: "turn-result", result: sent ? "sent" : "empty", now });
       return;
     }
-    if (handsFreeWantsMicrophone(state.phase) && previous === "recording") {
-      if (next === "transcribing" || next === "post-processing") {
-        dispatch({ type: "recording-stopped", now });
-        return;
-      }
-      if (next === "idle" && !ownCancel) {
-        // The person cancelled the recording (Escape or its own button): live voice ends.
-        stop();
-        return;
-      }
+    if (!handsFreeWantsMicrophone(state.phase)) return;
+    if (previous === "recording" && (next === "transcribing" || next === "post-processing")) {
+      dispatch({ type: "recording-stopped", now });
+      return;
     }
-    if (!voiceInputBlocksSubmission(read().speech.state)) ownCancel = false;
+    if (next === "idle" && previous === "preparing" && !ownCancel) {
+      // The microphone never opened, e.g. a setup step took over: retry with backoff, not forever.
+      dispatch({ type: "turn-result", result: "error", now });
+      return;
+    }
+    if (next === "idle" && previous === "recording" && !ownCancel) {
+      // The person cancelled the recording (Escape or its own button): live voice ends.
+      stop();
+    }
+  };
+
+  const onSpeechPhase = (next: VoiceInputPhase) => {
+    const previous = speechPhase;
+    speechPhase = next;
+    if (next === previous) return;
+    if (next !== "idle") startSettledAt = null;
+    if (state.phase !== "off" && own) followOwnRecording(previous, next);
+    if (next === "idle" || next === "error") {
+      own = false;
+      ownCancel = false;
+    }
     syncMicrophone();
   };
 
   return {
     update: (next: HandsFreeInput) => {
+      const previousOwner = input.ownerKey;
       input = next;
+      // The same composer moved on (a draft became a thread, a question opened): the arm follows.
+      if (
+        next.ownerKey !== previousOwner &&
+        appAtomRegistry.get(handsFreeArmedOwnerAtom) === previousOwner
+      )
+        setArmedOwner(next.ownerKey);
     },
     dispatch,
     stop,
@@ -165,30 +214,49 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
     get phase() {
       return state.phase;
     },
+    hold: (hold: HandsFreeHold | null) => dispatch({ type: "hold", hold, now: performance.now() }),
+    level: (level: number) => {
+      if (own) dispatch({ type: "level", level, now: performance.now() });
+    },
     tick: () => {
-      dispatch({ type: "tick", now: performance.now() });
+      const now = performance.now();
+      dispatch({ type: "tick", now });
+      if (startSettledAt !== null && now - startSettledAt >= START_GRACE_MS) {
+        startSettledAt = null;
+        own = false;
+        dispatch({ type: "turn-result", result: "error", now });
+      }
       // A start can be refused without a trace, e.g. while the last thread's recording winds down.
       syncMicrophone();
     },
     enable: () => {
-      dispatch({ type: "enable", gate: gateNow(), now: performance.now() });
+      dispatch({ type: "enable", gate: gateNow(), hold: holdNow(), now: performance.now() });
       syncMicrophone();
     },
     release: (ownerKey: string) => {
       dispatch({ type: "disable" });
+      startSettledAt = null;
       cancelMicrophone(ownerKey);
     },
     noteSent: () => {
       sent = true;
     },
     interrupt: () => {
+      setArmedOwner(read().ownerKey);
       silenceReadAloud();
       dispatch({ type: "interrupt", now: performance.now() });
-      openMicrophone(true);
+      if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
+    },
+    resume: () => {
+      setArmedOwner(read().ownerKey);
+      dispatch({ type: "resume", now: performance.now() });
+      if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
     begin: () => {
-      dispatch({ type: "enable", gate: gateNow(), now: performance.now() });
-      if (handsFreeWantsMicrophone(state.phase)) openMicrophone(true);
+      setArmedOwner(read().ownerKey);
+      dispatch({ type: "enable", gate: gateNow(), hold: holdNow(), now: performance.now() });
+      // Some browsers only allow recording from a press, so it opens here, not on the next tick.
+      if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
   };
 }
@@ -196,16 +264,24 @@ function createHandsFreeDriver(initial: HandsFreeInput, onPhase: (phase: HandsFr
 /**
  * Hands-free live voice for one composer: listens, sends what the person said when they stop
  * talking, keeps the microphone shut while the agent works and its reply is read aloud, and
- * listens again after an echo cooldown.
+ * listens again after an echo cooldown. It only listens after a press in this composer.
  */
 export function useHandsFreeConversation(input: HandsFreeInput) {
   const replyActive = useAtomValue(readAloudActiveAtom);
-  const [phase, setPhase] = useState<HandsFreePhase>("off");
-  const [driver] = useState(() => createHandsFreeDriver(input, setPhase));
+  const armedOwner = useAtomValue(handsFreeArmedOwnerAtom);
+  const [view, setView] = useState<HandsFreeView>(OFF_VIEW);
+  const [driver] = useState(() => createHandsFreeDriver(input, setView));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers and microphone callbacks read the committed props
   useLayoutEffect(() => driver.update(input));
 
-  const { enabled, ownerKey, threadRunning } = input;
+  const { liveVoiceOn, allowed, ownerKey, threadRunning, draftHasText } = input;
+  const enabled = liveVoiceOn && allowed && armedOwner === ownerKey;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- turning live voice off anywhere (settings, a missing key) also forgets which composer may listen
+  useEffect(() => {
+    if (!liveVoiceOn) setArmedOwner(null);
+  }, [liveVoiceOn]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the conversation for this thread's draft and releases its microphone when it ends or the thread changes
   useEffect(() => {
     if (!enabled) {
@@ -227,22 +303,20 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   }, [threadRunning, replyActive, driver]);
 
   const { level, ready } = input.speech;
+  const hold = holdFor(ready, draftHasText);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a typed draft or missing voice setup keeps the microphone shut until it clears
+  useEffect(() => driver.hold(hold), [hold, driver]);
+
   const speechPhase = input.speech.state.phase;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- feeds the microphone meter into speech detection
   useEffect(() => {
-    if (speechPhase === "recording")
-      driver.dispatch({ type: "level", level, now: performance.now() });
+    if (speechPhase === "recording") driver.level(level);
   }, [level, speechPhase, driver]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the composer's recording to read how each turn ended
   useEffect(() => driver.onSpeechPhase(speechPhase), [speechPhase, driver]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the microphone once a transcription destination is chosen
-  useEffect(() => {
-    if (ready) driver.syncMicrophone();
-  }, [ready, driver]);
-
-  const on = phase !== "off";
+  const on = view.phase !== "off";
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Escape anywhere outside a menu or dialog ends live voice
   useEffect(() => {
     if (!on) return;
@@ -260,14 +334,19 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   }, [on, driver]);
 
   return {
-    phase,
+    phase: view.phase,
+    pauseReason: view.pauseReason,
+    /** Live voice is on here but waits for a press before it listens. */
+    awaitingStart: !on && liveVoiceOn && allowed,
     /** The microphone can be used; without it live voice only reads replies aloud. */
     microphoneReady: ready,
     /** The composer dispatched a send. */
     noteSent: driver.noteSent,
     /** Stop the reply and listen now, even while the agent works. Call from a press. */
     interrupt: driver.interrupt,
-    /** Live voice was just turned on by a press, which some browsers need before recording. */
+    /** Listen again after a pause. Call from a press. */
+    resume: driver.resume,
+    /** Start listening in this composer. Call from a press, which some browsers need to record. */
     begin: driver.begin,
     /** Turns live voice off: stops the reply and the microphone. */
     stop: driver.stop,
