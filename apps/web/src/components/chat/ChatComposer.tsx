@@ -2574,6 +2574,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // A new thread's draft; a queued message's edit is a draft too, but sending it creates nothing.
     armIsDraft: routeKind === "draft" && !isEditingQueuedMessage,
     threadRunning: phase === "running" || phase === "connecting",
+    sendBusy: isSendBusy,
     draftHasText: editorText.trim().length > 0,
     questionPending: incomingPendingUserInputs.length > 0,
     silenceMs: handsFreeSilenceMs,

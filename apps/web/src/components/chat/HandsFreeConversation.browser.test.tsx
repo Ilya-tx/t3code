@@ -23,7 +23,9 @@ function fakeSpeech(ready = true, { opens = true } = {}) {
     phase: VoiceInputPhase;
     level: number;
     errorCode?: VoiceInputState["errorCode"];
-  } = { phase: "idle", level: 0 };
+    /** The draft holds text, e.g. the transcript before its send empties it. */
+    draft: boolean;
+  } = { phase: "idle", level: 0, draft: false };
   const listeners = new Set<() => void>();
   const set = (next: Partial<typeof snapshot>) => {
     snapshot = { ...snapshot, ...next };
@@ -59,11 +61,18 @@ function fakeSpeech(ready = true, { opens = true } = {}) {
       fake.submits++;
       set({ phase: "transcribing", level: 0 });
     },
-    /** Transcription finished: a non-empty transcript is sent, an empty one is not. */
-    transcribed: (text: string) => {
-      if (text.trim()) fake.onSent();
-      set({ phase: "idle" });
+    /**
+     * Transcription finished, as the session does it: the transcript lands in the draft, the
+     * recording goes idle, and a non-empty transcript is sent, all before React renders. A send
+     * that is `refused` early leaves the transcript in the draft; otherwise the send empties it.
+     */
+    transcribed: (text: string, { refused = false } = {}) => {
+      const spoken = text.trim().length > 0;
+      if (spoken) fake.onSent();
+      set({ phase: "idle", draft: spoken && refused });
     },
+    /** Text comes back into the draft, e.g. a refused send restored, or the person typing. */
+    setDraft: (draft: boolean) => set({ draft }),
     level: (level: number) => set({ level }),
     /** Transcription failed, as when the destination is unreachable. */
     failed: () => set({ phase: "error", errorCode: "transcription-failed" }),
@@ -81,6 +90,7 @@ function Conversation({
   armIsDraft = false,
   allowed = true,
   draftHasText = false,
+  sendBusy = false,
   questionPending = false,
 }: {
   speech: FakeSpeech;
@@ -90,6 +100,7 @@ function Conversation({
   armIsDraft?: boolean;
   allowed?: boolean;
   draftHasText?: boolean;
+  sendBusy?: boolean;
   questionPending?: boolean;
 }) {
   const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
@@ -107,7 +118,8 @@ function Conversation({
     armKey,
     armIsDraft,
     threadRunning,
-    draftHasText,
+    draftHasText: draftHasText || live.draft,
+    sendBusy,
     questionPending,
     silenceMs: 1_400,
     speech: {
@@ -331,11 +343,47 @@ it("does not carry listening into a thread when the spoken send failed and its t
   await say(speech, 0.01, 1_500);
   await act(() => speech.transcribed("Start a new project."));
   // The server refused the send and the draft got its text back.
-  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft draftHasText />);
-  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await act(() => speech.setDraft(true));
   // A later typed send creates the thread.
+  await act(() => speech.setDraft(false));
   await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
   expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("does not carry listening into a thread another button sends after a refused spoken send", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  // The transcript is in the draft when the send starts, and the send is refused with it there.
+  await act(() => speech.transcribed("Start a new project.", { refused: true }));
+  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft sendBusy />);
+  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  // A send that skips the composer's submit (an annotation's own Send) then creates the thread.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" sendBusy />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("keeps the microphone shut while a spoken send is still in flight", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  await act(() => speech.transcribed("Run the tests."));
+  // The draft is empty and attachments upload; the agent has not started.
+  await screen.rerender(<Harness speech={speech} sendBusy />);
+  await advance(15_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Thinking");
+  await screen.rerender(<Harness speech={speech} threadRunning />);
+  await screen.rerender(<Harness speech={speech} />);
+  await advance(1_000);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(2);
 });
 
 it("does not carry listening into a thread the person's own typed send created", async () => {

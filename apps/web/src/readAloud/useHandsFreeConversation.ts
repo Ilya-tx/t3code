@@ -47,6 +47,8 @@ interface HandsFreeInput {
   /** `armKey` is an unsent draft, which becomes a server thread when its first turn is sent. */
   readonly armIsDraft: boolean;
   readonly threadRunning: boolean;
+  /** A send from this composer is in flight: the agent's turn has begun, though nothing runs yet. */
+  readonly sendBusy: boolean;
   /** The editor shows typed text: a spoken turn must never be merged into it and sent. */
   readonly draftHasText: boolean;
   /** The agent asked a question; the editor answers it, so hands-free waits. */
@@ -92,8 +94,10 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
   let speechPhase: VoiceInputPhase = "idle";
 
   const holdNow = () => holdFor(read());
-  // The draft whose spoken turn was just sent; only its promotion to a thread carries the arm.
+  // The draft whose spoken send is in flight; only its promotion to a thread carries the arm.
   let promotingDraft: string | null = null;
+  // The draft emptied after that send; text coming back means it was refused or retyped.
+  let draftEmptiedSinceSend = false;
 
   const cancelMicrophone = (ownerKey = read().ownerKey) => {
     if (!own) return;
@@ -128,6 +132,13 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       silenceMs: read().silenceMs,
     });
     state = step.state;
+    // The conversation moved on to listening without the draft becoming a thread: no promotion.
+    if (
+      state.phase !== "submitting" &&
+      state.phase !== "waiting-reply" &&
+      state.phase !== "speaking"
+    )
+      promotingDraft = null;
     if (
       state.phase !== before.phase ||
       state.hold !== before.hold ||
@@ -154,7 +165,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
   }
 
   const gateNow = () => ({
-    threadRunning: read().threadRunning,
+    threadRunning: read().threadRunning || read().sendBusy,
     replyActive: appAtomRegistry.get(readAloudActiveAtom),
   });
 
@@ -186,7 +197,9 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     }
     if (state.phase === "submitting") {
       if (next !== "idle") return;
-      promotingDraft = sent && read().armIsDraft ? read().armKey : null;
+      if (!sent) promotingDraft = null;
+      // The send may empty the draft before it ever renders the transcript.
+      else if (!read().draftHasText) draftEmptiedSinceSend = true;
       dispatch({ type: "turn-result", result: sent ? "sent" : "empty", now });
       return;
     }
@@ -221,9 +234,14 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
 
   return {
     update: (next: HandsFreeInput) => {
-      const previousKey = input.armKey;
+      const previous = input;
+      const previousKey = previous.armKey;
       input = next;
-      if (next.armKey === previousKey) return;
+      if (next.armKey === previousKey) {
+        // The send settled here with nothing running: it was refused, so no thread came of it.
+        if (previous.sendBusy && !next.sendBusy && !next.threadRunning) promotingDraft = null;
+        return;
+      }
       const promoted = promotingDraft === previousKey;
       promotingDraft = null;
       if (appAtomRegistry.get(handsFreeArmedOwnerAtom) !== previousKey) return;
@@ -242,9 +260,10 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       return state.phase;
     },
     hold: (hold: HandsFreeHold | null) => {
-      // Text back in the draft after a spoken send means it failed and was restored, or the
-      // person is typing their own first message: neither creates the thread this turn sent.
-      if (hold === "draft") promotingDraft = null;
+      // The transcript fills the draft as it is sent, so only text after the send emptied it
+      // counts: a refused send restored, or the person typing their own first message.
+      if (hold === null) draftEmptiedSinceSend = true;
+      else if (hold === "draft" && draftEmptiedSinceSend) promotingDraft = null;
       dispatch({ type: "hold", hold, now: performance.now() });
     },
     level: (level: number) => {
@@ -273,8 +292,15 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     },
     noteSent: () => {
       // A send outside a spoken turn is the person's own, which a later promotion must not follow.
-      if (state.phase === "submitting") sent = true;
-      else promotingDraft = null;
+      if (state.phase !== "submitting") {
+        promotingDraft = null;
+        return;
+      }
+      sent = true;
+      if (read().armIsDraft) {
+        promotingDraft = read().armKey;
+        draftEmptiedSinceSend = false;
+      }
     },
     /** The person cancelled dictation, e.g. Escape while a turn transcribes: live voice ends. */
     cancelledByPerson: () => {
@@ -313,7 +339,8 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers and microphone callbacks read the committed props
   useLayoutEffect(() => driver.update(input));
 
-  const { liveVoiceOn, allowed, ownerKey, threadRunning } = input;
+  const { liveVoiceOn, allowed, ownerKey } = input;
+  const threadRunning = input.threadRunning || input.sendBusy;
   const enabled = liveVoiceOn && allowed && armedOwner === input.armKey;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the listening arm, an app-wide registry entry, only while this composer is mounted
