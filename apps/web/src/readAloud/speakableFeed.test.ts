@@ -16,12 +16,14 @@ function setup() {
     reject: (error: unknown) => void;
   }> = [];
   const spoken: string[][] = [];
+  const busy: boolean[] = [];
   const feed = createSpeakableFeed({
     prepare: (text, signal) =>
       new Promise((resolve, reject) => requests.push({ text, signal, resolve, reject })),
     speak: (sentences) => spoken.push([...sentences]),
+    onBusyChange: (value) => busy.push(value),
   });
-  return { feed, requests, spoken };
+  return { feed, requests, spoken, busy };
 }
 
 const reply = (text: string, budget = createSpeechBudget()) => ({ reply: text, budget });
@@ -32,6 +34,24 @@ describe("speakable feed", () => {
     feed.push(["One.", "Two."]);
     expect(spoken).toEqual([["One.", "Two."]]);
     expect(requests).toEqual([]);
+  });
+
+  it("is busy while a message is being cleaned up, until its sentences are handed on", async () => {
+    const { feed, requests, spoken, busy } = setup();
+    feed.push(["Streamed."]);
+    expect(busy).toEqual([]);
+    feed.push([reply("First."), reply("Second.")]);
+    expect(feed.busy()).toBe(true);
+    requests[0]!.resolve("First.");
+    await settle();
+    expect(feed.busy()).toBe(true);
+    requests[1]!.resolve("Second.");
+    await settle();
+    expect(spoken).toEqual([["Streamed."], ["First."], ["Second."]]);
+    expect(busy).toEqual([true, false]);
+    feed.push([reply("Third.")]);
+    feed.stop();
+    expect(busy).toEqual([true, false, true, false]);
   });
 
   it("cleans up a whole message once, then speaks its sentences", async () => {

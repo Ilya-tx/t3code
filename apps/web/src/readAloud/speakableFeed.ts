@@ -10,20 +10,27 @@ export function createSpeakableFeed(options: {
   /** Speakable prose for one finished message. */
   readonly prepare: (text: string, signal: AbortSignal) => Promise<string>;
   readonly speak: (sentences: ReadonlyArray<string>) => void;
+  /** Whether a message is still being cleaned up, so its reply is not over yet. */
+  readonly onBusyChange?: (busy: boolean) => void;
 }) {
   let abort = new AbortController();
   let pending = 0;
   let tail: Promise<void> = Promise.resolve();
+  const setPending = (next: number) => {
+    const changed = pending > 0 !== next > 0;
+    pending = next;
+    if (changed) options.onBusyChange?.(pending > 0);
+  };
 
   const later = (signal: AbortSignal, work: () => Promise<void> | void) => {
-    pending++;
+    setPending(pending + 1);
     tail = tail
       .then(async () => {
         if (signal.aborted) return;
         try {
           await work();
         } finally {
-          if (!signal.aborted) pending--;
+          if (!signal.aborted) setPending(pending - 1);
         }
       })
       .catch(() => {});
@@ -59,8 +66,9 @@ export function createSpeakableFeed(options: {
     stop: () => {
       abort.abort();
       abort = new AbortController();
-      pending = 0;
       tail = Promise.resolve();
+      setPending(0);
     },
+    busy: () => pending > 0,
   };
 }

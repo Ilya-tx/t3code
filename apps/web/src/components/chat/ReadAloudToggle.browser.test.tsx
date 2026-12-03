@@ -67,7 +67,7 @@ import { render } from "../../../test/render";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import stylesheet from "../../index.css?inline";
 import { createAudioPlayer } from "../../readAloud/audioPlayer";
-import { silenceReadAloud } from "../../readAloud/readAloud";
+import { readAloudActiveAtom, silenceReadAloud } from "../../readAloud/readAloud";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { toastManager } from "../ui/toast";
 import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
@@ -142,10 +142,13 @@ it("is off until clicked, then plays a streaming reply in order without overlap"
   await expect.element(button).toHaveAttribute("aria-pressed", "true");
 
   receive("first", "Hello there. Seco");
+  // Busy from the first sentence on, before any audio exists, so hands-free keeps the mic shut.
+  expect(appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
   await expect.poll(() => starts.length).toBe(1);
   receive("first", "Hello there. Second one. Run `x` now", false);
   await expect.poll(() => starts.length).toBe(3);
   expect(fake.spoken).toEqual(["Hello there.", "Second one.", "Run now"]);
+  await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
   for (let index = 1; index < starts.length; index++) {
     const before = starts[index - 1]!;
     expect(starts[index]!.at).toBeGreaterThanOrEqual(before.at + before.duration - 1e-6);
@@ -153,6 +156,25 @@ it("is off until clicked, then plays a streaming reply in order without overlap"
 
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
+});
+
+it("starts hands-free listening inside the press that turns live voice on", async () => {
+  reset();
+  const onTurnOn = vi.fn();
+  emptyThread("hands-free");
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <ReadAloudToggle environmentId={EnvironmentId.make("environment")} onTurnOn={onTurnOn} />
+    </AppAtomRegistryProvider>,
+  );
+  const button = screen.getByRole("button", {
+    name: "Live voice: talk hands-free and hear replies",
+  });
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "false");
+  expect(onTurnOn).toHaveBeenCalledOnce();
 });
 
 it("stays off and says why when there is no key", async () => {

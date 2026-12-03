@@ -174,6 +174,15 @@ export const PanelAnimationDurationMs = Schema.Int.check(
 export type PanelAnimationDurationMs = typeof PanelAnimationDurationMs.Type;
 const DEFAULT_PANEL_ANIMATION_DURATION_MS: PanelAnimationDurationMs = 0;
 
+const MIN_HANDS_FREE_SILENCE_MS = 600;
+const MAX_HANDS_FREE_SILENCE_MS = 4_000;
+/** Quiet after speech that ends a hands-free turn. */
+export const HandsFreeSilenceMs = Schema.Int.check(
+  Schema.isBetween({ minimum: MIN_HANDS_FREE_SILENCE_MS, maximum: MAX_HANDS_FREE_SILENCE_MS }),
+);
+export type HandsFreeSilenceMs = typeof HandsFreeSilenceMs.Type;
+const DEFAULT_HANDS_FREE_SILENCE_MS: HandsFreeSilenceMs = 1_400;
+
 export const MIN_INTERFACE_FONT_SIZE = 12;
 export const MAX_INTERFACE_FONT_SIZE = 20;
 export const InterfaceFontSize = Schema.Int.check(
@@ -625,6 +634,11 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(
       Effect.succeed({ mode: "default" as const, customInstructions: "" }),
     ),
+  ),
+  /** While read aloud is on, listen for the next message and send it when the person stops talking. */
+  readAloudHandsFree: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  readAloudHandsFreeSilenceMs: HandsFreeSilenceMs.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_HANDS_FREE_SILENCE_MS)),
   ),
   // A locale code or "system". Open string so new locales and downgrades need no migration.
   language: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("en"))),
@@ -2262,6 +2276,8 @@ export const ClientSettingsPatch = Schema.Struct({
   readAloudEnabled: Schema.optionalKey(Schema.Boolean),
   readAloudCleanupEnabled: Schema.optionalKey(Schema.Boolean),
   readAloudCleanupPrompt: Schema.optionalKey(ReadAloudCleanupPromptSettings),
+  readAloudHandsFree: Schema.optionalKey(Schema.Boolean),
+  readAloudHandsFreeSilenceMs: Schema.optionalKey(HandsFreeSilenceMs),
   language: Schema.optionalKey(Schema.String),
   snapShotEnabled: Schema.optionalKey(Schema.Boolean),
   snapShotIncludeAccessibility: Schema.optionalKey(Schema.Boolean),

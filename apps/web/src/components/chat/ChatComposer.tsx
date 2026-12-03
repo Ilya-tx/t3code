@@ -162,6 +162,9 @@ import { useDictationShortcut } from "../../speech/useDictationShortcut";
 import { useDictationSubmissionShortcut } from "../../speech/useDictationSubmissionShortcut";
 import { useEnvironmentSpeechInput } from "../../speech/useEnvironmentSpeechInput";
 import { ComposerSpeechButton, ComposerSpeechRecordingPill } from "./ComposerSpeechButton";
+import { useClientSettings } from "../../hooks/useSettings";
+import { useHandsFreeConversation } from "../../readAloud/useHandsFreeConversation";
+import { LiveVoiceBar } from "./LiveVoiceBar";
 import { ReadAloudToggle } from "./ReadAloudToggle";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
@@ -2529,6 +2532,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
+    handsFree.noteSent();
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
@@ -2541,6 +2545,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     submitComposerRef.current = (mode, intent, options) =>
       submitComposerStable(undefined, mode, intent, options);
   }, [submitComposerStable]);
+  const liveVoiceOn = useClientSettings((current) => current.readAloudEnabled);
+  // One microphone: only the thread in front listens; side chats and kept-alive threads stand down.
+  const handsFreeAllowed =
+    useClientSettings((current) => current.readAloudHandsFree) &&
+    !dictationDisabled &&
+    !backgroundThread;
+  const handsFreeSilenceMs = useClientSettings((current) => current.readAloudHandsFreeSilenceMs);
+  const handsFree = useHandsFreeConversation({
+    enabled: liveVoiceOn && handsFreeAllowed,
+    ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
+    threadRunning: phase === "running" || phase === "connecting",
+    silenceMs: handsFreeSilenceMs,
+    speech: speechInput,
+    submitTurn: () => submitComposerRef.current(),
+  });
   useDictationSubmissionShortcut({
     enabled: voiceInputActive && !speechInput.preparing,
     formRef: composerFormRef,
@@ -4305,6 +4324,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </div>
             ) : null}
 
+            {handsFree.phase === "off" ? null : (
+              <LiveVoiceBar
+                phase={handsFree.phase}
+                level={speechInput.level}
+                microphoneReady={handsFree.microphoneReady}
+                onInterrupt={handsFree.interrupt}
+                onStop={handsFree.stop}
+              />
+            )}
+
             {isComposerCollapsedMobile && speechInput.state.phase === "idle" ? null : (
               <div
                 data-chat-composer-footer="true"
@@ -4384,7 +4413,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                   >
                     {dictationTakesFooter ? null : (
-                      <ReadAloudToggle environmentId={environmentId} />
+                      <ReadAloudToggle
+                        environmentId={environmentId}
+                        onTurnOn={handsFreeAllowed ? handsFree.begin : undefined}
+                      />
                     )}
                     {speechInput.available ? (
                       <>

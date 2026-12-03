@@ -2,6 +2,8 @@ import { expect, it, vi } from "vite-plus/test";
 import { createBrowserPcmCapture } from "./browserPcmCapture";
 import { requestMicrophone } from "./requestMicrophone";
 
+const PROCESSING = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
 it("records from the chosen microphone, cancels an unanswered prompt, and stops a late stream", async () => {
   let grantPermission!: (media: MediaStream) => void;
   const permission = new Promise<MediaStream>((resolve) => {
@@ -23,7 +25,7 @@ it("records from the chosen microphone, cancels an unanswered prompt, and stops 
   const preparing = capture.recorder.prepareToRecordAsync(abort.signal).catch(rejected);
   await vi.waitFor(() =>
     expect(microphone).toHaveBeenCalledExactlyOnceWith({
-      audio: { deviceId: { exact: "blue-yeti" } },
+      audio: { deviceId: { exact: "blue-yeti" }, ...PROCESSING },
     }),
   );
   abort.abort();
@@ -44,7 +46,7 @@ it("falls back to the system default when the saved microphone is gone, and repo
     .mockRejectedValueOnce(new DOMException("gone", "OverconstrainedError"))
     .mockResolvedValueOnce(media);
   await expect(requestMicrophone("blue-yeti")).resolves.toBe(media);
-  expect(microphone).toHaveBeenLastCalledWith({ audio: true });
+  expect(microphone).toHaveBeenLastCalledWith({ audio: PROCESSING });
 
   const denied = new DOMException("denied", "NotAllowedError");
   microphone.mockRejectedValueOnce(denied);

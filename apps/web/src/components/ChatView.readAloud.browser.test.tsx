@@ -58,7 +58,9 @@ it("puts the live voice button beside the composer microphone, with or without o
   });
   await expect.element(page.getByText("Answer 0 for thread-read-aloud.")).toBeVisible();
 
-  const liveVoice = page.getByRole("button", { name: "Live voice: read replies aloud" });
+  const liveVoice = page.getByRole("button", {
+    name: "Live voice: talk hands-free and hear replies",
+  });
   const microphone = page.getByRole("button", { name: "Start voice input" });
   await expect.element(microphone).toBeVisible();
   await expect.element(liveVoice).toHaveAttribute("aria-pressed", "false");

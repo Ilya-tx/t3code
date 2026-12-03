@@ -56,3 +56,25 @@ On other systems, set `ELEVENLABS_API_KEY` for the T3 Code server.
 
 If speech starts only when a reply is finished, open **Settings → Threads** and set
 **Response streaming** to **Show finished paragraphs**.
+
+## Talk hands-free
+
+With **Hands-free conversation** on (the default, in **Settings → Voice → Read
+aloud**), turning on live voice also starts a spoken conversation. T3 Code
+listens, sends what you said into the thread when you stop talking, reads the
+reply aloud, and then listens again. You do not need to touch the keyboard
+between turns.
+
+- The microphone is off while the agent works and while a reply is read aloud,
+  so speakers are never heard as your next message. It opens again a moment
+  after the reply ends.
+- A cough or a tap does not count as speech, and a turn with nothing said is
+  not sent.
+- **Pause before sending** sets how long you can stop talking before the turn is
+  sent. Choose a longer pause if you are cut off mid-thought.
+- The bar above the composer shows what is happening. **Speak now** (or
+  **Interrupt** while a reply plays) lets you talk right away; **Stop** or
+  **Esc** ends live voice.
+- While it is listening, audio goes to your chosen transcription destination
+  just as it does for dictation. Without one, live voice only reads replies
+  aloud.

@@ -570,6 +570,17 @@ describe("voice settings", () => {
     ).toThrow();
   });
 
+  it("turns on hands-free live voice by default with a bounded silence delay", () => {
+    const decoded = decodeClientSettings({});
+    expect(decoded.readAloudHandsFree).toBe(true);
+    expect(decoded.readAloudHandsFreeSilenceMs).toBe(1_400);
+    expect(
+      decodeClientSettingsPatch({ readAloudHandsFree: false, readAloudHandsFreeSilenceMs: 2_200 }),
+    ).toEqual({ readAloudHandsFree: false, readAloudHandsFreeSilenceMs: 2_200 });
+    expect(() => decodeClientSettingsPatch({ readAloudHandsFreeSilenceMs: 300 })).toThrow();
+    expect(() => decodeClientSettingsPatch({ readAloudHandsFreeSilenceMs: 9_000 })).toThrow();
+  });
+
   it("keeps the correction cue personal and project vocabulary on the environment", () => {
     expect(decodeClientSettings({}).speechCorrectionWord).toBe("");
     expect(() => decodeClientSettingsPatch({ speechCorrectionWord: "x".repeat(51) })).toThrow();

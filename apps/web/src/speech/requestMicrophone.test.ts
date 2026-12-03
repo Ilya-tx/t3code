@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vite-plus/test";
 import { requestMicrophone } from "./requestMicrophone";
 
+const PROCESSING = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
 function setup(input: {
   readonly getUserMedia: ReturnType<typeof vi.fn>;
   readonly platform?: string;
@@ -34,7 +36,7 @@ it.each(["NotFoundError", "NotReadableError"])(
     const restartAudioService = vi.fn().mockResolvedValue(true);
     using _env = setup({ getUserMedia, restartAudioService });
     expect(await requestMicrophone("")).toBe(stream);
-    expect(getUserMedia.mock.calls).toEqual([[{ audio: true }], [{ audio: true }]]);
+    expect(getUserMedia.mock.calls).toEqual([[{ audio: PROCESSING }], [{ audio: PROCESSING }]]);
     expect(restartAudioService).toHaveBeenCalledOnce();
   },
 );
@@ -74,10 +76,10 @@ it("keeps the system-default fallback across one Linux audio recovery", async ()
   using _env = setup({ getUserMedia, restartAudioService });
   expect(await requestMicrophone("missing-mic")).toBe(stream);
   expect(getUserMedia.mock.calls).toEqual([
-    [{ audio: { deviceId: { exact: "missing-mic" } } }],
-    [{ audio: true }],
-    [{ audio: { deviceId: { exact: "missing-mic" } } }],
-    [{ audio: true }],
+    [{ audio: { deviceId: { exact: "missing-mic" }, ...PROCESSING } }],
+    [{ audio: PROCESSING }],
+    [{ audio: { deviceId: { exact: "missing-mic" }, ...PROCESSING } }],
+    [{ audio: PROCESSING }],
   ]);
   expect(restartAudioService).toHaveBeenCalledOnce();
 });

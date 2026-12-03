@@ -2,7 +2,11 @@ export async function requestMicrophone(
   microphoneId: string,
   signal?: AbortSignal,
 ): Promise<MediaStream> {
-  const constraints = { audio: microphoneId ? { deviceId: { exact: microphoneId } } : true };
+  // Hands-free listens while the speakers may still ring; the browser's echo canceller hears them out.
+  const processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  const constraints = {
+    audio: microphoneId ? { deviceId: { exact: microphoneId }, ...processing } : processing,
+  };
   const open = async () => {
     let stream: MediaStream;
     try {
@@ -12,7 +16,7 @@ export async function requestMicrophone(
       if (!microphoneId || (name !== "OverconstrainedError" && name !== "NotFoundError"))
         throw error;
       signal?.throwIfAborted();
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: processing });
     }
     if (signal?.aborted) {
       stream.getTracks().forEach((track) => track.stop());

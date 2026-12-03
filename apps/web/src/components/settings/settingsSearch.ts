@@ -703,6 +703,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("read aloud voice speak replies cleanup markdown jargon elevenlabs prompt")],
   },
   {
+    id: "read-aloud-hands-free",
+    title: msg("Hands-free conversation"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg("live voice talk listen microphone automatic send silence pause conversation"),
+    ],
+  },
+  {
     id: "speech-models",
     title: msg("Transcription models"),
     to: "/settings/voice",

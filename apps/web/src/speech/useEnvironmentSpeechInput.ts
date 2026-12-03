@@ -519,13 +519,16 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         (prepared !== null &&
           (cloudProvider !== undefined ||
             (status?.prepared === prepared && status.value?.supported !== false)));
+  const available =
+    destinationReady &&
+    !busyElsewhere &&
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof AudioWorkletNode !== "undefined";
   return {
-    available:
-      destinationReady &&
-      !busyElsewhere &&
-      typeof navigator !== "undefined" &&
-      Boolean(navigator.mediaDevices?.getUserMedia) &&
-      typeof AudioWorkletNode !== "undefined",
+    available,
+    /** A destination is chosen, so starting records instead of opening Voice settings. */
+    ready: available && grantId !== null,
     status: currentStatus,
     transcriptionEnvironmentId: destination.environmentId,
     transcriptionEnvironmentLabel: destination.label,
@@ -567,6 +570,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     }),
     skipPostProcessing: useStableCallback(() => {
       if (owns) session?.skipPostProcessing();
+    }),
+    /** Discards the recording if `ownerKey` still holds it, even after this editor moved on. */
+    cancelOwner: useStableCallback((ownerKey: string) => {
+      if (session?.ownerKey === ownerKey) session.cancel();
     }),
   };
 }

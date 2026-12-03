@@ -37,6 +37,20 @@ export const readAloudSpeakingAtom = Atom.make(false).pipe(
   Atom.withLabel("read-aloud-speaking"),
 );
 
+/**
+ * True from the moment a reply has something to say until its last clip ends, including the gaps
+ * while a message is cleaned up or the next sentence is synthesized. Hands-free keeps the
+ * microphone closed while it holds.
+ */
+export const readAloudActiveAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("read-aloud-active"),
+);
+
+let audible = false;
+const refreshActive = () =>
+  appAtomRegistry.set(readAloudActiveAtom, audible || feed.busy() || queue.busy());
+
 interface Watch {
   readonly key: string;
   readonly environmentId: EnvironmentId;
@@ -60,9 +74,12 @@ function voiceConnection(threadEnvironmentId: EnvironmentId) {
   return prepared;
 }
 
-const player = createAudioPlayer((speaking) =>
-  appAtomRegistry.set(readAloudSpeakingAtom, speaking),
-);
+const player = createAudioPlayer((speaking) => {
+  appAtomRegistry.set(readAloudSpeakingAtom, speaking);
+  // A clip that outlives a failed queue still plays out.
+  audible = speaking;
+  refreshActive();
+});
 const queue = createSpeechQueue({
   player,
   synthesize: async (text, signal) => {
@@ -76,6 +93,7 @@ const queue = createSpeechQueue({
     feed.stop();
     reportProblem(error);
   },
+  onBusyChange: refreshActive,
 });
 // One cleanup request per finished message, never per sentence; it falls back to the plain text.
 const feed = createSpeakableFeed({
@@ -92,6 +110,7 @@ const feed = createSpeakableFeed({
       );
     }),
   speak: (sentences) => queue.enqueue(sentences),
+  onBusyChange: refreshActive,
 });
 
 function reportProblem(error: unknown) {

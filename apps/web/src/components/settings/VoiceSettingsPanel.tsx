@@ -186,6 +186,13 @@ const SHORTCUT_MODES: Record<VoiceShortcutMode, { label: string | Msg; hint: str
     hint: msg("Tap to start, tap to stop"),
   },
 };
+// How long a hands-free turn waits after the person stops talking.
+const HANDS_FREE_PAUSES: ReadonlyArray<{ ms: number; label: string | Msg }> = [
+  { ms: 900, label: msg({ context: "pause before a spoken message is sent" })`Short` },
+  { ms: 1_400, label: msg({ context: "pause before a spoken message is sent" })`Normal` },
+  { ms: 2_200, label: msg({ context: "pause before a spoken message is sent" })`Long` },
+  { ms: 3_200, label: msg({ context: "pause before a spoken message is sent" })`Very long` },
+];
 const UNLOAD_LABELS: Record<SpeechModelUnloadTimeout, string | Msg> = {
   never: msg({ context: "unload the speech model" })`Never`,
   immediately: msg("Immediately"),
@@ -1996,6 +2003,54 @@ export function VoiceSettingsPanel() {
               </div>
             ) : null}
           </SettingsRow>
+        ) : null}
+        <SettingsRow
+          {...setting("read-aloud-hands-free")}
+          description={gt`With live voice on, listens for your next message and sends it when you stop talking. The microphone stays off while the agent works and while a reply is read aloud.`}
+          control={
+            <Switch
+              aria-label={gt`Hands-free conversation`}
+              checked={settings.readAloudHandsFree}
+              onCheckedChange={(checked) =>
+                void updateClientSettings({ readAloudHandsFree: checked })
+              }
+            />
+          }
+        />
+        {settings.readAloudHandsFree ? (
+          <SettingsRow
+            title={gt`Pause before sending`}
+            description={gt`How long you can stop talking before what you said is sent.`}
+            control={
+              <Select
+                value={String(settings.readAloudHandsFreeSilenceMs)}
+                onValueChange={(value) => {
+                  const silenceMs = Number(value);
+                  if (HANDS_FREE_PAUSES.some((pause) => pause.ms === silenceMs))
+                    void updateClientSettings({ readAloudHandsFreeSilenceMs: silenceMs });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Pause before sending`}>
+                  <SelectValue>
+                    {messages(
+                      (
+                        HANDS_FREE_PAUSES.find(
+                          (pause) => pause.ms === settings.readAloudHandsFreeSilenceMs,
+                        ) ?? HANDS_FREE_PAUSES[1]!
+                      ).label,
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {HANDS_FREE_PAUSES.map((pause) => (
+                    <SelectItem key={pause.ms} value={String(pause.ms)}>
+                      {messages(pause.label)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
         ) : null}
       </SettingsSection>
     </SettingsPageContainer>

@@ -310,6 +310,7 @@ it("tests the selected model after download and preserves its transcript across 
       await vi.mocked(useEnvironmentSpeechInput).withImplementation(
         (input) => ({
           available: true,
+          ready: true,
           status,
           transcriptionEnvironmentId: target.environmentId,
           transcriptionEnvironmentLabel: target.label,
@@ -341,6 +342,7 @@ it("tests the selected model after download and preserves its transcript across 
           stop: async () => {},
           cancel: () => {},
           skipPostProcessing: () => {},
+          cancelOwner: () => {},
         }),
         async () => {
           await using screen = await render(
@@ -737,6 +739,36 @@ it("makes replies speakable by default and edits its own instructions", async ()
   const custom = screen.getByRole("textbox", { name: "Custom read-aloud cleanup instructions" });
   await expect.element(custom).toHaveValue(DEFAULT_READ_ALOUD_CLEANUP_PROMPT);
   expect(getClientSettings().readAloudCleanupPrompt.mode).toBe("custom");
+});
+
+it("talks hands-free by default, with a pause that can be lengthened or turned off", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloudHandsFree: true,
+    readAloudHandsFreeSilenceMs: 1_400,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  const toggle = screen.getByRole("switch", { name: "Hands-free conversation" });
+  await expect.element(toggle).toBeChecked();
+  const pause = screen.getByRole("combobox", { name: "Pause before sending" });
+  await expect.element(pause).toHaveTextContent("Normal");
+  await pause.click();
+  await screen.getByRole("option", { name: "Long" }).click();
+  await expect.element(pause).toHaveTextContent("Long");
+  expect(getClientSettings().readAloudHandsFreeSilenceMs).toBe(2_200);
+
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  await act(() => (toggle.element() as HTMLElement).click());
+  await expect.element(toggle).not.toBeChecked();
+  await expect.element(pause).not.toBeInTheDocument();
+  expect(getClientSettings().readAloudHandsFree).toBe(false);
 });
 
 it("shows the model's effective language and restores the saved preference when supported again", async () => {

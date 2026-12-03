@@ -16,6 +16,7 @@ function setup() {
   }> = [];
   const clips: Array<{ text: string; end: () => void }> = [];
   const errors: unknown[] = [];
+  const busy: boolean[] = [];
   let stops = 0;
   const queue = createSpeechQueue({
     synthesize: (text, signal) =>
@@ -37,8 +38,10 @@ function setup() {
       stop: () => stops++,
     },
     onError: (error) => errors.push(error),
+    onBusyChange: (value) => busy.push(value),
   });
   return {
+    busy,
     queue,
     requests,
     clips,
@@ -105,6 +108,26 @@ describe("speech queue", () => {
     t.requests[2]!.resolve();
     await settle();
     expect(t.played()).toEqual(["next"]);
+  });
+
+  it("stays busy from the first sentence until the last clip ends, across synthesis gaps", async () => {
+    const t = setup();
+    t.queue.enqueue(["one", "two"]);
+    expect(t.busy).toEqual([true]);
+    t.requests[0]!.resolve();
+    await settle();
+    t.clips[0]!.end();
+    await settle();
+    // "two" is still being synthesized: the reply is not over.
+    expect(t.queue.busy()).toBe(true);
+    t.requests[1]!.resolve();
+    await settle();
+    t.clips[1]!.end();
+    await settle();
+    expect(t.busy).toEqual([true, false]);
+    t.queue.enqueue(["three"]);
+    t.queue.stop();
+    expect(t.busy).toEqual([true, false, true, false]);
   });
 
   it("reports one failure, drops the rest and works again afterwards", async () => {

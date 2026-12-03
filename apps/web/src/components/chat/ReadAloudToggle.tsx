@@ -35,12 +35,21 @@ export function ReadAloudThreadWatch({
 }
 
 /** The live voice button beside the composer's microphone. */
-export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentId }) {
+export function ReadAloudToggle({
+  environmentId,
+  onTurnOn,
+}: {
+  environmentId: EnvironmentId;
+  /** Hands-free listening starts here too, inside the press that turns live voice on. */
+  onTurnOn?: (() => void) | undefined;
+}) {
   const gt = useGT();
   const enabled = useClientSettings((settings) => settings.readAloudEnabled);
   const problem = useAtomValue(readAloudProblemAtom);
   const speaking = useAtomValue(readAloudSpeakingAtom);
-  const label = gt`Live voice: read replies aloud`;
+  const label = onTurnOn
+    ? gt`Live voice: talk hands-free and hear replies`
+    : gt`Live voice: read replies aloud`;
   return (
     <SharedTooltipTrigger
       render={
@@ -55,7 +64,10 @@ export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentI
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
             if (enabled) void updateClientSettings({ readAloudEnabled: false });
-            else void startReadAloud(environmentId);
+            else {
+              void startReadAloud(environmentId);
+              onTurnOn?.();
+            }
           }}
           className="shrink-0"
         >
@@ -70,7 +82,9 @@ export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentI
           ? gt`No ElevenLabs key found`
           : enabled
             ? label
-            : gt`Live voice: read replies aloud (off)`
+            : onTurnOn
+              ? gt`Live voice: talk hands-free and hear replies (off)`
+              : gt`Live voice: read replies aloud (off)`
       }
     />
   );

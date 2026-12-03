@@ -24,8 +24,18 @@ export function createSpeechQueue(options: {
   readonly player: SpeechPlayer;
   /** A sentence failed. What is already scheduled plays out; the rest is dropped. */
   readonly onError: (error: unknown) => void;
+  /** Whether anything is waiting, being synthesized, or playing. */
+  readonly onBusyChange?: (busy: boolean) => void;
 }) {
   let batch = newBatch();
+  let wasBusy = false;
+  const isBusy = () => batch.waiting.length > 0 || batch.fetched.length > 0 || batch.playing > 0;
+  const report = () => {
+    const next = isBusy();
+    if (next === wasBusy) return;
+    wasBusy = next;
+    options.onBusyChange?.(next);
+  };
 
   const pump = (current: typeof batch) => {
     while (
@@ -39,6 +49,7 @@ export function createSpeechQueue(options: {
       current.fetched.push(audio);
     }
     if (!current.scheduling) void schedule(current);
+    report();
   };
 
   const schedule = async (current: typeof batch) => {
@@ -56,6 +67,7 @@ export function createSpeechQueue(options: {
           current.playing--;
           if (!signal.aborted) pump(current);
         });
+        report();
         pump(current);
       }
       current.scheduling = false;
@@ -63,6 +75,7 @@ export function createSpeechQueue(options: {
       if (signal.aborted) return;
       current.abort.abort();
       batch = newBatch();
+      report();
       options.onError(error);
     }
   };
@@ -77,6 +90,8 @@ export function createSpeechQueue(options: {
       batch.abort.abort();
       batch = newBatch();
       options.player.stop();
+      report();
     },
+    busy: isBusy,
   };
 }
