@@ -2,7 +2,7 @@ import type { EnvironmentMachineKind } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -93,13 +93,13 @@ const STATUS_CARD: Record<AgentStatus, string> = {
 function statusLabel(status: AgentStatus, gt: GT): string {
   switch (status) {
     case "running":
-      return gt("Running");
+      return gt`Running`;
     case "waiting":
-      return gt("Waiting", { $context: "an agent waiting on approval, input, or its own agents" });
+      return gt({ context: "an agent waiting on approval, input, or its own agents" })`Waiting`;
     case "done":
-      return gt("Done", { $context: "an agent that finished or is idle" });
+      return gt({ context: "an agent that finished or is idle" })`Done`;
     case "failed":
-      return gt("Failed");
+      return gt`Failed`;
   }
 }
 
@@ -164,7 +164,7 @@ export function AgentsMapPage() {
     >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
         <WorkspacePageHeader electron={isElectron} className="border-b">
-          <WorkspaceBreadcrumb ariaLabel={gt("Agents breadcrumb")}>
+          <WorkspaceBreadcrumb ariaLabel={gt`Agents breadcrumb`}>
             <WorkspaceBreadcrumbItem current>
               <h1 className="truncate">
                 <T context="page title: a map of agent threads and the agents they started">
@@ -194,7 +194,7 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
 
   const machineById = new Map(machines.map((entry) => [entry.environmentId, entry]));
   const machineLabel = (environmentId: string) =>
-    machineById.get(environmentId)?.label ?? gt("Not connected");
+    machineById.get(environmentId)?.label ?? gt`Not connected`;
   const forest = buildAgentForest(threads);
   const machinesWithWork = machines.filter((entry) =>
     threads.some((thread) => thread.environmentId === entry.environmentId),
@@ -239,16 +239,14 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/60 bg-background/50 px-3 py-1.5">
         <ToggleGroup
-          aria-label={gt("Show agents as")}
+          aria-label={gt`Show agents as`}
           value={[mode]}
           onValueChange={(next) => {
             if (next[0] === "map" || next[0] === "list") setMode(next[0]);
           }}
         >
-          <Toggle value="map">{gt("Map", { $context: "view agents as a diagram" })}</Toggle>
-          <Toggle value="list">
-            {gt("List", { $context: "view agents as an indented list" })}
-          </Toggle>
+          <Toggle value="map">{gt({ context: "view agents as a diagram" })`Map`}</Toggle>
+          <Toggle value="list">{gt({ context: "view agents as an indented list" })`List`}</Toggle>
         </ToggleGroup>
         <div className="w-56">
           <InputGroup>
@@ -261,8 +259,8 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
               role="searchbox"
               enterKeyHint="search"
               value={query}
-              aria-label={gt("Find an agent or thread")}
-              placeholder={gt("Find an agent or thread")}
+              aria-label={gt`Find an agent or thread`}
+              placeholder={gt`Find an agent or thread`}
               spellCheck={false}
               autoComplete="off"
               onChange={(event) => setQuery(event.target.value)}
@@ -278,26 +276,26 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
           </InputGroup>
         </div>
         <ToggleGroup
-          aria-label={gt("Which agents to show")}
+          aria-label={gt`Which agents to show`}
           value={[scope]}
           onValueChange={(next) => {
             if (next[0] === "active" || next[0] === "all") setScope(next[0]);
           }}
         >
           <Toggle value="active">
-            {gt("Active", { $context: "filter: only agents at work or waiting" })}
+            {gt({ context: "filter: only agents at work or waiting" })`Active`}
           </Toggle>
-          <Toggle value="all">{gt("All", { $context: "filter: every agent" })}</Toggle>
+          <Toggle value="all">{gt({ context: "filter: every agent" })`All`}</Toggle>
         </ToggleGroup>
         {machinesWithWork.length > 1 || machineShown !== null ? (
           <ToggleGroup
-            aria-label={gt("Machine")}
+            aria-label={gt`Machine`}
             value={[machineShown ?? ALL_MACHINES]}
             onValueChange={(next) =>
               setMachine(next[0] && next[0] !== ALL_MACHINES ? next[0] : null)
             }
           >
-            <Toggle value={ALL_MACHINES}>{gt("All machines")}</Toggle>
+            <Toggle value={ALL_MACHINES}>{gt`All machines`}</Toggle>
             {machinesWithWork.map((entry) => (
               <Toggle key={entry.environmentId} value={entry.environmentId}>
                 <EnvironmentMachineIcon kind={entry.kind ?? "server"} className="size-3.5" />
@@ -312,16 +310,16 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm text-muted-foreground">
             {threads.length === 0
-              ? gt("No agent threads yet.")
+              ? gt`No agent threads yet.`
               : query.trim() !== ""
-                ? gt("No agent or thread by that name.")
+                ? gt`No agent or thread by that name.`
                 : scope === "active"
-                  ? gt("No agents are at work right now.")
-                  : gt("No agents on this machine.")}
+                  ? gt`No agents are at work right now.`
+                  : gt`No agents on this machine.`}
           </p>
           {scope === "active" && threads.length > 0 && query.trim() === "" ? (
             <Button size="sm" variant="outline" onClick={() => setScope("all")}>
-              {gt("Show all agents")}
+              {gt`Show all agents`}
             </Button>
           ) : null}
         </div>
@@ -330,24 +328,19 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
           forest={forest}
           shown={shown}
           card={card}
-          gt={gt}
-          footer={
-            <AgentsSummary agents={members.length} active={activeCount} links={linkCount} gt={gt} />
-          }
+
+          footer={<AgentsSummary agents={members.length} active={activeCount} links={linkCount} />}
         />
       ) : (
         <>
-          <ul
-            aria-label={gt("Agents")}
-            className="min-h-0 flex-1 overflow-y-auto px-2 py-2 text-sm"
-          >
+          <ul aria-label={gt`Agents`} className="min-h-0 flex-1 overflow-y-auto px-2 py-2 text-sm">
             {agentListRows(forest, shown, collapsed).map(({ node, level }) => (
-              <AgentListRow key={node.key} node={node} level={level} card={card} gt={gt} />
+              <AgentListRow key={node.key} node={node} level={level} card={card} />
             ))}
           </ul>
           <div className="flex items-center justify-between gap-3 border-t border-border/60 bg-background/50 px-3 py-1.5">
-            <AgentsLegend gt={gt} />
-            <AgentsSummary agents={members.length} active={activeCount} links={linkCount} gt={gt} />
+            <AgentsLegend />
+            <AgentsSummary agents={members.length} active={activeCount} links={linkCount} />
           </div>
         </>
       )}
@@ -355,22 +348,29 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
   );
 }
 
-function AgentsSummary(props: { agents: number; active: number; links: number; gt: GT }) {
-  const { gt } = props;
+function AgentsSummary(props: { agents: number; active: number; links: number }) {
+  const gt = useGT();
   return (
     <p
       role="status"
       className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground tabular-nums"
     >
-      {gt(
-        "{agents, plural, one {# agent} other {# agents}}, {active} active, {links, plural, one {# link} other {# links}}",
-        { agents: props.agents, active: props.active, links: props.links },
-      )}
+      {gt`${plural(
+        { agents: props.agents },
+        {
+          one: part`${{ agents: props.agents }} agent`,
+          other: part`${{ agents: props.agents }} agents`,
+        },
+      )}, ${{ active: props.active }} active, ${plural(
+        { links: props.links },
+        { one: part`${{ links: props.links }} link`, other: part`${{ links: props.links }} links` },
+      )}`}
     </p>
   );
 }
 
-function AgentsLegend({ gt }: { gt: GT }) {
+function AgentsLegend() {
+  const gt = useGT();
   const dot = (status: AgentStatus) => (
     <li className="flex items-center gap-1.5">
       <span aria-hidden className={cn("size-2 rounded-full", STATUS_DOT[status])} />
@@ -379,7 +379,7 @@ function AgentsLegend({ gt }: { gt: GT }) {
   );
   return (
     <ul
-      aria-label={gt("How to read the map")}
+      aria-label={gt`How to read the map`}
       className="flex min-w-0 items-center gap-x-3 overflow-clip text-2xs whitespace-nowrap text-muted-foreground"
     >
       {dot("running")}
@@ -390,7 +390,7 @@ function AgentsLegend({ gt }: { gt: GT }) {
         <svg aria-hidden viewBox="0 0 18 4" className="h-1 w-4.5 text-foreground/60">
           <path d="M0 2H18" stroke="currentColor" strokeWidth="1.5" strokeDasharray="4 3" />
         </svg>
-        {gt("Cross-machine link")}
+        {gt`Cross-machine link`}
       </li>
     </ul>
   );
@@ -405,13 +405,13 @@ interface CardContext {
 }
 
 function countText(node: AgentNode, gt: GT) {
-  return gt("{count, plural, one {# agent} other {# agents}} · {active} active", {
-    count: node.descendantCount,
-    active: node.activeDescendantCount,
-  });
+  const count = node.descendantCount;
+  const active = node.activeDescendantCount;
+  return gt`${plural({ count }, { one: part`${{ count }} agent`, other: part`${{ count }} agents` })} · ${{ active }} active`;
 }
 
-function MachinePill({ machine, gt }: { machine: AgentsMapMachine | undefined; gt: GT }) {
+function MachinePill({ machine }: { machine: AgentsMapMachine | undefined }) {
+  const gt = useGT();
   return (
     <span
       className={cn(
@@ -420,7 +420,7 @@ function MachinePill({ machine, gt }: { machine: AgentsMapMachine | undefined; g
       )}
     >
       <EnvironmentMachineIcon kind={machine?.kind ?? "server"} className="size-3 shrink-0" />
-      <span className="truncate">{machine?.label ?? gt("Not connected")}</span>
+      <span className="truncate">{machine?.label ?? gt`Not connected`}</span>
     </span>
   );
 }
@@ -438,9 +438,9 @@ function agentName(node: AgentNode, machine: AgentsMapMachine | undefined, gt: G
     node.title,
     statusLabel(node.status, gt),
     node.model,
-    machine?.label ?? gt("Not connected"),
+    machine?.label ?? gt`Not connected`,
     node.descendantCount > 0 ? countText(node, gt) : null,
-    node.ghost || machine === undefined ? gt("its machine is not connected here") : null,
+    node.ghost || machine === undefined ? gt`its machine is not connected here` : null,
   ]
     .filter(Boolean)
     .join(", ");
@@ -450,13 +450,12 @@ function AgentCard({
   node,
   rect,
   card,
-  gt,
 }: {
   node: AgentNode;
   rect: { x: number; y: number; width: number; height: number };
   card: CardContext;
-  gt: GT;
 }) {
+  const gt = useGT();
   const machine = card.machineOf(node.environmentId);
   const reachable = !node.ghost && machine !== undefined;
   const isCollapsed = card.collapsed.has(node.key);
@@ -487,12 +486,12 @@ function AgentCard({
             className={cn("mt-1 size-2 shrink-0 rounded-full", STATUS_DOT[node.status])}
           />
           <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-4 font-semibold [overflow-wrap:anywhere]">
-            {node.title || gt("Untitled thread")}
+            {node.title || gt`Untitled thread`}
           </span>
         </span>
         <span className="flex min-w-0 items-center gap-1 pl-4">
           <ModelBadge model={node.model} />
-          <MachinePill machine={machine} gt={gt} />
+          <MachinePill machine={machine} />
         </span>
         <span className="block truncate pr-6 pl-4 text-2xs leading-4 text-muted-foreground tabular-nums">
           {node.descendantCount > 0
@@ -507,8 +506,8 @@ function AgentCard({
           aria-expanded={!isCollapsed}
           aria-label={
             isCollapsed
-              ? gt("Show agents under {title}", { title: node.title })
-              : gt("Hide agents under {title}", { title: node.title })
+              ? gt`Show agents under ${{ title: node.title }}`
+              : gt`Hide agents under ${{ title: node.title }}`
           }
           onClick={() => card.onToggle(node.key)}
           className="absolute right-1.5 bottom-1.5 flex size-5.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
@@ -528,13 +527,12 @@ function AgentListRow({
   node,
   level,
   card,
-  gt,
 }: {
   node: AgentNode;
   level: number;
   card: CardContext;
-  gt: GT;
 }) {
+  const gt = useGT();
   const machine = card.machineOf(node.environmentId);
   const reachable = !node.ghost && machine !== undefined;
   const isCollapsed = card.collapsed.has(node.key);
@@ -551,8 +549,8 @@ function AgentListRow({
           aria-expanded={!isCollapsed}
           aria-label={
             isCollapsed
-              ? gt("Show agents under {title}", { title: node.title })
-              : gt("Hide agents under {title}", { title: node.title })
+              ? gt`Show agents under ${{ title: node.title }}`
+              : gt`Hide agents under ${{ title: node.title }}`
           }
           onClick={() => card.onToggle(node.key)}
         >
@@ -571,10 +569,10 @@ function AgentListRow({
       >
         <span aria-hidden className={cn("size-2 shrink-0 rounded-full", STATUS_DOT[node.status])} />
         <span className="min-w-0 flex-1 truncate text-xs font-medium">
-          {node.title || gt("Untitled thread")}
+          {node.title || gt`Untitled thread`}
         </span>
         <ModelBadge model={node.model} />
-        <MachinePill machine={machine} gt={gt} />
+        <MachinePill machine={machine} />
         {node.descendantCount > 0 ? (
           <span className="hidden shrink-0 text-2xs text-muted-foreground tabular-nums sm:inline">
             {countText(node, gt)}
@@ -595,15 +593,14 @@ function AgentsCanvas({
   forest,
   shown,
   card,
-  gt,
   footer,
 }: {
   forest: ReturnType<typeof buildAgentForest>;
   shown: ReturnType<typeof filterAgentForest>;
   card: CardContext;
-  gt: GT;
   footer: ReactNode;
 }) {
+  const gt = useGT();
   const [canvas, setCanvas] = useState<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const layout = layoutAgentForest(forest, shown, card.collapsed);
@@ -727,7 +724,7 @@ function AgentsCanvas({
                 style={{ left: layout.band.x, top: layout.band.y }}
                 className="absolute text-2xs font-medium whitespace-nowrap text-muted-foreground"
               >
-                {gt("Standalone", { $context: "heading: threads that started no other agents" })}
+                {gt({ context: "heading: threads that started no other agents" })`Standalone`}
               </p>
             )}
             <svg
@@ -767,28 +764,28 @@ function AgentsCanvas({
                         : "border-border text-muted-foreground",
                     )}
                   >
-                    {machine?.label ?? gt("Not connected")}
+                    {machine?.label ?? gt`Not connected`}
                   </span>
                 );
               })}
             {[...layout.cards].map(([key, rect]) => {
               const node = forest.nodes.get(key);
               return node === undefined ? null : (
-                <AgentCard key={key} node={node} rect={rect} card={card} gt={gt} />
+                <AgentCard key={key} node={node} rect={rect} card={card} />
               );
             })}
           </div>
         )}
       </div>
       <div className="flex items-center justify-between gap-3 border-t border-border/60 bg-background/50 px-3 py-1">
-        <AgentsLegend gt={gt} />
+        <AgentsLegend />
         <div className="flex shrink-0 items-center gap-3">
           {footer}
           <div className="flex shrink-0 items-center gap-1 rounded-lg border border-border/60 bg-popover/90 p-0.5 shadow-xs/5">
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={gt("Zoom out")}
+              aria-label={gt`Zoom out`}
               onClick={() => zoom(0.8)}
             >
               <MinusIcon />
@@ -796,7 +793,7 @@ function AgentsCanvas({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={gt("Zoom in")}
+              aria-label={gt`Zoom in`}
               onClick={() => zoom(1.25)}
             >
               <PlusIcon />
@@ -804,7 +801,7 @@ function AgentsCanvas({
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={gt("Fit the map to view")}
+              aria-label={gt`Fit the map to view`}
               disabled={held?.key !== shapeKey}
               onClick={fit}
             >

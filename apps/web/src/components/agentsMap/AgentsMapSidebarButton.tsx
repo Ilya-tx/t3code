@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useGT } from "gt-react";
+import { part, plural, useGT } from "gt-react";
 import { NetworkIcon } from "lucide-react";
 
 import { useQuietThreadShells } from "~/state/entities";
@@ -17,11 +17,11 @@ export function AgentsMapSidebarButton() {
   const running = useQuietThreadShells().filter(
     (shell) => shell.archivedAt === null && agentStatusOf(shell) === "running",
   ).length;
-  const label = gt("Agents map");
+  const label = gt`Agents map`;
   const tooltip =
     running === 0
       ? label
-      : gt("Agents map ({count, plural, one {# running} other {# running}})", { count: running });
+      : gt`Agents map (${plural({ running }, { one: part`${{ running }} running`, other: part`${{ running }} running` })})`;
   return (
     <SharedTooltipTrigger
       render={

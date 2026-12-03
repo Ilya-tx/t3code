@@ -33,20 +33,13 @@ export function WatchdogBar({
           icon: <TerminalIcon />,
           title:
             tasks.length === 1
-              ? m(msg("Running in background: {label}", { label: oldest.label }))
-              : m(
-                  msg("{count} commands running in background: {labels}", {
-                    count: tasks.length,
-                    labels,
-                  }),
-                ),
+              ? m(msg`Running in background: ${{ label: oldest.label }}`)
+              : m(msg`${{ count: tasks.length }} commands running in background: ${{ labels }}`),
           description:
             elapsedMinutes < 1
               ? m(msg("wakes this thread when done"))
               : m(
-                  msg("{elapsed} · wakes this thread when done", {
-                    elapsed: formatDuration(elapsedMinutes * 60_000, m),
-                  }),
+                  msg`${{ elapsed: formatDuration(elapsedMinutes * 60_000, m) }} · wakes this thread when done`,
                 ),
         }}
       />

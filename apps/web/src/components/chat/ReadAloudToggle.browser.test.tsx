@@ -119,7 +119,8 @@ function reset(options: { available?: boolean; seconds?: number } = {}) {
   fake.available = options.available ?? true;
   fake.seconds = options.seconds ?? 0.1;
   fake.spoken.length = 0;
-  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  // Cleanup waits for whole messages; these tests follow sentences as they stream.
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, readAloudCleanupEnabled: false });
 }
 
 it("is off until clicked, then plays a streaming reply in order without overlap", async () => {

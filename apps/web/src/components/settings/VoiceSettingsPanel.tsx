@@ -1923,15 +1923,13 @@ export function VoiceSettingsPanel() {
         ) : null}
       </SettingsSection>
 
-      <SettingsSection id="voice-read-aloud" title={gt("Read aloud")}>
+      <SettingsSection id="voice-read-aloud" title={gt`Read aloud`}>
         <SettingsRow
           {...setting("read-aloud-cleanup")}
-          description={gt(
-            "Turns Markdown, file paths, and jargon into natural spoken English before a reply is read aloud. Sends each finished reply to the cleanup model.",
-          )}
+          description={gt`Turns Markdown, file paths, and jargon into natural spoken English before a reply is read aloud. Sends each finished reply to the cleanup model.`}
           control={
             <Switch
-              aria-label={gt("Make replies speakable")}
+              aria-label={gt`Make replies speakable`}
               checked={settings.readAloudCleanupEnabled}
               onCheckedChange={(checked) =>
                 void updateClientSettings({ readAloudCleanupEnabled: checked })
@@ -1941,11 +1939,11 @@ export function VoiceSettingsPanel() {
         />
         {settings.readAloudCleanupEnabled ? (
           <SettingsRow
-            title={gt("Instructions")}
+            title={gt`Instructions`}
             description={
               settings.readAloudCleanupPrompt.mode === "custom"
-                ? gt("Your own instructions for spoken replies.")
-                : gt("Keep every verdict, number, and question; drop code, paths, and links.")
+                ? gt`Your own instructions for spoken replies.`
+                : gt`Keep every verdict, number, and question; drop code, paths, and links.`
             }
             control={
               <Select
@@ -1964,11 +1962,9 @@ export function VoiceSettingsPanel() {
                     });
                 }}
               >
-                <SelectTrigger size="sm" aria-label={gt("Read-aloud cleanup instructions")}>
+                <SelectTrigger size="sm" aria-label={gt`Read-aloud cleanup instructions`}>
                   <SelectValue>
-                    {settings.readAloudCleanupPrompt.mode === "custom"
-                      ? gt("Custom")
-                      : gt("Built-in")}
+                    {settings.readAloudCleanupPrompt.mode === "custom" ? gt`Custom` : gt`Built-in`}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup align="end" alignItemWithTrigger={false}>
@@ -1985,7 +1981,7 @@ export function VoiceSettingsPanel() {
             {settings.readAloudCleanupPrompt.mode === "custom" ? (
               <div className="mt-3 pb-2">
                 <Textarea
-                  aria-label={gt("Custom read-aloud cleanup instructions")}
+                  aria-label={gt`Custom read-aloud cleanup instructions`}
                   maxLength={10_000}
                   value={settings.readAloudCleanupPrompt.customInstructions}
                   onChange={(event) =>

@@ -40,7 +40,7 @@ export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentI
   const enabled = useClientSettings((settings) => settings.readAloudEnabled);
   const problem = useAtomValue(readAloudProblemAtom);
   const speaking = useAtomValue(readAloudSpeakingAtom);
-  const label = gt("Live voice: read replies aloud");
+  const label = gt`Live voice: read replies aloud`;
   return (
     <SharedTooltipTrigger
       render={
@@ -67,10 +67,10 @@ export function ReadAloudToggle({ environmentId }: { environmentId: EnvironmentI
       }
       label={
         problem === "missing-key"
-          ? gt("No ElevenLabs key found")
+          ? gt`No ElevenLabs key found`
           : enabled
             ? label
-            : gt("Live voice: read replies aloud (off)")
+            : gt`Live voice: read replies aloud (off)`
       }
     />
   );
