@@ -443,6 +443,35 @@ it("does not let anyone talk over a spoken send that is still on its way", async
   await expect.element(screen.getByRole("button", { name: "Speak now" })).toBeVisible();
 });
 
+it("leaves a pending spoken send behind when the composer switches threads", async () => {
+  setup();
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  let startTurn!: (started: boolean) => void;
+  const started = new Promise<boolean>((resolve) => {
+    startTurn = resolve;
+  });
+  await act(() => speech.transcribed("Run the tests.", { started }));
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Thinking");
+
+  // The same composer shows another, idle thread while the first send still prepares.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-b" />);
+  await screen.getByRole("button", { name: "Start listening" }).click();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(2);
+
+  // The first thread's send settles late; this thread keeps listening.
+  await act(async () => startTurn(false));
+  await advance(1_000);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  await activity(true);
+  await expect.element(screen.getByRole("button", { name: "Interrupt" })).toBeVisible();
+  await activity(false);
+});
+
 it("keeps the microphone shut while a spoken send is still in flight", async () => {
   setup();
   const speech = fakeSpeech();

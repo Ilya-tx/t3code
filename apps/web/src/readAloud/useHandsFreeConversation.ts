@@ -260,6 +260,8 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       if (next.armKey === previousKey) return;
       const promoted = promotingDraft === previousKey;
       promotingDraft = null;
+      // A send still pending belongs to the thread left behind, unless it created this one.
+      if (!promoted) forgetSpokenSend();
       if (appAtomRegistry.get(handsFreeArmedOwnerAtom) !== previousKey) return;
       // Only the draft that just sent a spoken turn keeps listening as its new thread.
       setArmedOwner(promoted ? next.armKey : null);
