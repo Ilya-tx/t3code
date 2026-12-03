@@ -17,7 +17,11 @@ import { LiveVoiceBar } from "./LiveVoiceBar";
 
 /** The composer's dictation, reduced to what hands-free drives: start, cancel, and the meter. */
 function fakeSpeech(ready = true, { opens = true } = {}) {
-  let snapshot = { phase: "idle" as VoiceInputPhase, level: 0, errorCode: undefined as never };
+  let snapshot: {
+    phase: VoiceInputPhase;
+    level: number;
+    errorCode?: VoiceInputState["errorCode"];
+  } = { phase: "idle", level: 0 };
   const listeners = new Set<() => void>();
   const set = (next: Partial<typeof snapshot>) => {
     snapshot = { ...snapshot, ...next };
@@ -59,6 +63,8 @@ function fakeSpeech(ready = true, { opens = true } = {}) {
       set({ phase: "idle" });
     },
     level: (level: number) => set({ level }),
+    /** Transcription failed, as when the destination is unreachable. */
+    failed: () => set({ phase: "error", errorCode: "transcription-failed" }),
   };
   return fake;
 }
@@ -86,7 +92,12 @@ function Conversation({
 }) {
   const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
   const live = useSyncExternalStore(speech.subscribe, () => speech.snapshot);
-  const state: VoiceInputState = { phase: live.phase, error: null, errorAction: null };
+  const state: VoiceInputState = {
+    phase: live.phase,
+    error: null,
+    errorAction: null,
+    ...(live.errorCode ? { errorCode: live.errorCode } : {}),
+  };
   const handsFree = useHandsFreeConversation({
     liveVoiceOn,
     allowed,
@@ -261,6 +272,35 @@ it("keeps listening when the draft it spoke into becomes a thread", async () => 
   await advance(1_000);
   await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
   expect(speech.starts).toBe(2);
+});
+
+it("stops listening when a draft's spoken turn fails and a typed send creates the thread", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  expect(speech.submits).toBe(1);
+  await act(() => speech.failed());
+  // The person types and sends instead; the new thread was not started by voice.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+});
+
+it("does not carry listening to another draft after a sent turn on an existing thread", async () => {
+  setup("queued-edit-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  // A queued message's edit is a draft key, but saving it creates no thread.
+  await using screen = await render(<Harness speech={speech} ownerKey="queued-edit-1" />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  await act(() => speech.transcribed("Use the staging database."));
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-a" />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
 });
 
 it("needs a new press after the composer remounts", async () => {

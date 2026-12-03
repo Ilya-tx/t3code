@@ -2385,6 +2385,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return hasMessageToSend;
   };
 
+  // Hands-free is set up below the submit handler, which only reports a send to it.
+  const noteHandsFreeSentRef = useRef(() => {});
   const submitComposerRef = useRef<
     (
       dispatchMode?: ComposerDispatchMode,
@@ -2532,7 +2534,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
-    handsFree.noteSent();
+    noteHandsFreeSentRef.current();
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();
@@ -2563,7 +2565,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     allowed: handsFreeAllowed,
     ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
     armKey: composerDraftTargetKey,
-    armIsDraft: typeof composerDraftTarget === "string",
+    // A new thread's draft; a queued message's edit is a draft too, but sending it creates nothing.
+    armIsDraft: routeKind === "draft" && !isEditingQueuedMessage,
     threadRunning: phase === "running" || phase === "connecting",
     draftHasText: editorText.trim().length > 0,
     questionPending: incomingPendingUserInputs.length > 0,
@@ -2574,6 +2577,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     submitTurn: () => submitComposerRef.current(),
   });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes hands-free's send report to the submit handler declared above it
+  useLayoutEffect(() => {
+    noteHandsFreeSentRef.current = handsFree.noteSent;
+  }, [handsFree.noteSent]);
   useDictationSubmissionShortcut({
     enabled: voiceInputActive && !speechInput.preparing,
     formRef: composerFormRef,

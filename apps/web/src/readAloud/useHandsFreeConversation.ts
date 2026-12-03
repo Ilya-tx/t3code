@@ -147,7 +147,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
         continue;
       }
       sent = false;
-      promotingDraft = read().armIsDraft ? read().armKey : null;
+      promotingDraft = null;
       read().submitTurn();
     }
     if (state.phase !== before.phase) syncMicrophone();
@@ -162,6 +162,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     silenceReadAloud();
     dispatch({ type: "disable" });
     startSettledAt = null;
+    promotingDraft = null;
     cancelMicrophone();
     setArmedOwner(null);
     void updateClientSettings({ readAloudEnabled: false });
@@ -171,6 +172,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
   const followOwnRecording = (previous: VoiceInputPhase, next: VoiceInputPhase) => {
     const now = performance.now();
     if (next === "error") {
+      promotingDraft = null;
       const code = read().speech.state.errorCode;
       // The error would stay on the composer until the next start; hands-free clears it.
       cancelMicrophone();
@@ -184,7 +186,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     }
     if (state.phase === "submitting") {
       if (next !== "idle") return;
-      if (!sent) promotingDraft = null;
+      promotingDraft = sent && read().armIsDraft ? read().armKey : null;
       dispatch({ type: "turn-result", result: sent ? "sent" : "empty", now });
       return;
     }
@@ -261,6 +263,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     release: (ownerKey: string) => {
       dispatch({ type: "disable" });
       startSettledAt = null;
+      promotingDraft = null;
       cancelMicrophone(ownerKey);
     },
     noteSent: () => {
