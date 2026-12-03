@@ -4360,6 +4360,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 phase={handsFree.phase}
                 hold={handsFree.hold}
                 pauseReason={handsFree.pauseReason}
+                sendPending={handsFree.sendPending}
                 level={speechInput.level}
                 microphoneReady={handsFree.microphoneReady}
                 onStart={handsFree.begin}

@@ -63,9 +63,11 @@ export interface HandsFreeView {
   readonly phase: HandsFreePhase;
   readonly hold: HandsFreeHold | null;
   readonly pauseReason: HandsFreePauseReason | null;
+  /** A spoken send has not settled yet; nobody can talk over it. */
+  readonly sendPending: boolean;
 }
 
-const OFF_VIEW: HandsFreeView = { phase: "off", hold: null, pauseReason: null };
+const OFF_VIEW: HandsFreeView = { phase: "off", hold: null, pauseReason: null, sendPending: false };
 
 const holdFor = ({
   speech,
@@ -140,12 +142,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       state.phase !== "speaking"
     )
       promotingDraft = null;
-    if (
-      state.phase !== before.phase ||
-      state.hold !== before.hold ||
-      state.pauseReason !== before.pauseReason
-    )
-      onView({ phase: state.phase, hold: state.hold, pauseReason: state.pauseReason });
+    publish();
     for (const effect of step.effects) {
       if (effect === "recycle-mic") {
         cancelMicrophone();
@@ -169,11 +166,30 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     threadRunning: read().threadRunning || read().sendBusy || spokenSendPending,
     replyActive: appAtomRegistry.get(readAloudActiveAtom),
   });
+  let published = OFF_VIEW;
+  function publish() {
+    const view = {
+      phase: state.phase,
+      hold: state.hold,
+      pauseReason: state.pauseReason,
+      sendPending: spokenSendPending,
+    };
+    if (
+      view.phase === published.phase &&
+      view.hold === published.hold &&
+      view.pauseReason === published.pauseReason &&
+      view.sendPending === published.sendPending
+    )
+      return;
+    published = view;
+    onView(view);
+  }
   const syncGate = () => dispatch({ type: "gate", gate: gateNow(), now: performance.now() });
   const forgetSpokenSend = () => {
     spokenSendToken += 1;
     spokenSendPending = false;
     promotingDraft = null;
+    publish();
   };
 
   const stop = () => {
@@ -324,6 +340,8 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       if (state.phase !== "off") stop();
     },
     interrupt: () => {
+      // Talking over a send still on its way would reopen the microphone and lose its thread.
+      if (spokenSendPending || read().sendBusy) return;
       setArmedOwner(read().armKey);
       silenceReadAloud();
       dispatch({ type: "interrupt", now: performance.now() });
@@ -419,6 +437,8 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
 
   return {
     phase: view.phase,
+    /** A send is on its way; `interrupt` waits for it. */
+    sendPending: view.sendPending || input.sendBusy,
     hold: view.hold,
     pauseReason: view.pauseReason,
     /** Live voice is on here but waits for a press before it listens. */

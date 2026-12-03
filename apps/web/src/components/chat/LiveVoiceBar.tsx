@@ -42,6 +42,7 @@ export function LiveVoiceBar({
   phase,
   hold,
   pauseReason,
+  sendPending,
   level,
   microphoneReady,
   onStart,
@@ -52,6 +53,8 @@ export function LiveVoiceBar({
   phase: HandsFreePhase;
   hold: HandsFreeHold | null;
   pauseReason: HandsFreePauseReason | null;
+  /** A send is on its way, so nobody can talk over it yet. */
+  sendPending: boolean;
   level: number;
   microphoneReady: boolean;
   onStart: () => void;
@@ -87,7 +90,9 @@ export function LiveVoiceBar({
                         : gt`Paused after repeated errors`
                     : gt`One moment`;
   const canTalkNow =
-    microphoneReady && (phase === "waiting-reply" || phase === "speaking" || phase === "cooldown");
+    microphoneReady &&
+    !sendPending &&
+    (phase === "waiting-reply" || phase === "speaking" || phase === "cooldown");
   // Like the microphone, a press leaves the caret in the editor.
   const keepFocus = (event: PointerEvent) => event.preventDefault();
   return (

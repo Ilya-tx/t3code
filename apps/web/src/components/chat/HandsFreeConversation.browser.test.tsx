@@ -99,6 +99,7 @@ function Conversation({
   draftHasText = false,
   sendBusy = false,
   questionPending = false,
+  forceInterrupt = false,
 }: {
   speech: FakeSpeech;
   threadRunning?: boolean;
@@ -109,6 +110,8 @@ function Conversation({
   draftHasText?: boolean;
   sendBusy?: boolean;
   questionPending?: boolean;
+  /** Renders a control that calls `interrupt` directly, as a stale button or shortcut might. */
+  forceInterrupt?: boolean;
 }) {
   const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
   const live = useSyncExternalStore(speech.subscribe, () => speech.snapshot);
@@ -157,17 +160,25 @@ function Conversation({
     modelPickerOpen: false,
   });
   return handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
-    <LiveVoiceBar
-      phase={handsFree.phase}
-      hold={handsFree.hold}
-      pauseReason={handsFree.pauseReason}
-      level={live.level}
-      microphoneReady={handsFree.microphoneReady}
-      onStart={handsFree.begin}
-      onInterrupt={handsFree.interrupt}
-      onResume={handsFree.resume}
-      onStop={handsFree.stop}
-    />
+    <>
+      {forceInterrupt ? (
+        <button type="button" onClick={handsFree.interrupt}>
+          Force interrupt
+        </button>
+      ) : null}
+      <LiveVoiceBar
+        phase={handsFree.phase}
+        hold={handsFree.hold}
+        pauseReason={handsFree.pauseReason}
+        sendPending={handsFree.sendPending}
+        level={live.level}
+        microphoneReady={handsFree.microphoneReady}
+        onStart={handsFree.begin}
+        onInterrupt={handsFree.interrupt}
+        onResume={handsFree.resume}
+        onStop={handsFree.stop}
+      />
+    </>
   );
 }
 
@@ -397,6 +408,39 @@ it("waits out a slow spoken send, then keeps listening in the thread it created"
   await advance(1_000);
   await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
   expect(speech.starts).toBe(2);
+});
+
+it("does not let anyone talk over a spoken send that is still on its way", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  const harness = (props: Partial<Parameters<typeof Conversation>[0]> = {}) => (
+    <Harness speech={speech} ownerKey="draft-1" armIsDraft forceInterrupt {...props} />
+  );
+  await using screen = await render(harness());
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  let startTurn!: (started: boolean) => void;
+  const started = new Promise<boolean>((resolve) => {
+    startTurn = resolve;
+  });
+  // The transcript is still in the draft while the send prepares.
+  await act(() => speech.transcribed("Start a new project.", { refused: true, started }));
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Thinking");
+  await expect.element(screen.getByRole("button", { name: "Speak now" })).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Force interrupt" }).click();
+  // The send empties the draft but has not settled.
+  await act(() => speech.setDraft(false));
+  await expect.element(screen.getByRole("button", { name: "Speak now" })).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Force interrupt" }).click();
+  await advance(5_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Thinking");
+  // The send creates its thread, and listening follows it there.
+  await screen.rerender(harness({ ownerKey: "thread-1", armIsDraft: false, threadRunning: true }));
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("thread-1");
+  await act(async () => startTurn(true));
+  await expect.element(screen.getByRole("button", { name: "Speak now" })).toBeVisible();
 });
 
 it("keeps the microphone shut while a spoken send is still in flight", async () => {
