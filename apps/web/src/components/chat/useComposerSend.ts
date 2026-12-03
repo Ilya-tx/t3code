@@ -443,6 +443,7 @@ export function useComposerSend(input: ComposerSendInput) {
     respondingRequestIdsRef.current = respondingRequestIds;
   }, [pendingApprovals, respondingRequestIds]);
 
+  /** Resolves true only when the message's turn started; every early return leaves it unset. */
   const onSend = async (
     e?: { preventDefault: () => void },
     dispatchMode: ComposerDispatchMode = "auto",
@@ -1927,6 +1928,7 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       if (!sendQueuesBehindSetup && isCurrentRouteThread()) resetLocalDispatch();
     }
+    return turnStartSucceeded;
   };
 
   const onSendLatest = useStableCallback(onSend);

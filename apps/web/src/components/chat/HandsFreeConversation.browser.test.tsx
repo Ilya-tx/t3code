@@ -37,8 +37,8 @@ function fakeSpeech(ready = true, { opens = true } = {}) {
     cancelled: [] as string[],
     submits: 0,
     /** The composer's send after a transcript lands, wired to the hook's `noteSent`. */
-    onSent: () => {},
-    bindSent: (noteSent: () => void) => {
+    onSent: (_started?: Promise<boolean | void>) => {},
+    bindSent: (noteSent: (started?: Promise<boolean | void>) => void) => {
       fake.onSent = noteSent;
     },
     subscribe: (listener: () => void) => {
@@ -64,11 +64,18 @@ function fakeSpeech(ready = true, { opens = true } = {}) {
     /**
      * Transcription finished, as the session does it: the transcript lands in the draft, the
      * recording goes idle, and a non-empty transcript is sent, all before React renders. A send
-     * that is `refused` early leaves the transcript in the draft; otherwise the send empties it.
+     * that is `refused` returns early with the transcript still in the draft; otherwise the send
+     * empties it, and `started` settles true once its turn starts.
      */
-    transcribed: (text: string, { refused = false } = {}) => {
+    transcribed: (
+      text: string,
+      {
+        refused = false,
+        started = Promise.resolve<boolean | void>(!refused),
+      }: { refused?: boolean; started?: Promise<boolean | void> } = {},
+    ) => {
       const spoken = text.trim().length > 0;
-      if (spoken) fake.onSent();
+      if (spoken) fake.onSent(started);
       set({ phase: "idle", draft: spoken && refused });
     },
     /** Text comes back into the draft, e.g. a refused send restored, or the person typing. */
@@ -341,8 +348,10 @@ it("does not carry listening into a thread when the spoken send failed and its t
   await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
   await say(speech, 0.3, 400);
   await say(speech, 0.01, 1_500);
-  await act(() => speech.transcribed("Start a new project."));
-  // The server refused the send and the draft got its text back.
+  // The server refused the turn: the send settles without starting it.
+  await act(async () =>
+    speech.transcribed("Start a new project.", { started: Promise.resolve(false) }),
+  );
   await act(() => speech.setDraft(true));
   // A later typed send creates the thread.
   await act(() => speech.setDraft(false));
@@ -357,13 +366,37 @@ it("does not carry listening into a thread another button sends after a refused 
   await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
   await say(speech, 0.3, 400);
   await say(speech, 0.01, 1_500);
-  // The transcript is in the draft when the send starts, and the send is refused with it there.
-  await act(() => speech.transcribed("Start a new project.", { refused: true }));
-  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft sendBusy />);
-  await screen.rerender(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  // The send returns early (say, no base branch for the worktree): it never marks itself busy.
+  await act(async () => speech.transcribed("Start a new project.", { refused: true }));
   // A send that skips the composer's submit (an annotation's own Send) then creates the thread.
   await screen.rerender(<Harness speech={speech} ownerKey="thread-1" sendBusy />);
   expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("waits out a slow spoken send, then keeps listening in the thread it created", async () => {
+  setup("draft-1");
+  const speech = fakeSpeech();
+  using _timers = fakeTimers();
+  await using screen = await render(<Harness speech={speech} ownerKey="draft-1" armIsDraft />);
+  await say(speech, 0.3, 400);
+  await say(speech, 0.01, 1_500);
+  // A workspace checkout holds the send before anything marks it busy.
+  let startTurn!: (started: boolean) => void;
+  const started = new Promise<boolean>((resolve) => {
+    startTurn = resolve;
+  });
+  await act(() => speech.transcribed("Start a new project.", { started }));
+  await advance(15_000);
+  expect(speech.starts).toBe(1);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Thinking");
+  // The checkout finishes and the draft becomes its thread.
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" threadRunning />);
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("thread-1");
+  await act(async () => startTurn(true));
+  await screen.rerender(<Harness speech={speech} ownerKey="thread-1" />);
+  await advance(1_000);
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(2);
 });
 
 it("keeps the microphone shut while a spoken send is still in flight", async () => {

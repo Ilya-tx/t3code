@@ -518,11 +518,12 @@ export interface ChatComposerProps {
     | undefined;
 
   onCompactContext: () => void;
+  /** Settles true once the message's turn started; hands-free waits on it for a spoken send. */
   onSend: (
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
-  ) => void;
+  ) => Promise<boolean | void> | void;
   onSteerNextQueuedMessage: () => boolean;
   captureDetachedSend?: () => (
     e?: { preventDefault: () => void },
@@ -2392,7 +2393,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   // Hands-free is set up below the submit handler, which only reports a send to it.
-  const noteHandsFreeSentRef = useRef(() => {});
+  const noteHandsFreeSentRef = useRef((_started: Promise<boolean | void> | void) => {});
   const submitComposerRef = useRef<
     (
       dispatchMode?: ComposerDispatchMode,
@@ -2518,13 +2519,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onResume();
       return true;
     }
+    let started: Promise<boolean | void> | void = undefined;
     const submission = submitComposerDraft({
       prompt: promptRef.current,
       submissionTarget,
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
-        onSend(
+        started = onSend(
           sendEvent,
           dispatchMode ??
             resolveComposerDispatchMode({
@@ -2540,7 +2542,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     });
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return false;
-    noteHandsFreeSentRef.current();
+    noteHandsFreeSentRef.current(started);
     onTypingGuardSend();
     if (shouldBlurMobileComposerOnSubmit()) {
       blurMobileComposerAfterSend();

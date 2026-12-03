@@ -94,10 +94,11 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
   let speechPhase: VoiceInputPhase = "idle";
 
   const holdNow = () => holdFor(read());
-  // The draft whose spoken send is in flight; only its promotion to a thread carries the arm.
+  // The draft whose spoken send started its turn; only its promotion to a thread carries the arm.
   let promotingDraft: string | null = null;
-  // The draft emptied after that send; text coming back means it was refused or retyped.
-  let draftEmptiedSinceSend = false;
+  // The spoken send's own promise is unsettled, e.g. through a workspace checkout.
+  let spokenSendPending = false;
+  let spokenSendToken = 0;
 
   const cancelMicrophone = (ownerKey = read().ownerKey) => {
     if (!own) return;
@@ -165,15 +166,21 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
   }
 
   const gateNow = () => ({
-    threadRunning: read().threadRunning || read().sendBusy,
+    threadRunning: read().threadRunning || read().sendBusy || spokenSendPending,
     replyActive: appAtomRegistry.get(readAloudActiveAtom),
   });
+  const syncGate = () => dispatch({ type: "gate", gate: gateNow(), now: performance.now() });
+  const forgetSpokenSend = () => {
+    spokenSendToken += 1;
+    spokenSendPending = false;
+    promotingDraft = null;
+  };
 
   const stop = () => {
     silenceReadAloud();
     dispatch({ type: "disable" });
     startSettledAt = null;
-    promotingDraft = null;
+    forgetSpokenSend();
     cancelMicrophone();
     setArmedOwner(null);
     void updateClientSettings({ readAloudEnabled: false });
@@ -198,8 +205,6 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     if (state.phase === "submitting") {
       if (next !== "idle") return;
       if (!sent) promotingDraft = null;
-      // The send may empty the draft before it ever renders the transcript.
-      else if (!read().draftHasText) draftEmptiedSinceSend = true;
       dispatch({ type: "turn-result", result: sent ? "sent" : "empty", now });
       return;
     }
@@ -234,14 +239,9 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
 
   return {
     update: (next: HandsFreeInput) => {
-      const previous = input;
-      const previousKey = previous.armKey;
+      const previousKey = input.armKey;
       input = next;
-      if (next.armKey === previousKey) {
-        // The send settled here with nothing running: it was refused, so no thread came of it.
-        if (previous.sendBusy && !next.sendBusy && !next.threadRunning) promotingDraft = null;
-        return;
-      }
+      if (next.armKey === previousKey) return;
       const promoted = promotingDraft === previousKey;
       promotingDraft = null;
       if (appAtomRegistry.get(handsFreeArmedOwnerAtom) !== previousKey) return;
@@ -253,6 +253,13 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       if (appAtomRegistry.get(handsFreeArmedOwnerAtom) === read().armKey) setArmedOwner(null);
     },
     dispatch,
+    /** The agent's run or the reply changed; a spoken send still settling keeps it busy too. */
+    gate: (threadRunning: boolean, replyActive: boolean) =>
+      dispatch({
+        type: "gate",
+        gate: { threadRunning: threadRunning || spokenSendPending, replyActive },
+        now: performance.now(),
+      }),
     stop,
     onSpeechPhase,
     syncMicrophone,
@@ -260,10 +267,6 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       return state.phase;
     },
     hold: (hold: HandsFreeHold | null) => {
-      // The transcript fills the draft as it is sent, so only text after the send emptied it
-      // counts: a refused send restored, or the person typing their own first message.
-      if (hold === null) draftEmptiedSinceSend = true;
-      else if (hold === "draft" && draftEmptiedSinceSend) promotingDraft = null;
       dispatch({ type: "hold", hold, now: performance.now() });
     },
     level: (level: number) => {
@@ -287,20 +290,34 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     release: (ownerKey: string) => {
       dispatch({ type: "disable" });
       startSettledAt = null;
+      // A spoken send still settling keeps the next thread's microphone shut until it does.
       promotingDraft = null;
       cancelMicrophone(ownerKey);
     },
-    noteSent: () => {
+    /** The composer dispatched a send; `started` settles true once its turn has started. */
+    noteSent: (started?: Promise<boolean | void> | void) => {
       // A send outside a spoken turn is the person's own, which a later promotion must not follow.
       if (state.phase !== "submitting") {
         promotingDraft = null;
         return;
       }
       sent = true;
-      if (read().armIsDraft) {
-        promotingDraft = read().armKey;
-        draftEmptiedSinceSend = false;
-      }
+      const draft = read().armIsDraft ? read().armKey : null;
+      promotingDraft = draft;
+      const token = ++spokenSendToken;
+      spokenSendPending = true;
+      syncGate();
+      const settle = (turnStarted: boolean) => {
+        if (token !== spokenSendToken) return;
+        spokenSendPending = false;
+        // A send that returned early or failed created no thread, whatever is sent next.
+        if (!turnStarted && promotingDraft === draft) promotingDraft = null;
+        syncGate();
+      };
+      Promise.resolve(started).then(
+        (value) => settle(value === true),
+        () => settle(false),
+      );
     },
     /** The person cancelled dictation, e.g. Escape while a turn transcribes: live voice ends. */
     cancelledByPerson: () => {
@@ -367,9 +384,7 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   }, [enabled, ownerKey, driver]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- feeds the agent's run and the reply's playback into the turn-taking machine
-  useEffect(() => {
-    driver.dispatch({ type: "gate", gate: { threadRunning, replyActive }, now: performance.now() });
-  }, [threadRunning, replyActive, driver]);
+  useEffect(() => driver.gate(threadRunning, replyActive), [threadRunning, replyActive, driver]);
 
   const { level, ready } = input.speech;
   const hold = holdFor(input);
