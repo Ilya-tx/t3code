@@ -1,377 +1,398 @@
-import { describe, expect, it } from "vite-plus/test";
-
+import { expect, it } from "vite-plus/test";
 import {
-  createSpeechBudget,
-  createSpeechTextStream,
-  omitCodeBlocks,
-  prepareReadAloudText,
-  READ_ALOUD_MAX_REPLY_CHARS,
+  readAloudPosition,
+  readAloudShownText,
+  readAloudSourceAtShown,
+  readAloudTapAtShown,
+  readAloudBlockFrom,
+  readAloudSpeech,
+  readAloudText,
+  readAloudSentenceStart,
+  splitReadAloudSpans,
+  splitReadAloudText,
+  spokenWordAt,
 } from "./readAloud.ts";
 
-// Every expected value below is written by hand. Never regenerate it from the code under test.
+it("reads visible prose and identifiers without link targets or fenced code", () => {
+  const text =
+    "# Findings\n\nUse **readAloud** and `message.id`. [Details](https://example.com/private).\n\n```ts\nsecret();\n```\n\nDone.";
+  expect(readAloudText(text, true)).toBe(
+    "Findings.\nUse readAloud and message.id. Details.\nDone.",
+  );
+  expect(readAloudText(text, false)).toContain("secret();");
+  expect(readAloudText("![image](https://example.com/image)\n\n<!-- hidden -->", true)).toBe("");
+  expect(readAloudText("Hello  \nworld.\n\n> First.\n>\n> Second.", true)).toBe(
+    "Hello.\nworld.\nFirst.\nSecond.",
+  );
+});
 
-const speak = (markdown: string) => createSpeechTextStream().finish(markdown);
+it("never reads diagram source, and reads formulas as the words it is given for them", () => {
+  const diagram = "Flow:\n\n```mermaid\ngraph TD\n  A-->B\n```\n\nDone.";
+  expect(readAloudText(diagram, false)).toBe("Flow:\nDone.");
 
-/** Feeds the reply as growing snapshots and records what each one released. */
-function stream(chunks: ReadonlyArray<string>) {
-  const speech = createSpeechTextStream();
-  let text = "";
-  const steps = chunks.map((chunk) => {
-    text += chunk;
-    return speech.push(text);
+  const markdown = "Area is $\\pi r^2$ here.\n\n$$\n\\frac{a}{b}\n$$\n\nCosts $5 or $10.";
+  const words: Record<string, string> = { "\\pi r^2": "pi r squared", "\\frac{a}{b}": "a over b" };
+  const speech = readAloudSpeech(markdown, true, { math: (tex) => words[tex] });
+  expect(speech.text).toBe("Area is pi r squared here.\na over b.\nCosts $5 or $10.");
+  // The words stand for the formula, so they map back into its source.
+  const squared = speech.text.indexOf("squared");
+  const formula = markdown.indexOf("$\\pi");
+  expect(speech.sources[squared]).toBeGreaterThanOrEqual(formula);
+  expect(speech.sources[squared]).toBeLessThan(markdown.indexOf(" here"));
+  // Without a reader, formulas read as the TeX the reply shows.
+  expect(readAloudText(markdown, true)).toContain("$\\pi r^2$");
+});
+
+it("reads file chips as they show, and bare addresses as a person would say them", () => {
+  expect(
+    readAloudText(
+      "Open `apps/server/src/SpeechAligner.ts:120`, [`a.ts:4`](/repo/a.ts#L4), `b.ts:10-20`, and [the reader](src/reader.ts).",
+      true,
+    ),
+  ).toBe("Open SpeechAligner.ts line 120, a.ts line 4, b.ts lines 10 to 20, and the reader.");
+  expect(
+    readAloudText(
+      [
+        "https://github.com/pingdotgg/t3code/pull/35910",
+        "https://github.com/pingdotgg/t3code/commit/7ff4ccb5231f9e0a8d6c4b2e1f0a9b8c7d6e5f4a",
+        "https://github.com/pingdotgg/t3code/blob/main/apps/web/src/index.css#L4",
+        "https://gitlab.com/group/sub/proj/-/merge_requests/7",
+        "<https://t3.codes/docs>",
+        "https://example.com/api/v2/users?filter=active",
+        "[labeled](https://example.com/a/b/c)",
+        "<http://[::1]:5173/settings>",
+        "<https://example.com:/api/v2?token=secret>",
+      ].join(", "),
+      true,
+    ),
+  ).toBe(
+    "t3code pull request 35910, t3code commit 7ff4ccb, index.css in t3code, proj merge request 7, t3.codes/docs, example.com, labeled, [::1]/settings, example.com.",
+  );
+});
+
+it("reads shortcut symbols as key names, leaving arrows in prose to the voice", () => {
+  expect(readAloudText("Press ⌘K or `⌥⇧↓`, then ⎋. A → B.", true)).toBe(
+    "Press Command K or Option Shift Down, then Escape. A → B.",
+  );
+});
+
+it("reads emoji by the names it is given, mapped back to the emoji", () => {
+  const markdown = "Done 🎉, all pass 👍.";
+  const names: Record<string, string> = { "🎉": "party popper", "👍": "thumbs up" };
+  const speech = readAloudSpeech(markdown, true, { emoji: (emoji) => names[emoji] });
+  expect(speech.text).toBe("Done party popper, all pass thumbs up.");
+  expect(speech.sources[speech.text.indexOf("popper")]).toBe(markdown.indexOf("🎉") + 1);
+  expect(readAloudText(markdown, true)).toBe(markdown);
+});
+
+it("ends every heading, list item, and table row as its own sentence", () => {
+  const text = [
+    "## Next steps",
+    "1. Run the tests\n2. Push the branch:\n   - check CI",
+    "| File | Change |\n| --- | --- |\n| a.ts | Adds `x` |",
+    "See (the docs)",
+  ].join("\n\n");
+  expect(readAloudText(text, true)).toBe(
+    "Next steps.\nRun the tests.\nPush the branch:\ncheck CI.\nFile, Change.\na.ts, Adds x.\nSee (the docs).",
+  );
+});
+
+it("maps each spoken word back to its markdown, leaving added punctuation unmapped", () => {
+  const markdown =
+    "# Findings\n\nUse **readAloud** and `message.id`.\nNext  line\n\nTom &amp; Jerry\n\n| a | b |\n| - | - |\n| c | d |\n\n```ts\ncode();\n```";
+  const speech = readAloudSpeech(markdown, false);
+  const source = (word: string) => {
+    const at = speech.text.indexOf(word);
+    const mapped = speech.sources.slice(at, at + word.length);
+    return markdown.slice(Math.min(...mapped), Math.max(...mapped) + 1);
+  };
+  expect(source("readAloud")).toBe("readAloud");
+  expect(source("message.id")).toBe("message.id");
+  expect(source("code();")).toBe("code();");
+  expect(source("Next line")).toBe("Next  line");
+  expect(speech.sources[speech.text.indexOf("Findings.") + "Findings".length]).toBe(-1);
+  expect(speech.sources[speech.text.indexOf("c, d") + 1]).toBe(-1);
+  expect(
+    speech.blocks.map((block) => [
+      speech.text.slice(block.spokenStart, block.spokenEnd),
+      markdown.slice(block.sourceStart, block.sourceEnd),
+    ]),
+  ).toEqual([
+    ["Findings.", "# Findings"],
+    [
+      "Use readAloud and message.id.\nNext line.",
+      "Use **readAloud** and `message.id`.\nNext  line",
+    ],
+    ["Tom & Jerry.", "Tom &amp; Jerry"],
+    ["a, b.", "| a | b |"],
+    ["c, d.", "| c | d |"],
+    ["code();", "```ts\ncode();\n```"],
+  ]);
+});
+
+it("locates a spoken word by markdown range and by its repeats in the block", () => {
+  const markdown = "Intro.\n\nThe cat saw the **cat**.";
+  const speech = readAloudSpeech(markdown, true);
+  const second = speech.text.lastIndexOf("cat.");
+  const position = readAloudPosition(speech, second, second + "cat.".length);
+  expect(position).toEqual({
+    block: {
+      start: markdown.indexOf("The"),
+      end: markdown.length,
+      first: { text: "The", occurrence: 0 },
+      last: { text: "cat.", occurrence: 0 },
+    },
+    word: {
+      start: markdown.lastIndexOf("cat"),
+      end: markdown.length,
+      cue: { text: "cat.", occurrence: 0 },
+    },
   });
-  return { steps, end: speech.finish(text) };
-}
-
-describe("spoken text", () => {
-  it("splits prose into sentences and keeps its punctuation", () => {
-    expect(speak('It works! Does it, really? Yes: "mostly." Done')).toEqual([
-      "It works!",
-      "Does it, really?",
-      'Yes: "mostly."',
-      "Done",
-    ]);
+  const cat = speech.text.indexOf("cat");
+  expect(readAloudPosition(speech, second, second + 3)?.word.cue).toEqual({
+    text: "cat",
+    occurrence: 1,
   });
-
-  it("does not split at decimals, versions, abbreviations or initials", () => {
-    expect(speak("Use v4.2, e.g. the 3.5 build, vs. J. Doe's copy. Next.")).toEqual([
-      "Use v4.2, e.g. the 3.5 build, vs. J. Doe's copy.",
-      "Next.",
-    ]);
-  });
-
-  it("skips fenced code blocks", () => {
-    const markdown = [
-      "Here is the fix:",
-      "",
-      "```ts",
-      "const secret = 1. Not spoken.",
-      "```",
-      "",
-      "  ~~~~",
-      "  ``` still code.",
-      "  ~~~~",
-      "Run it again.",
-    ].join("\n");
-    expect(speak(markdown)).toEqual(["Here is the fix:", "Run it again."]);
-  });
-
-  it("skips a fence inside a list or a quote, and one that never closes", () => {
-    const markdown = [
-      "1. Install it:",
-      "   ```bash",
-      "   npm i. Hidden.",
-      "   ```",
-      "> ```",
-      "> quoted code. Hidden.",
-      "> ```",
-      "- ```",
-      "  more. Hidden.",
-      "  ```",
-      "Then this.",
-      "```",
-      "dangling code. Hidden.",
-    ].join("\n");
-    expect(speak(markdown)).toEqual(["Install it:", "Then this."]);
-  });
-
-  it("treats triple backticks that close on the same line as inline code", () => {
-    expect(speak("```npm test``` runs the suite.\nSecond line.")).toEqual([
-      "runs the suite.",
-      "Second line.",
-    ]);
-  });
-
-  it("skips indented code blocks but not indented list text", () => {
-    expect(speak("Before.\n\n    rm -rf build. Hidden.\n\nAfter.")).toEqual(["Before.", "After."]);
-    expect(speak("- First item.\n\n    Still the first item.")).toEqual([
-      "First item.",
-      "Still the first item.",
-    ]);
-  });
-
-  it("skips inline code and what it leaves behind", () => {
-    expect(speak("Run `vp test` now. The helper (`a.b. c`) is gone, see `x`.")).toEqual([
-      "Run now.",
-      "The helper is gone, see.",
-    ]);
-    expect(speak("Use ``a ` tick`` here. Edit the .env file.")).toEqual([
-      "Use here.",
-      "Edit the .env file.",
-    ]);
-  });
-
-  it("reads link text and drops every address", () => {
-    expect(
-      speak(
-        'See [the docs](https://example.com/a_(b).html?x=1. "Title") today. ' +
-          "Raw: https://example.com/path. Also www.example.org, and <https://x.dev/y>.",
-      ),
-    ).toEqual(["See the docs today.", "Raw.", "Also, and."]);
-    expect(
-      speak("Open [server.ts:42](/home/me/server.ts:42) or [ref link][1].\n\n[1]: http://x.y/z"),
-    ).toEqual(["Open server.ts:42 or ref link."]);
-    expect(speak("![diagram](http://x.y/d.png)\n[https://x.y](https://x.y)")).toEqual([]);
-  });
-
-  it("drops headings marks, list markers, task boxes, quotes, rules and emphasis", () => {
-    const markdown = [
-      "## 1. Plan ##",
-      "",
-      "- **Bold** step",
-      "* _Second_ step with __strong__ text",
-      "+ [x] Done ~~old~~ item.",
-      "2) Last one",
-      "",
-      "> [!NOTE]",
-      "> Quoted *advice* here.",
-      "",
-      "---",
-      "Setext title",
-      "===",
-      "snake_case stays readable, issue #42 too.",
-    ].join("\n");
-    expect(speak(markdown)).toEqual([
-      "1. Plan",
-      "Bold step",
-      "Second step with strong text",
-      "Done old item.",
-      "Last one",
-      "Quoted advice here.",
-      "Setext title",
-      "snake case stays readable, issue #42 too.",
-    ]);
-  });
-
-  it("reads table cells without pipes or divider rows", () => {
-    const markdown = [
-      "Results:",
-      "",
-      "| Name | Time |",
-      "|:-----|-----:|",
-      "| `build` | 3 s |",
-      "| Tests \\| lint | 9 s |",
-      "",
-      "Metric | Value",
-      "--- | ---",
-      "Speed | fast",
-      "",
-      "End.",
-    ].join("\n");
-    expect(speak(markdown)).toEqual([
-      "Results:",
-      "Name, Time",
-      "3 s",
-      "Tests, lint, 9 s",
-      "Metric, Value",
-      "Speed, fast",
-      "End.",
-    ]);
-  });
-
-  it("drops HTML, comments, math blocks, footnotes and entities", () => {
-    const markdown = [
-      "<details><summary>More</summary>",
-      "Fish &amp; chips<br/>today.[^1]",
-      "</details>",
-      "<!-- hidden. Note. -->",
-      "<!--",
-      "also hidden.",
-      "-->",
-      "$$",
-      "x = 1. + 2",
-      "$$",
-      "[^1]: A footnote.",
-      "It costs $5. A \\*literal\\* star.",
-    ].join("\n");
-    expect(speak(markdown)).toEqual([
-      "More Fish & chips today.",
-      "It costs $5.",
-      "A literal star.",
-    ]);
-  });
-
-  it("joins hard-wrapped lines into one sentence", () => {
-    expect(speak("This sentence is\nwrapped over\nthree lines. Done.")).toEqual([
-      "This sentence is wrapped over three lines.",
-      "Done.",
-    ]);
-  });
-
-  it("keeps a bold title apart from the line under it", () => {
-    expect(speak("**Summary**\nAll good, 2*3 is six.")).toEqual([
-      "Summary",
-      "All good, 2 times 3 is six.",
-    ]);
-  });
-
-  it("keeps speaking after a stray bracket or backtick", () => {
-    expect(speak("An open [ bracket. Then more. And a stray ` tick. Final.")).toEqual([
-      "An open [ bracket.",
-      "Then more.",
-      "And a stray tick.",
-      "Final.",
-    ]);
-  });
-
-  it("says nothing for symbols alone", () => {
-    expect(speak("***\n\n> \n\n- \n\n`only code`\n\n...")).toEqual([]);
-  });
-
-  it("splits a run-on sentence into pieces of at most 500 characters", () => {
-    const words = Array.from({ length: 150 }, () => "word").join(" "); // 749 characters
-    const pieces = speak(words);
-    expect(pieces).toEqual([
-      Array.from({ length: 100 }, () => "word").join(" "),
-      Array.from({ length: 50 }, () => "word").join(" "),
-    ]);
+  expect(readAloudPosition(speech, cat, cat + 3)?.word.cue).toEqual({ text: "cat", occurrence: 0 });
+  expect(spokenWordAt(speech.text, speech.text.indexOf("saw") + 1)).toEqual({
+    start: speech.text.indexOf("saw"),
+    end: speech.text.indexOf("saw") + 3,
   });
 });
 
-describe("streamed text", () => {
-  it("releases each sentence as soon as the next character shows it ended", () => {
-    const { steps, end } = stream([
-      "The bui",
-      "ld passed",
-      ".",
-      " All 12 te",
-      "sts ran. Ship",
-      " it",
-    ]);
-    expect(steps).toEqual([[], [], [], ["The build passed."], ["All 12 tests ran."], []]);
-    expect(end).toEqual(["Ship it"]);
+it("cues a file's name and lines where its path holds them, and leaves out the words only said", () => {
+  const markdown = "See [app.ts](src/app.ts#L12) and `lib/b.ts:10-20` to line 20 of app.ts";
+  const speech = readAloudSpeech(markdown, false);
+  expect(speech.text).toBe("See app.ts line 12 and b.ts lines 10 to 20 to line 20 of app.ts.");
+  const word = (text: string, last = false) => {
+    const at = last ? speech.text.lastIndexOf(text) : speech.text.indexOf(text);
+    return readAloudPosition(speech, at, at + text.length)?.word;
+  };
+  expect(word("app.ts")).toEqual({
+    start: markdown.indexOf("app.ts#"),
+    end: markdown.indexOf("#"),
+    cue: { text: "app.ts", occurrence: 0 },
   });
-
-  it("waits through a half-written decimal", () => {
-    const { steps, end } = stream(["Pi is 3.", "14 today. "]);
-    expect(steps).toEqual([[], ["Pi is 3.14 today."]]);
-    expect(end).toEqual([]);
+  expect(word("12")?.cue).toEqual({ text: "12", occurrence: 0 });
+  expect(word("20")).toEqual({
+    start: markdown.indexOf("20"),
+    end: markdown.indexOf("20") + 2,
+    cue: { text: "20", occurrence: 0 },
   });
+  expect(word("line")?.cue).toBeNull();
+  expect(word("lines")?.cue).toBeNull();
+  expect(word("to")?.cue).toBeNull();
+  // The reply's own words are counted without the ones only said before them.
+  expect(word("to", true)?.cue).toEqual({ text: "to", occurrence: 0 });
+  expect(word("line", true)?.cue).toEqual({ text: "line", occurrence: 0 });
+  expect(word("20", true)?.cue).toEqual({ text: "20", occurrence: 1 });
+  expect(word("app.ts", true)?.cue).toEqual({ text: "app.ts", occurrence: 1 });
+});
 
-  it("never releases text from inside a code fence that arrives in pieces", () => {
-    const { steps, end } = stream([
-      "Try this.\n",
-      "`",
-      "``py\nprint('a. b')",
-      "\nx = 1. ",
-      "\n``",
-      "`\nWorked. ",
-    ]);
-    expect(steps).toEqual([["Try this."], [], [], [], [], ["Worked."]]);
-    expect(end).toEqual([]);
+it("leaves rendered formulas out of the cues a renderer searches its text for", () => {
+  const markdown = "Predict the start of word $i$.";
+  const math = (tex: string) => (tex === "i" ? "i" : undefined);
+  const speech = readAloudSpeech(markdown, true, { math });
+  const formula = speech.text.lastIndexOf("i");
+  const position = readAloudPosition(speech, formula, formula + 1);
+  // The rendered paragraph's text ends "word ." since the formula shows as math.
+  expect(position?.block.last).toEqual({ text: ".", occurrence: 0 });
+  expect(position?.word.cue).toBeNull();
+  // Shown as TeX without math rendering, the formula is text like any other.
+  const plain = readAloudSpeech(markdown, true);
+  const tex = plain.text.indexOf("$i$");
+  expect(readAloudPosition(plain, tex, tex + 3)?.word.cue).toEqual({ text: "$i$", occurrence: 0 });
+});
+
+it("leaves key and emoji names out of the cues, since renderers show the symbols", () => {
+  const markdown = "Press ⌘K and pick a file, and a menu opens.";
+  const speech = readAloudSpeech(markdown, true);
+  const and = speech.text.indexOf(" and ") + 1;
+  // The paragraph shows "⌘K", not "Command K", so this is its first "and".
+  expect(readAloudPosition(speech, and, and + 3)?.word.cue).toEqual({ text: "and", occurrence: 0 });
+  const command = speech.text.indexOf("Command");
+  expect(readAloudPosition(speech, command, command + 7)?.word.cue).toBeNull();
+  const party = readAloudSpeech("🎉 A party for all!", true, {
+    emoji: (emoji) => (emoji === "🎉" ? "party popper" : undefined),
   });
-
-  it("holds a sentence while inline code or a link is still open", () => {
-    const { steps, end } = stream([
-      "Call `foo. ",
-      "bar()` first. Read [the. ",
-      "guide](https://a.b/c. ",
-      ") now. ",
-    ]);
-    expect(steps).toEqual([[], ["Call first."], [], ["Read the. guide now."]]);
-    expect(end).toEqual([]);
-  });
-
-  it("never releases half an address", () => {
-    const { steps, end } = stream(["Go to https://exa", "mple.com/a.", "b today. "]);
-    expect(steps).toEqual([[], [], ["Go to today."]]);
-    expect(end).toEqual([]);
-  });
-
-  it("holds list markers, headings and table rows until they are readable", () => {
-    const { steps, end } = stream([
-      "Steps:\n",
-      "1",
-      ". ",
-      "Build it. Then",
-      " rest\n- Ship",
-      " it\n## Ti",
-      "tle\n| a",
-      " | b |\n",
-    ]);
-    expect(steps).toEqual([
-      [],
-      [],
-      [],
-      ["Steps:", "Build it."],
-      ["Then rest"],
-      ["Ship it"],
-      ["Title"],
-      ["a, b"],
-    ]);
-    expect(end).toEqual([]);
-  });
-
-  it("joins a wrapped line with the streamed rest of its sentence", () => {
-    const { steps, end } = stream(["A long\n", "wrapped line", " ends. Next"]);
-    expect(steps).toEqual([[], [], ["A long wrapped line ends."]]);
-    expect(end).toEqual(["Next"]);
-  });
-
-  it("speaks the same sentences however the reply is cut", () => {
-    const markdown =
-      "# Done\n\nI fixed `x`. See [log](http://a.b).\n\n```\nno. no.\n```\n- one\n- two\n\n| h |\n|---|\n| c |\nBye.";
-    const expected = ["Done", "I fixed.", "See log.", "one", "two", "h", "c", "Bye."];
-    expect(speak(markdown)).toEqual(expected);
-    for (const size of [1, 2, 3, 7]) {
-      const chunks = markdown.match(new RegExp(`[\\s\\S]{1,${size}}`, "g"))!;
-      const { steps, end } = stream(chunks);
-      expect([...steps.flat(), ...end]).toEqual(expected);
-    }
-  });
-
-  it("returns nothing more after the end", () => {
-    const speech = createSpeechTextStream();
-    expect(speech.finish("One.")).toEqual(["One."]);
-    expect(speech.finish("One.")).toEqual([]);
-    expect(speech.push("One. Two. ")).toEqual([]);
+  const word = party.text.lastIndexOf("party");
+  expect(readAloudPosition(party, word, word + 5)?.word.cue).toEqual({
+    text: "party",
+    occurrence: 0,
   });
 });
 
-describe("reply cost cap", () => {
-  it("is 3,000 characters", () => {
-    expect(READ_ALOUD_MAX_REPLY_CHARS).toBe(3_000);
+it("places words spoken for a block formula, which shows no text a renderer can search", () => {
+  const markdown = "Euler wrote:\n\n$$\ne^{i\\pi} + 1 = 0\n$$\n\nAnd that was that.";
+  const math = () => "e to the i pi plus one equals zero";
+  const speech = readAloudSpeech(markdown, true, { math });
+  const plus = speech.text.indexOf("plus");
+  const position = readAloudPosition(speech, plus, plus + 4);
+  const formula = { start: markdown.indexOf("$$"), end: markdown.lastIndexOf("$$") + 2 };
+  expect(position?.block).toMatchObject({ ...formula, first: null, last: null });
+  expect(position?.word.cue).toBeNull();
+  expect(position?.word.start).toBeGreaterThanOrEqual(formula.start);
+  expect(position?.word.end).toBeLessThanOrEqual(formula.end);
+});
+
+it("finds the block and word being read in text a renderer shows", () => {
+  const markdown = [
+    "# Plan",
+    "Use **readAloud** and see [the docs](https://example.com).",
+    "- First item\n- Second item",
+    "| File | Change |\n| --- | --- |\n| a.ts | Adds `x` |",
+    "```ts\ncode();\n```",
+    "The cat saw the **cat**.",
+  ].join("\n\n");
+  const shown =
+    "Plan\nUse readAloud and see the docs.\n• First item\n• Second item\nFile\tChange\na.ts\tAdds x\ncode();\nThe cat saw the cat.";
+  const speech = readAloudSpeech(markdown, true);
+  const locate = readAloudShownText(markdown, shown);
+  const at = (spoken: string, from = 0) => {
+    const start = speech.text.indexOf(spoken, from);
+    const position = readAloudPosition(speech, start, start + spoken.length);
+    if (!position) throw new Error(`no position for ${spoken}`);
+    const found = locate(position);
+    const slice = (range: { start: number; end: number } | null) =>
+      range && shown.slice(range.start, range.end);
+    return { block: slice(found.block), word: slice(found.word) };
+  };
+  expect(at("readAloud")).toEqual({ block: "Use readAloud and see the docs.", word: "readAloud" });
+  expect(at("docs.")).toEqual({ block: "Use readAloud and see the docs.", word: "docs." });
+  // The block is its whole line, marker included.
+  expect(at("Second")).toEqual({ block: "• Second item", word: "Second" });
+  expect(at("Adds")).toEqual({ block: "a.ts\tAdds x", word: "Adds" });
+  expect(at("cat.")).toEqual({ block: "The cat saw the cat.", word: "cat." });
+
+  // A renderer that shows only part of the reply still finds the words it shows.
+  const tail = readAloudShownText(markdown, "The cat saw the cat.");
+  const cat = speech.text.lastIndexOf("cat");
+  const position = readAloudPosition(speech, cat, cat + 3);
+  expect(position && tail(position)).toEqual({
+    block: { start: 0, end: 20 },
+    word: { start: 16, end: 20 },
   });
+  const first = speech.text.indexOf("First");
+  const elsewhere = readAloudPosition(speech, first, first + 5);
+  expect(elsewhere && tail(elsewhere)).toEqual({ block: null, word: null });
+});
 
-  it("stops at the first sentence that would pass the cap and stays stopped", () => {
-    const budget = createSpeechBudget(10);
-    expect(budget.take(["abcd.", "efgh."])).toEqual(["abcd.", "efgh."]);
-    expect(budget.take(["i."])).toEqual([]);
-
-    const early = createSpeechBudget(10);
-    expect(early.take(["abcd.", "too long.", "x."])).toEqual(["abcd."]);
-    expect(early.take(["y."])).toEqual([]);
+it("finds words a renderer shows some other way between the words around them", () => {
+  const markdown = [
+    "Einstein wrote $E = mc^2$ in 1905.",
+    "$x^2$",
+    "See the `apps/web/src/ThreadList.tsx` file for the list.",
+  ].join("\n\n");
+  // Formulas show as attachments, and the file as a chip with its name.
+  const shown = "Einstein wrote \uFFFC in 1905.\n\uFFFC\nSee the ThreadList file for the list.";
+  const words: Record<string, string> = { "E = mc^2": "E equals m c squared", "x^2": "x squared" };
+  const speech = readAloudSpeech(markdown, true, { math: (tex) => words[tex] });
+  const locate = readAloudShownText(markdown, shown);
+  const at = (spoken: string) => {
+    const start = speech.text.indexOf(spoken);
+    const position = readAloudPosition(speech, start, start + spoken.length);
+    if (!position) throw new Error(`no position for ${spoken}`);
+    const found = locate(position);
+    const slice = (range: { start: number; end: number } | null) =>
+      range && shown.slice(range.start, range.end);
+    return { block: slice(found.block), word: slice(found.word) };
+  };
+  expect(at("squared")).toEqual({ block: "Einstein wrote \uFFFC in 1905.", word: "\uFFFC" });
+  // A block of nothing but a formula still has a place.
+  expect(at("x")).toEqual({ block: "\uFFFC", word: "\uFFFC" });
+  expect(at("ThreadList.tsx")).toEqual({
+    block: "See the ThreadList file for the list.",
+    word: "ThreadList",
   });
 });
 
-describe("prepareReadAloudText", () => {
-  it("gives a whole reply as plain sentences that split back the same way", () => {
-    const text = prepareReadAloudText(
-      "## Result\n\n- All **12** tests passed.\n- See [the docs](https://example.com).\n\n```sh\nvp test\n```\nDone",
-    );
-    expect(text).toBe("Result\n\nAll 12 tests passed.\n\nSee the docs.\n\nDone");
-    expect(speak(text)).toEqual(["Result", "All 12 tests passed.", "See the docs.", "Done"]);
-  });
-
-  it("is empty for a reply with nothing to say", () => {
-    expect(prepareReadAloudText("```ts\nconst a = 1;\n```")).toBe("");
-  });
+it("matches the words beside a formula drawn as math", () => {
+  const markdown = "It minimizes $L$ over $n$ samples.";
+  const shown = "It minimizes \uFFFC over \uFFFC samples.";
+  const speech = readAloudSpeech(markdown, true, { math: (tex) => tex.toLowerCase() });
+  const locate = readAloudShownText(markdown, shown, { math: true });
+  const at = (spoken: string) => {
+    const start = speech.text.indexOf(spoken);
+    const position = readAloudPosition(speech, start, start + spoken.length)!;
+    const found = locate(position).word;
+    return found && shown.slice(found.start, found.end);
+  };
+  expect(at("over")).toBe("over");
+  expect(at("l")).toBe("\uFFFC");
+  // Without drawn math, the TeX words take the matches next to them.
+  const word = readAloudShownText(
+    markdown,
+    shown,
+  )(readAloudPosition(speech, speech.text.indexOf("over"), speech.text.indexOf("over") + 4)!).word;
+  expect(word && shown.slice(word.start, word.end)).not.toBe("over");
 });
 
-describe("omitting code blocks", () => {
-  it("replaces each fenced block, quoted or unclosed, with a placeholder", () => {
-    expect(
-      omitCodeBlocks(
-        "Before.\n```ts\nconst key = 'secret';\n```\nAfter.\n> ```\n> quoted secret\n> ```\n> Quoted after.\n~~~~\nx\n~~~\nstill code\n~~~~\nEnd.\n```\nunclosed secret",
-      ),
-    ).toBe(
-      "Before.\n[code snippet omitted]\nAfter.\n> [code snippet omitted]\n> Quoted after.\n[code snippet omitted]\nEnd.\n[code snippet omitted]",
-    );
+it("reads from a tapped word, else from the block of the line tapped", () => {
+  const markdown = "Einstein wrote $E = mc^2$.\n\nNext paragraph.";
+  const shown = "Einstein wrote \uFFFC.\nNext paragraph.";
+  const speech = readAloudSpeech(markdown, true, { math: () => "E equals m c squared" });
+  expect(speech.text).toContain("squared");
+  expect(readAloudTapAtShown(markdown, shown, shown.indexOf("wrote"))).toEqual({
+    from: markdown.indexOf("wrote"),
+    word: true,
   });
+  // Past the line's last matched word, the tap reads its block rather than the next one.
+  expect(readAloudTapAtShown(markdown, shown, shown.indexOf("\uFFFC"))).toEqual({
+    from: markdown.indexOf("Einstein"),
+    word: false,
+  });
+  expect(readAloudTapAtShown(markdown, "\uFFFC", 0)).toBeNull();
+});
 
-  it("leaves inline code and prose alone", () => {
-    expect(omitCodeBlocks("Run `make` now.\nThen ```x``` runs.")).toBe(
-      "Run `make` now.\nThen ```x``` runs.",
-    );
-  });
+it("maps a place in the text a renderer shows to the block reading starts from", () => {
+  const markdown = [
+    "# Plan",
+    "Use **readAloud** here.",
+    "- First item\n- Second item",
+    "```ts\ncode();\n```",
+    "Yes.",
+    "Yes.",
+  ].join("\n\n");
+  const shown = "Plan\nUse readAloud here.\n• First item\n• Second item\ncode();\nYes.\nYes.";
+  const speech = readAloudSpeech(markdown, true);
+  const startsAt = (offset: number) => {
+    const source = readAloudSourceAtShown(markdown, shown, offset);
+    const block = source === null ? undefined : readAloudBlockFrom(speech, source);
+    return block && speech.text.slice(block.spokenStart, block.spokenEnd);
+  };
+  expect(startsAt(shown.indexOf("readAloud"))).toBe("Use readAloud here.");
+  // The bullet is not spoken, so it starts the item it marks.
+  expect(startsAt(shown.indexOf("• Second"))).toBe("Second item.");
+  // Repeated paragraphs keep their own place.
+  expect(startsAt(shown.lastIndexOf("Yes."))).toBe("Yes.");
+  expect(readAloudSourceAtShown(markdown, shown, shown.lastIndexOf("Yes."))).toBe(
+    markdown.lastIndexOf("Yes."),
+  );
+  // A skipped code block starts the next block read.
+  expect(readAloudBlockFrom(speech, markdown.indexOf("code();"))?.sourceStart).toBe(
+    markdown.indexOf("Yes."),
+  );
+  expect(readAloudSourceAtShown(markdown, shown, shown.length)).toBeNull();
+  expect(readAloudBlockFrom(speech, markdown.length)).toBeUndefined();
+});
+
+it("splits long replies without losing content or cutting surrogate pairs", () => {
+  const text = "First sentence. " + "🙂".repeat(15) + " tail";
+  const chunks = splitReadAloudText(text, 20);
+  expect(chunks[0]).toBe("First sentence.");
+  expect(chunks.every((chunk) => chunk.length <= 20)).toBe(true);
+  expect(chunks.join("").replaceAll(" ", "")).toBe(text.replaceAll(" ", ""));
+  expect(chunks.every((chunk) => !/[\uD800-\uDBFF]$/.test(chunk))).toBe(true);
+  const padded = `  ${text}\n`;
+  for (const span of splitReadAloudSpans(padded, 20))
+    expect(padded.slice(span.start, span.start + span.text.length)).toBe(span.text);
+});
+
+it("picks speech up from the start of a word's sentence, unless that runs too long", () => {
+  const text = "Done.\nReads the manifest first. Streams a terminal result.";
+  expect(readAloudSentenceStart(text, text.indexOf("terminal"))).toBe(text.indexOf("Streams"));
+  expect(readAloudSentenceStart(text, text.indexOf("manifest"))).toBe(text.indexOf("Reads"));
+  expect(readAloudSentenceStart(text, 2)).toBe(0);
+  const long = `${"word ".repeat(100)}end`;
+  expect(readAloudSentenceStart(long, long.indexOf("end"))).toBe(long.indexOf("end"));
 });

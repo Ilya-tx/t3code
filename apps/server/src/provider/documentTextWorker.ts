@@ -296,18 +296,40 @@ function hasImportantDisplayNone(style: string): boolean {
     return false;
   let badString = false;
   const declarations = style.replaceAll(
-    /\/\*[\s\S]*?(?:\*\/|$)|"[^"]*(?:"|$)|'[^']*(?:'|$)/g,
+    /(?<![#@\w\u{80}-\u{10FFFF}-])url\((?![\t\n\f\r ]*["'])[^)]*(?:\)|$)|\/\*[\s\S]*?(?:\*\/|$)|"[^"]*(?:"|$)|'[^']*(?:'|$)/giu,
     (token) => {
       if (token.startsWith("/")) return " ";
+      // Unquoted URLs keep comment and bracket characters as content.
+      if (/^url/i.test(token)) {
+        if (!/^url\([\t\n\f\r ]*(?:[^\s"'()]+[\t\n\f\r ]*)?\)$/i.test(token)) badString = true;
+        return "url()";
+      }
       // CSS ends a string at a newline, so later declarations can still apply.
       if (/[\n\r\f]/.test(token)) badString = true;
       return '""';
     },
   );
-  // Semicolons in blocks can be part of a declaration's value.
-  if (badString || /[()[\]{}]/.test(declarations)) return false;
+  if (badString) return false;
+  // Semicolons in blocks are part of a declaration's value, so split only at depth zero.
+  const closers: string[] = [];
+  const parts: string[] = [];
+  let start = 0;
+  for (let index = 0; index < declarations.length; index++) {
+    const char = declarations[index];
+    if (char === "(") closers.push(")");
+    else if (char === "[") closers.push("]");
+    else if (char === "{") closers.push("}");
+    else if (char === ")" || char === "]" || char === "}") {
+      if (closers.pop() !== char) return false;
+    } else if (char === ";" && closers.length === 0) {
+      parts.push(declarations.slice(start, index));
+      start = index + 1;
+    }
+  }
+  if (closers.length > 0) return false;
+  parts.push(declarations.slice(start));
   let hidden = false;
-  for (const [declaration] of declarations.matchAll(/[^;]+/g)) {
+  for (const declaration of parts) {
     const match =
       /^[\t\n\f\r ]*(display|all)[\t\n\f\r ]*:([^!]+)![\t\n\f\r ]*important[\t\n\f\r ]*$/i.exec(
         declaration,
@@ -335,6 +357,8 @@ const PARTIAL_DROPPED = new Set([
   "row",
   "tr",
   "table-row",
+  "footnote",
+  "endnote",
 ]);
 
 function xml(
@@ -676,6 +700,8 @@ function xml(
       (isCompatibilityChoice && parent.hasSelectedChoice)
     ) {
       parent.children.pop();
+      if (wordRunHidden)
+        parent.children.push(...children(node).filter((c) => c.name === "fldChar"));
       return;
     }
     if (
@@ -875,6 +901,33 @@ function* all(
     if (typeof name === "string" ? child.name === name : name.includes(child.name)) yield child;
     else if (!skip.includes(child.name)) yield* all(child, name, skip);
   }
+}
+// Word shows only a field's result; a field nested before its parent's `separate` is part of the
+// parent's code, so its cached result is never displayed either.
+function omitWordFieldCodes(story: XmlNode) {
+  const boundaries = [...HIDDEN, "txbxContent"];
+  for (const box of all(story, "txbxContent", boundaries)) omitWordFieldCodes(box);
+  const starts: XmlNode[] = [];
+  const paired = new Set<XmlNode>();
+  for (const marker of all(story, "fldChar", boundaries))
+    if (marker.attrs.fldCharType === "begin") starts.push(marker);
+    else if (marker.attrs.fldCharType === "end" && starts.length) paired.add(starts.pop()!);
+  if (!paired.size) return;
+  const code: boolean[] = [];
+  const keep = (child: XmlNode | string): boolean => {
+    const visible = !code.at(-1);
+    if (typeof child === "string") return visible;
+    if (boundaries.includes(child.name)) return visible || child.name === "pPr";
+    if (child.name === "fldChar") {
+      if (paired.has(child)) code.push(true);
+      else if (child.attrs.fldCharType === "separate") code.fill(code.at(-2) ?? false, -1);
+      else if (child.attrs.fldCharType === "end") code.pop();
+      return false;
+    }
+    child.children = child.children.filter(keep);
+    return visible || child.children.some((c) => typeof c === "string" || c.name !== "pPr");
+  };
+  story.children = story.children.filter(keep);
 }
 function* text(node: XmlNode): Generator<TextPart, void> {
   if (HIDDEN.has(node.name)) return;
@@ -1376,6 +1429,7 @@ async function readArchiveParts(zip: Yauzl.ZipFile, extension: string) {
   }
   return {
     files,
+    hasEpubTextPart: (name: string) => otherEntries.has(name),
     async loadEpubTextPart(name: string) {
       const entry = otherEntries.get(name);
       if (entry) {
@@ -1468,9 +1522,12 @@ function* notebook(source: string): Generator<TextPart, void> {
   }
 }
 
+const MAC_CYRILLIC = "x-mac-cyrillic";
+
 const FONT_CODE_PAGES = new Map([
   [0, "windows-1252"],
   [77, "macintosh"],
+  [89, MAC_CYRILLIC],
   [128, "shift_jis"],
   [129, "euc-kr"],
   [134, "gbk"],
@@ -1496,12 +1553,28 @@ const RTF_CODE_PAGES = new Map([
   [949, "euc-kr"],
   [950, "big5"],
   [10000, "macintosh"],
+  [10007, MAC_CYRILLIC],
   [54936, "gb18030"],
   [65001, "utf-8"],
 ]);
 
-const rtfCodePage = (value: number) =>
-  RTF_CODE_PAGES.get(value) ?? (value >= 1250 && value <= 1258 ? `windows-${value}` : undefined);
+type RtfDecoder = Pick<InstanceType<typeof TextDecoder>, "decode">;
+
+function rtfDecoder(label: string): RtfDecoder {
+  const decoder = new TextDecoder(label);
+  if (label !== MAC_CYRILLIC) return decoder;
+  // Microsoft CP10007 uses these three characters where the WHATWG decoder uses Mac OS 9 mappings.
+  return {
+    decode: (bytes) =>
+      decoder.decode(bytes).replaceAll("Ґ", "¢").replaceAll("ґ", "∂").replaceAll("€", "¤"),
+  };
+}
+
+function rtfCodePageDecoder(value: number): RtfDecoder | undefined {
+  const label =
+    RTF_CODE_PAGES.get(value) ?? (value >= 1250 && value <= 1258 ? `windows-${value}` : undefined);
+  return label ? rtfDecoder(label) : undefined;
+}
 
 const MAX_RTF_DEPTH = 128;
 
@@ -1576,6 +1649,7 @@ function* rtfParts(
   void
 > {
   if (!source.startsWith("{\\rtf")) throw new Error("Invalid RTF document");
+  const ansiDecoder: RtfDecoder = new TextDecoder("windows-1252");
   let state = {
     skip: false,
     deleted: false,
@@ -1585,7 +1659,7 @@ function* rtfParts(
     font: 0,
     fontTable: false,
     fontFile: false,
-    decoder: new TextDecoder("windows-1252"),
+    decoder: ansiDecoder,
   };
   const stack: Array<typeof state> = [];
   const openGroup = () => {
@@ -1728,10 +1802,10 @@ function* rtfParts(
         } else if (control === "fcharset" && state.fontTable) {
           const codePage = FONT_CODE_PAGES.get(value);
           if (value === 1) fonts.delete(state.font);
-          else if (codePage) fonts.set(state.font, new TextDecoder(codePage));
+          else if (codePage) fonts.set(state.font, rtfDecoder(codePage));
         } else if (control === "cpg" && state.fontTable && !state.fontFile) {
-          const codePage = rtfCodePage(value);
-          if (codePage) fonts.set(state.font, new TextDecoder(codePage));
+          const fontDecoder = rtfCodePageDecoder(value);
+          if (fontDecoder) fonts.set(state.font, fontDecoder);
         }
         // \intbl is a paragraph property, so it lasts until \pard resets the paragraph.
         if (control === "intbl") state.inTable = true;
@@ -1745,9 +1819,9 @@ function* rtfParts(
         }
         if (control === "mac") state.decoder = new TextDecoder("macintosh");
         else if (control === "ansicpg") {
-          const label = rtfCodePage(value);
-          if (!label) throw new Error("Unsupported RTF code page");
-          state.decoder = new TextDecoder(label);
+          const documentDecoder = rtfCodePageDecoder(value);
+          if (!documentDecoder) throw new Error("Unsupported RTF code page");
+          state.decoder = documentDecoder;
         } else if (control === "uc") {
           if (!Number.isSafeInteger(value) || value < 0)
             throw new Error("Invalid RTF fallback count");
@@ -1804,7 +1878,7 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
     strictFileNames: true,
   });
   try {
-    const { files, loadEpubTextPart } = await readArchiveParts(zip, extension);
+    const { files, hasEpubTextPart, loadEpubTextPart } = await readArchiveParts(zip, extension);
     // OPC part names compare case-insensitively for ASCII letters; exact names win.
     const foldAscii = (name: string) => name.replaceAll(/[A-Z]/gu, (char) => char.toLowerCase());
     const folded = new Map<string, string>();
@@ -1881,13 +1955,18 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
       const styles = has(stylesPath) ? read(stylesPath, "definitions") : undefined;
       const styleRunHidden = styles && wordStyleVisibility(styles);
       const doc = readText(main, styleRunHidden);
+      omitWordFieldCodes(doc);
+      let notesCut = false;
       // Footnotes and endnotes live in their own parts; put each inline where it is referenced.
       for (const kind of ["footnote", "endnote"]) {
         const noteTarget = relationTarget(`${kind}s`);
         const notePath = noteTarget && NodePath.posix.resolve(dir, noteTarget).slice(1);
         if (!notePath || !has(notePath)) continue;
         const bodies = new Map<string, string>();
-        for (const note of all(read(notePath, styleRunHidden), kind)) {
+        const notes = readText(notePath, styleRunHidden);
+        notesCut ||= notes.truncated === true;
+        for (const note of all(notes, kind)) {
+          omitWordFieldCodes(note);
           const body = Array.from(wordNoteParagraphs(note), (paragraph) =>
             [...text(paragraph)].filter((part) => typeof part === "string").join(""),
           )
@@ -1929,6 +2008,7 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
       }
       yield* paragraphs(doc);
       endIfCut(doc);
+      if (notesCut) throw new Truncation("XML node limit");
     } else if ([".odt", ".ods", ".odp"].includes(extension)) {
       const odfFamily = (): OdfStyleFamily => ({ common: new Map(), automatic: new Map() });
       const odfTextStyles: OdfTextStyles | undefined =
@@ -1970,6 +2050,9 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
             yield* table(part);
             continue;
           }
+          // Impress saves a slide number field in a slide shape as the placeholder "<number>".
+          for (const field of all(part, "page-number"))
+            if (field.children.join("") === "<number>") field.children = [String(index)];
           const notes = children(part).find((child) => child.name === "notes");
           yield* paragraphs({
             ...part,
@@ -2123,6 +2206,12 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
         }
         const name = NodePath.posix.resolve(`/${presentationDir}`, target).slice(1);
         const slidePart = readText(name);
+        // LibreOffice saves a slide number field with the same placeholder as in ODP.
+        for (const field of all(slidePart, "fld"))
+          if (field.attrs.type === "slidenum")
+            for (const run of children(field))
+              if (run.name === "t" && run.children.join("") === "<number>")
+                run.children = [String(index)];
         yield* paragraphs(slidePart);
         endIfCut(slidePart);
         const slideRels = partRels(name);
@@ -2144,22 +2233,25 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
         }
       }
     } else if (extension === ".epub") {
-      let rootfile = all(read("META-INF/container.xml"), "rootfile").next().value?.attrs[
-        "full-path"
-      ];
+      const rootfileAttrs = all(read("META-INF/container.xml"), "rootfile").next().value?.attrs;
+      let rootfile = rootfileAttrs?.["full-path"];
       if (!rootfile) {
         if (!notes.length) skip("EPUB package");
         yield* notes;
         return;
       }
+      const mediaType = rootfileAttrs?.["media-type"]?.trim().toLowerCase();
+      const hasLazyPackage = (name: string) =>
+        (!mediaType || mediaType === "application/oebps-package+xml") && hasEpubTextPart(name);
       try {
         const decoded = decodeURIComponent(rootfile);
-        if (files.has(decoded)) rootfile = decoded;
-        else if (!has(rootfile)) {
+        if (files.has(decoded) || hasLazyPackage(decoded)) rootfile = decoded;
+        else if (!has(rootfile) && !hasLazyPackage(rootfile)) {
           const normalized = NodePath.posix.normalize(decoded);
-          if (files.has(normalized)) rootfile = normalized;
+          if (files.has(normalized) || hasLazyPackage(normalized)) rootfile = normalized;
         }
       } catch {}
+      if (hasLazyPackage(rootfile)) await loadEpubTextPart(rootfile);
       const packageXml = read(rootfile);
       const items = new Map(
         [...all(packageXml, "item")].map((item) => [item.attrs.id, item.attrs]),
