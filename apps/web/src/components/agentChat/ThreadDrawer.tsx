@@ -3,6 +3,7 @@ import { Loader2Icon, SendHorizontalIcon, XIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
 import { Button } from "../ui/button";
+import { boardReplyRef } from "./agentChat.logic";
 import { reportActionError } from "./InlineCards";
 import { type MessageHandlers, MessageRow } from "./MessageRow";
 import type { AgentChatActions, AgentChatMessage } from "./types";
@@ -81,7 +82,7 @@ export function ThreadDrawer({
         mission: parent.mission ?? fallbackMission,
         kind: "chat",
         msg: reply,
-        replyTo: parent.id,
+        replyTo: boardReplyRef(parent.id),
       })
       .then(() => setText(""))
       .catch((error: unknown) => reportActionError(gt, error))

@@ -47,12 +47,17 @@ export interface AgentChatRoom {
 
 export interface AgentChatMember {
   readonly id: string;
+  /** The `@handle`; unique across every machine. */
   readonly key: string;
+  /** The handle before a host or id suffix was added to tell two same-named agents apart. */
+  readonly baseKey?: string | undefined;
   readonly name: string;
   readonly initials: string;
   readonly tier: AgentOrgTier;
   readonly roleLabel: string;
   readonly model: string;
+  /** The provider instance the thread runs on; a model switch stays within it. */
+  readonly providerInstanceId?: string | undefined;
   readonly hostLabel: string;
   readonly environmentId?: EnvironmentId | undefined;
   readonly threadId?: ThreadId | undefined;
@@ -74,6 +79,8 @@ export interface AgentChatMember {
   readonly activeSubagentId?: string | null | undefined;
   readonly pendingApprovalId?: string | null | undefined;
   readonly pendingApprovalSummary?: string | null | undefined;
+  /** The exact command or permission the approval grants; without it, approve in the thread. */
+  readonly pendingApprovalDetail?: string | null | undefined;
   readonly pendingUserInputId?: string | null | undefined;
   readonly pendingUserInputQuestion?: string | null | undefined;
   readonly latestCheckExitCode?: number | null | undefined;
@@ -85,6 +92,7 @@ export interface AgentChatApprovalAction {
   readonly requestId: string;
   readonly kind: "approval" | "user-input";
   readonly summary: string;
+  /** The exact command or permission. One-click approve shows only when this is known. */
   readonly detail?: string | undefined;
   readonly resolved?: "approved" | "declined" | "answered" | undefined;
 }

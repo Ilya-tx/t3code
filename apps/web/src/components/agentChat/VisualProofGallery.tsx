@@ -3,7 +3,12 @@ import { ImageIcon } from "lucide-react";
 import { useState } from "react";
 
 import type { AgentChatSlotContext } from "./AgentChatPage";
-import { safeImageUrl, safeWebUrl } from "./InlineCards";
+import {
+  ExternalImagePlaceholder,
+  imageSourceOf,
+  safeWebUrl,
+  useImageAllowed,
+} from "./InlineCards";
 import { MemberAvatar } from "./MessageRow";
 import {
   ProofBadges,
@@ -30,7 +35,7 @@ export function visualProofs(
           kind: media.kind,
           title: media.title,
           caption: media.caption,
-          imageUrl: media.kind === "image" ? safeImageUrl(media.url) : null,
+          image: media.kind === "image" ? imageSourceOf(media.url) : null,
           link: safeWebUrl(media.url),
           path: media.path,
           badge: media.badge,
@@ -48,7 +53,7 @@ export function visualProofs(
         kind: "artifact",
         title: pointer.title,
         caption: undefined,
-        imageUrl: null,
+        image: null,
         link: null,
         path: pointer.path,
         badge: undefined,
@@ -71,6 +76,7 @@ function ProofTile({
 }) {
   const gt = useGT();
   const { message } = proof;
+  const [imageAllowed] = useImageAllowed(proof.image);
   return (
     <li
       data-testid="visual-proof"
@@ -82,13 +88,16 @@ function ProofTile({
         onClick={onOpen}
         className="block h-40 w-full cursor-zoom-in overflow-hidden border-b border-border/60 bg-muted/30 text-left outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
-        {proof.imageUrl ? (
+        {proof.image && imageAllowed ? (
           <img
-            src={proof.imageUrl}
+            src={proof.image.url}
             alt={proof.title}
             loading="lazy"
+            referrerPolicy="no-referrer"
             className="size-full object-cover object-top"
           />
+        ) : proof.image?.kind === "external" ? (
+          <ExternalImagePlaceholder host={proof.image.host} />
         ) : proof.lines.length > 0 ? (
           <ProofLines proof={proof} limit={DIFF_PREVIEW_LINES} className="h-full" />
         ) : (

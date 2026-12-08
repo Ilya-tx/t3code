@@ -9310,6 +9310,7 @@
   "2dca723ed7c7dff1": [["name"], " n’a aucun fil auquel écrire."],
   "dd88aececcd49181": "Aucun environnement connecté.",
   "6bea6a3beadb67fd": [["name"], " n’est pas chargé sur cet appareil."],
+  "7b371fa78706bbfb": [["name"], " a changé de fournisseur. Choisissez à nouveau le modèle."],
   "12ea02b077f55d38": "Cette question n’attend plus de réponse.",
   "148bdf408bc16284": "La commande t3 n’est pas disponible.",
   "1fd1fd941607f813": "Échec du chargement de l’état de la commande t3.",
@@ -9515,6 +9516,8 @@
   "52aa798b84ea6aed": "Chirurgical",
   "6d61e874d849dc88": ["Silencieux depuis ", ["minutes"], " min"],
   "c33f889d90234042": ["Silencieux depuis ", ["hours"], " h"],
+  "9f9eecc2d8875183": "Charger l’image externe",
+  "355a7669d2250814": "Vérifier et approuver dans le fil",
   "126002ac44e1a301": "Renvoi",
   "d0a75b841b8090d9": ["Audit à l’aveugle · Tour ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Audit · Tour ", ["round"], "/", ["max"]],
@@ -9547,6 +9550,10 @@
   "a522c23cc0fda3ca": "Arrête le tour en cours, puis envoie.",
   "d8f3b79d0c00079d": "Mentionner un agent",
   "c374f94670e02629": "Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " correspond à plusieurs agents. Choisissez l’agent exact dans le menu @."
+  ],
   "e6ab8007382cf43b": ["Transmis à ", ["target"]],
   "b6faea6713740d14": ["Ouvrir le profil de ", ["name"]],
   "921c92f57e23ee1d": [["role"], " · À l’aveugle"],

@@ -1,3 +1,4 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type {
   BoardAuditFinding,
   BoardAuditMeta,
@@ -7,7 +8,10 @@ import type {
   BoardMediaMeta,
   BoardPointerMeta,
   BoardVerifierMeta,
+  EnvironmentId,
+  ThreadId,
 } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
   ArrowRightIcon,
@@ -16,14 +20,16 @@ import {
   FileTextIcon,
   GitCompareArrowsIcon,
   HandIcon,
+  ImageIcon,
   Loader2Icon,
   OctagonAlertIcon,
   RotateCcwIcon,
   ShieldCheckIcon,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
 
 import { cn } from "~/lib/utils";
+import { buildThreadRouteParams } from "~/threadRoutes";
 import { Button, type ButtonSize, type ButtonVariant } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import type { AgentChatActions, AgentChatApprovalAction, AgentChatMessage } from "./types";
@@ -108,10 +114,127 @@ export function safeWebUrl(url: string | undefined): string | null {
   return /^https?:\/\//iu.test(url) ? url : null;
 }
 
-/** Web, same-origin, or inline raster images only; `//host` and other schemes never render. */
-export function safeImageUrl(url: string | undefined): string | null {
-  if (!url) return null;
-  return /^(?:https?:\/\/|\/(?!\/)|data:image\/(?:png|jpe?g|gif|webp);)/iu.test(url) ? url : null;
+/** An image a board entry points at: shown at once, or only after the user asks for it. */
+export type ImageSource =
+  | { readonly kind: "inline"; readonly url: string }
+  | { readonly kind: "external"; readonly url: string; readonly host: string };
+
+const RASTER_DATA_URL = /^data:image\/(?:png|jpe?g|gif|webp);base64,[a-z0-9+/=]+$/iu;
+const SAME_ORIGIN_API_PATH = /^\/api\/(?!.*\.\.)/u;
+
+function currentOrigin(): string | null {
+  return typeof window === "undefined" ? null : window.location.origin;
+}
+
+/**
+ * Raster data URLs and this server's `/api/` paths render at once. Any other web image is a
+ * request to someone else's server, so it waits for a click; SVG, `//host` and other schemes
+ * never render.
+ */
+export function imageSourceOf(
+  url: string | undefined,
+  origin: string | null = currentOrigin(),
+): ImageSource | null {
+  const value = url?.trim();
+  if (!value) return null;
+  if (RASTER_DATA_URL.test(value) || SAME_ORIGIN_API_PATH.test(value)) {
+    return { kind: "inline", url: value };
+  }
+  if (!/^https?:\/\//iu.test(value)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (origin !== null && parsed.origin === origin && SAME_ORIGIN_API_PATH.test(parsed.pathname)) {
+    return { kind: "inline", url: parsed.href };
+  }
+  return { kind: "external", url: parsed.href, host: parsed.host };
+}
+
+/** External images the user chose to load this session, shared by every card that shows one. */
+const loadedExternalImages = new Set<string>();
+const externalImageListeners = new Set<() => void>();
+
+function subscribeExternalImages(listener: () => void) {
+  externalImageListeners.add(listener);
+  return () => {
+    externalImageListeners.delete(listener);
+  };
+}
+
+export function useImageAllowed(source: ImageSource | null): readonly [boolean, () => void] {
+  const external = source?.kind === "external" ? source.url : null;
+  const loaded = useSyncExternalStore(subscribeExternalImages, () =>
+    external === null ? true : loadedExternalImages.has(external),
+  );
+  const allow = () => {
+    if (external === null || loadedExternalImages.has(external)) return;
+    loadedExternalImages.add(external);
+    for (const listener of externalImageListeners) listener();
+  };
+  return [source !== null && loaded, allow] as const;
+}
+
+/** Where an external image would load from, and, when `onLoad` is given, the button to load it. */
+export function ExternalImagePlaceholder({
+  host,
+  onLoad,
+  className,
+}: {
+  readonly host: string;
+  readonly onLoad?: (() => void) | undefined;
+  readonly className?: string | undefined;
+}) {
+  const gt = useGT();
+  return (
+    <div
+      data-testid="external-image-placeholder"
+      className={cn(
+        "flex size-full min-h-24 flex-col items-center justify-center gap-1.5 bg-muted/30 px-3 py-4 text-center",
+        className,
+      )}
+    >
+      <ImageIcon aria-hidden className="size-4 text-muted-foreground/70" />
+      <span className="max-w-full truncate font-mono text-2xs text-muted-foreground">{host}</span>
+      {onLoad ? (
+        <Button variant="outline" size="xs" onClick={onLoad}>
+          {gt`Load external image`}
+          <ArrowUpRightIcon />
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Opens the thread, where the full request is shown before anything is approved. */
+export function ReviewInThreadButton({
+  environmentId,
+  threadId,
+  size = "xs",
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly size?: ButtonSize | undefined;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  return (
+    <Button
+      variant="default"
+      size={size}
+      onClick={() => {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+        });
+      }}
+    >
+      {gt`Review & approve in thread`}
+      <ArrowUpRightIcon />
+    </Button>
+  );
 }
 
 const CARD = "rounded-md border border-border/70 px-3 py-2.5";
@@ -310,6 +433,8 @@ export function ApprovalCard({
     threadId: approval.threadId,
     requestId: approval.requestId,
   };
+  const detail = approval.detail?.trim() ?? "";
+  const canDecideHere = detail.length > 0 && approval.requestId.length > 0;
   const sendAnswer = () => {
     const text = answer.trim();
     if (text.length === 0 || sending) return;
@@ -326,14 +451,22 @@ export function ApprovalCard({
         {approval.kind === "approval" ? gt`Needs your approval` : gt`Needs your answer`}
       </CardLabel>
       <p className="mt-1 text-sm leading-snug text-foreground">{approval.summary}</p>
-      {approval.detail ? (
-        <pre className="mt-1.5 max-h-40 overflow-hidden rounded bg-muted/60 px-2 py-1.5 font-mono text-xs break-words whitespace-pre-wrap text-foreground/85">
-          {approval.detail}
+      {detail.length > 0 ? (
+        <pre
+          data-testid="approval-detail"
+          className="mt-1.5 max-h-40 overflow-auto rounded bg-muted/60 px-2 py-1.5 font-mono text-xs break-words whitespace-pre-wrap text-foreground/85"
+        >
+          {detail}
         </pre>
       ) : null}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         {resolved ? (
           <ResolvedPill resolved={resolved} />
+        ) : approval.kind === "approval" && !canDecideHere ? (
+          <ReviewInThreadButton
+            environmentId={approval.environmentId}
+            threadId={approval.threadId}
+          />
         ) : approval.kind === "approval" ? (
           <>
             <ActionButton
@@ -563,12 +696,15 @@ export function diffLineClass(line: string) {
 export function MediaCard({ media }: { readonly media: BoardMediaMeta }) {
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
-  const imageUrl = media.kind === "image" ? safeImageUrl(media.url) : null;
+  const image = media.kind === "image" ? imageSourceOf(media.url) : null;
+  const [imageAllowed, allowImage] = useImageAllowed(image);
   const link = safeWebUrl(media.url);
   const diff = media.diffPreview ?? [];
   return (
     <section className="overflow-hidden rounded-md border border-border/70">
-      {imageUrl ? (
+      {image?.kind === "external" && !imageAllowed ? (
+        <ExternalImagePlaceholder host={image.host} onLoad={allowImage} className="max-h-56" />
+      ) : image && imageAllowed ? (
         <button
           type="button"
           aria-expanded={expanded}
@@ -577,9 +713,10 @@ export function MediaCard({ media }: { readonly media: BoardMediaMeta }) {
           className="block w-full cursor-zoom-in bg-muted/40 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <img
-            src={imageUrl}
+            src={image.url}
             alt={media.title}
             loading="lazy"
+            referrerPolicy="no-referrer"
             className={cn("mx-auto w-full object-contain", expanded ? "max-h-[70vh]" : "max-h-56")}
           />
         </button>

@@ -9288,6 +9288,7 @@
   "2dca723ed7c7dff1": [["name"], " não tem uma thread para receber mensagens."],
   "dd88aececcd49181": "Nenhum ambiente conectado.",
   "6bea6a3beadb67fd": [["name"], " não está carregado neste dispositivo."],
+  "7b371fa78706bbfb": [["name"], " mudou de provedor. Escolha o modelo de novo."],
   "12ea02b077f55d38": "Essa pergunta não está mais aguardando resposta.",
   "148bdf408bc16284": "O comando t3 não está disponível.",
   "1fd1fd941607f813": "Falha ao carregar o estado do comando t3.",
@@ -9493,6 +9494,8 @@
   "52aa798b84ea6aed": "Cirúrgico",
   "6d61e874d849dc88": [["minutes"], " min em silêncio"],
   "c33f889d90234042": [["hours"], " h em silêncio"],
+  "9f9eecc2d8875183": "Carregar imagem externa",
+  "355a7669d2250814": "Revisar e aprovar na thread",
   "126002ac44e1a301": "Referência",
   "d0a75b841b8090d9": ["Auditoria às cegas · Rodada ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Auditoria · Rodada ", ["round"], "/", ["max"]],
@@ -9525,6 +9528,10 @@
   "a522c23cc0fda3ca": "Interrompe o turno atual e depois envia.",
   "d8f3b79d0c00079d": "Mencionar um agente",
   "c374f94670e02629": "Enter para enviar, Shift+Enter para nova linha",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " corresponde a mais de um agente. Escolha o agente exato no menu @."
+  ],
   "e6ab8007382cf43b": ["Encaminhado para ", ["target"]],
   "b6faea6713740d14": ["Abrir perfil de ", ["name"]],
   "921c92f57e23ee1d": [["role"], " · Às cegas"],

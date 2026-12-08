@@ -6,6 +6,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { SidebarProvider } from "../ui/sidebar";
+import { buildAgentChatSnapshot } from "./agentChat.logic";
 import { AgentChatPage } from "./AgentChatPage";
 import type {
   AgentChatActions,
@@ -65,6 +66,7 @@ const MEMBERS = [
     environmentId: ENV_B,
     isRemote: true,
     currentGoal: "Write the changelog",
+    providerInstanceId: "primary-main",
   }),
   member("spec-reader", "Spec Reader", "reader", { roleLabel: "Reader", status: "done" }),
   member("auditor", "Blind Auditor", "contractor", {
@@ -164,6 +166,7 @@ const MESSAGES = [
       requestId: "approval-1",
       kind: "approval",
       summary: "Run the release script",
+      detail: "pnpm release --tag 1.2.0",
     },
   }),
   message("m-shot", "builder", API, "Settings page at phone width.", {
@@ -233,6 +236,7 @@ const actions = vi.hoisted(() => ({
   postBoardAction: vi.fn(async () => {}),
 }));
 const snapshotRef = vi.hoisted(() => ({ current: null as AgentChatSnapshot | null }));
+const providersRef = vi.hoisted(() => ({ current: new Map<string, ReadonlyArray<unknown>>() }));
 
 vi.mock("~/state/agentChat", () => ({
   useAgentChatSnapshot: () => snapshotRef.current,
@@ -243,13 +247,17 @@ vi.mock("~/state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/state/environments")>()),
   useEnvironments: () => ({ environments: [] }),
   usePrimaryEnvironmentId: () => null,
-  useEnvironmentProviders: () => new Map(),
+  useEnvironmentProviders: () => providersRef.current,
   useEnvironmentMachines: () => new Map(),
 }));
 
-async function renderChat({ width = 1280, height = 900 } = {}) {
+async function renderChat({
+  width = 1280,
+  height = 900,
+  snapshot = SNAPSHOT,
+}: { width?: number; height?: number; snapshot?: AgentChatSnapshot } = {}) {
   await page.viewport(width, height);
-  snapshotRef.current = SNAPSHOT;
+  snapshotRef.current = snapshot;
   for (const action of Object.values(actions)) action.mockClear();
   return render(
     <SidebarProvider>
@@ -300,6 +308,9 @@ describe("AgentChatPage", () => {
   it("approves inline, then opens a profile from an avatar and steers the agent", async () => {
     await using screen = await renderChat();
     const stream = screen.getByRole("main", { name: "#live" });
+    await expect
+      .element(stream.getByTestId("approval-detail"))
+      .toHaveTextContent("pnpm release --tag 1.2.0");
     await userEvent.click(stream.getByRole("button", { name: "Approve" }));
     await expect.poll(() => actions.respondToApproval.mock.calls.length).toBe(1);
     expect(actions.respondToApproval).toHaveBeenCalledWith({
@@ -314,6 +325,11 @@ describe("AgentChatPage", () => {
       stream.getByRole("button", { name: "Open profile of Docs Lead" }).first(),
     );
     await expect.element(drawer()).toBeVisible();
+    // The member knows an approval waits but not its command: no blind one-click approve.
+    await expect
+      .element(drawer().getByRole("button", { name: "Review & approve in thread" }))
+      .toBeVisible();
+    await expect.element(drawer().getByRole("button", { name: "Approve" })).not.toBeInTheDocument();
     await userEvent.fill(drawer().getByRole("textbox", { name: "Steer Docs Lead" }), "Wait for CI");
     await userEvent.click(drawer().getByRole("button", { name: "Send", exact: true }));
     await expect.poll(() => actions.steerAgent.mock.calls.length).toBe(1);
@@ -417,6 +433,196 @@ describe("AgentChatPage", () => {
     for (const tab of ["Visuals", "Org", "Chat"]) {
       await userEvent.click(screen.getByRole("button", { name: tab, exact: true }));
       expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+    }
+  });
+
+  it("never approves blind: a request without its command opens the thread instead", async () => {
+    const blind = message("m-blind", "docs-lead", ["live"], "", {
+      kind: "approval-request",
+      approvalAction: {
+        environmentId: ENV_A,
+        threadId: ThreadId.make("thread-docs-lead"),
+        requestId: "",
+        kind: "approval",
+        summary: "Waiting for your approval",
+      },
+    });
+    await using screen = await renderChat({
+      snapshot: { ...SNAPSHOT, messages: [MESSAGES[0]!, blind] },
+    });
+    const stream = screen.getByRole("main", { name: "#live" });
+    await expect.element(stream.getByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    await expect.element(stream.getByRole("button", { name: "Decline" })).not.toBeInTheDocument();
+    await userEvent.click(stream.getByRole("button", { name: "Review & approve in thread" }));
+    await expect.poll(() => screen.router?.state.location.pathname).toContain("thread-docs-lead");
+    expect(actions.respondToApproval).not.toHaveBeenCalled();
+  });
+
+  it("refuses an ambiguous @handle and sends a picked one to exactly one agent", async () => {
+    const twin = (id: string, host: string, environmentId: typeof ENV_A) =>
+      member(id, "Builder", "helper", {
+        key: `builder-${host}`,
+        baseKey: "builder",
+        hostLabel: host,
+        environmentId,
+      });
+    const twins = [twin("builder-a", "laptop", ENV_A), twin("builder-b", "buildbox", ENV_B)];
+    await using screen = await renderChat({
+      snapshot: { ...SNAPSHOT, members: new Map(twins.map((entry) => [entry.id, entry])) },
+    });
+    const composer = screen.getByRole("combobox", { name: /Message #live/ });
+    await userEvent.click(composer);
+    await userEvent.keyboard("@builder ");
+    await userEvent.keyboard("go{Enter}");
+    const hint = screen.getByTestId("mention-ambiguity-hint");
+    await expect.element(hint).toBeVisible();
+    expect(hint.element().textContent).toContain("matches more than one agent");
+    expect(hint.element().textContent).toContain("@builder");
+    expect(actions.sendRoomMessage).not.toHaveBeenCalled();
+
+    await userEvent.clear(composer);
+    await userEvent.keyboard("@bui");
+    const options = screen.getByRole("listbox", { name: "Agents to mention" });
+    await userEvent.click(options.getByRole("option", { name: /buildbox/ }).first());
+    await expect.element(composer).toHaveValue("@builder-buildbox ");
+    await userEvent.keyboard("go{Enter}");
+    await expect.poll(() => actions.sendRoomMessage.mock.calls.length).toBe(1);
+    expect(actions.sendRoomMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ mentionMemberIds: ["builder-b"] }),
+    );
+  });
+
+  it("shows a reply posted with a prefixed replyTo in its thread and counts it", async () => {
+    const parentEntry = {
+      id: "e-plan",
+      ts: "2026-01-01T09:00:00.000Z",
+      host: "laptop",
+      mission: "release",
+      from: "planner",
+      authorKind: "agent" as const,
+      kind: "status" as const,
+      msg: "Release plan is ready.",
+    };
+    const projected = buildAgentChatSnapshot({
+      shells: [],
+      projects: [],
+      environments: [],
+      boardEntries: [
+        parentEntry,
+        {
+          ...parentEntry,
+          id: "e-reply",
+          ts: "2026-01-01T09:05:00.000Z",
+          from: "user",
+          authorKind: "user",
+          kind: "chat",
+          msg: "Ship it after CI.",
+          replyTo: "board:e-plan",
+        },
+      ],
+      boardHandoffs: [],
+      telemetryByHost: [],
+      nowMs: Date.parse("2026-01-01T09:10:00.000Z"),
+      boardConnected: true,
+    });
+    await using screen = await renderChat({ snapshot: projected });
+    const stream = screen.getByRole("main", { name: "#live" });
+    await expect.element(stream.getByText("Release plan is ready.")).toBeVisible();
+    await expect.element(stream.getByText("Ship it after CI.")).not.toBeInTheDocument();
+    await userEvent.click(stream.getByRole("button", { name: /1 reply/ }));
+    const thread = page.getByTestId("agent-chat-thread-drawer");
+    await expect.element(thread.getByText("Ship it after CI.")).toBeVisible();
+    await expect.element(thread.getByText("1 reply")).toBeVisible();
+
+    await userEvent.fill(thread.getByRole("textbox", { name: "Reply in thread" }), "Agreed");
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => actions.postBoardAction.mock.calls.length).toBe(1);
+    expect(actions.postBoardAction).toHaveBeenCalledWith(
+      expect.objectContaining({ replyTo: "e-plan", msg: "Agreed" }),
+    );
+  });
+
+  it("loads an external image only after a click, without a referrer", async () => {
+    const external = "https://images.invalid/settings.png";
+    const shots = [
+      message("m-external", "builder", ["live"], "Remote screenshot.", {
+        media: { kind: "image", title: "Remote shot", url: external },
+      }),
+      message("m-svg", "builder", ["live"], "Vector screenshot.", {
+        media: { kind: "image", title: "Vector shot", url: "data:image/svg+xml;base64,PHN2Zy8+" },
+      }),
+    ];
+    await using screen = await renderChat({ snapshot: { ...SNAPSHOT, messages: shots } });
+    const stream = screen.getByRole("main", { name: "#live" });
+    const sources = () =>
+      [...screen.container.querySelectorAll("img")].map((img) => img.getAttribute("src"));
+    await expect.element(stream.getByText("images.invalid")).toBeVisible();
+    expect(sources()).toEqual([]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Visuals", exact: true }));
+    const gallery = screen.getByRole("list", { name: "Visual proof" });
+    await expect.element(gallery.getByText("images.invalid")).toBeVisible();
+    expect(sources()).toEqual([]);
+    await userEvent.click(gallery.getByRole("button", { name: "Open proof: Remote shot" }));
+    const lightbox = page.getByTestId("proof-lightbox");
+    await userEvent.click(lightbox.getByRole("button", { name: "Load external image" }));
+    const image = lightbox.getByRole("img", { name: "Remote shot" });
+    await expect.element(image).toHaveAttribute("src", external);
+    await expect.element(image).toHaveAttribute("referrerpolicy", "no-referrer");
+    expect(sources().filter((src) => src?.startsWith("data:image/svg"))).toEqual([]);
+  });
+
+  it("names a blind contractor once and reads a short room from the top", async () => {
+    const verdict = message("m-verdict", "auditor", ["live", "project:web-app"], "Round 1 PASS.", {
+      senderRoleLabel: "Contractor · Blind",
+    });
+    await using screen = await renderChat({
+      snapshot: { ...SNAPSHOT, messages: [verdict] },
+    });
+    const stream = screen.getByRole("main", { name: "#live" });
+    await expect.element(stream.getByText("Contractor · Blind", { exact: true })).toBeVisible();
+    await expect.element(stream.getByText(/Blind · Blind/)).not.toBeInTheDocument();
+
+    const log = stream.getByRole("log").element().getBoundingClientRect();
+    const body = stream.getByTestId("agent-chat-stream-body").element().getBoundingClientRect();
+    expect(body.top - log.top).toBeLessThan(80);
+    expect(log.bottom - body.bottom).toBeGreaterThan(200);
+  });
+
+  it("lists only the models of the agent's own provider", async () => {
+    providersRef.current = new Map([
+      [
+        ENV_B,
+        [
+          {
+            instanceId: "primary-main",
+            driver: "custom",
+            models: [{ slug: "alpha-1", name: "Alpha One", isCustom: false }],
+          },
+          {
+            instanceId: "secondary-main",
+            driver: "custom",
+            models: [{ slug: "beta-2", name: "Beta Two", isCustom: false }],
+          },
+        ],
+      ],
+    ]);
+    try {
+      await using screen = await renderChat();
+      await userEvent.click(
+        screen
+          .getByRole("main", { name: "#live" })
+          .getByRole("button", { name: "Open profile of Builder One" })
+          .first(),
+      );
+      await userEvent.click(drawer().getByRole("button", { name: /^Model:/ }));
+      const menu = page.getByRole("menu", { name: "Switch model" });
+      await expect.element(menu.getByRole("menuitemradio", { name: "Alpha One" })).toBeVisible();
+      await expect
+        .element(menu.getByRole("menuitemradio", { name: "Beta Two" }))
+        .not.toBeInTheDocument();
+    } finally {
+      providersRef.current = new Map();
     }
   });
 });

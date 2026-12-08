@@ -9338,6 +9338,7 @@
   "2dca723ed7c7dff1": [["name"], " hat keinen Thread für Nachrichten."],
   "dd88aececcd49181": "Keine Umgebung verbunden.",
   "6bea6a3beadb67fd": [["name"], " ist auf diesem Gerät nicht geladen."],
+  "7b371fa78706bbfb": [["name"], " hat den Anbieter gewechselt. Wähle das Modell erneut."],
   "12ea02b077f55d38": "Diese Frage wartet nicht mehr auf eine Antwort.",
   "148bdf408bc16284": "Der t3-Befehl ist nicht verfügbar.",
   "1fd1fd941607f813": "Der Status des t3-Befehls konnte nicht geladen werden.",
@@ -9543,6 +9544,8 @@
   "52aa798b84ea6aed": "Punktgenau",
   "6d61e874d849dc88": [["minutes"], " min still"],
   "c33f889d90234042": [["hours"], " h still"],
+  "9f9eecc2d8875183": "Externes Bild laden",
+  "355a7669d2250814": "Im Thread prüfen und genehmigen",
   "126002ac44e1a301": "Verweis",
   "d0a75b841b8090d9": ["Blindaudit · Runde ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Audit · Runde ", ["round"], "/", ["max"]],
@@ -9575,6 +9578,10 @@
   "a522c23cc0fda3ca": "Stoppt die aktuelle Runde und sendet dann.",
   "d8f3b79d0c00079d": "Agenten erwähnen",
   "c374f94670e02629": "Enter zum Senden, Umschalt+Enter für eine neue Zeile",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " passt zu mehr als einem Agenten. Wähle den genauen Agenten im @-Menü."
+  ],
   "e6ab8007382cf43b": ["Weitergeleitet an ", ["target"]],
   "b6faea6713740d14": ["Profil von ", ["name"], " öffnen"],
   "921c92f57e23ee1d": [["role"], " · Blind"],

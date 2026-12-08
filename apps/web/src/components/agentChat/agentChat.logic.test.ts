@@ -20,7 +20,9 @@ import {
   type AgentChatEnvironmentInfo,
   type AgentChatProjectionInput,
   applyBoardStreamEvent,
+  boardReplyRef,
   buildAgentChatSnapshot,
+  canonicalReplyTarget,
   EMPTY_BOARD_FEED,
   filterRoomMessages,
   formatHostPressure,
@@ -32,6 +34,7 @@ import {
   mergeBoardFeeds,
   normalizeSlug,
   resolveAgentChatSendRoute,
+  resolveMentionHandles,
   selectAgentChatBadges,
 } from "./agentChat.logic";
 
@@ -636,7 +639,13 @@ describe("board messages and filtering", () => {
       verifier: { command: "vp test run", exitCode: 0, passedCount: 12, totalCount: 12 },
     });
     const duplicate = { ...verifier };
-    const reply = entry({ from: "user", kind: "chat", ts: iso(MIN), replyTo: verifier.id });
+    const reply = entry({
+      from: "user",
+      authorKind: "user",
+      kind: "chat",
+      ts: iso(MIN),
+      replyTo: verifier.id,
+    });
     const snap = snapshot({ shells: [shell], boardEntries: [verifier, duplicate, reply] });
 
     expect(snap.messages.map((message) => message.kind)).toEqual([
@@ -782,11 +791,187 @@ describe("board feed reducer", () => {
     expect(merged.connected).toBe(true);
 
     state = applyBoardStreamEvent(state, { type: "reset", cursor: 5, reason: "cursor-ahead" });
-    expect(state).toMatchObject({ entries: [], cursor: 5 });
+    expect(state).toMatchObject({ entries: [], cursor: 0 });
+  });
+
+  it("keeps the cursor monotonic across snapshots and entries until a reset", () => {
+    const telemetry: BoardHostTelemetry = {
+      hostname: "workstation",
+      memoryUsedBytes: 1,
+      memoryTotalBytes: 2,
+      loadAvg1m: 0,
+      sampledAt: iso(0),
+    };
+    const snapshotAt = (cursor: number) =>
+      ({
+        type: "snapshot",
+        snapshot: { entries: [], cursor, sources: [], handoffs: [], telemetry },
+      }) as const;
+    let state = applyBoardStreamEvent(EMPTY_BOARD_FEED, snapshotAt(40));
+    state = applyBoardStreamEvent(state, {
+      type: "entry",
+      entry: entry({ from: "a", kind: "status" }),
+      cursor: 41,
+    });
+    state = applyBoardStreamEvent(state, snapshotAt(38));
+    expect(state.cursor).toBe(41);
+    state = applyBoardStreamEvent(state, {
+      type: "entry",
+      entry: entry({ from: "a", kind: "chat" }),
+      cursor: 39,
+    });
+    expect(state.cursor).toBe(41);
+    state = applyBoardStreamEvent(state, { type: "reset", cursor: 3, reason: "rotated" });
+    expect(state.cursor).toBe(0);
+    state = applyBoardStreamEvent(state, snapshotAt(3));
+    expect(state).toMatchObject({ cursor: 3, connected: true });
   });
 
   it("normalizes slugs the same way on every machine", () => {
     expect(normalizeSlug("  Sample App ")).toBe("sample-app");
     expect(normalizeSlug("sample_app.git")).toBe("sample-app-git");
+  });
+});
+
+describe("self attribution", () => {
+  it("marks a board entry as yours only when the server stamped authorKind user", () => {
+    const snap = snapshot({
+      boardEntries: [
+        entry({ from: "you", authorKind: "agent", kind: "chat", msg: "Spoofed as you" }),
+        entry({ from: "user", kind: "chat", msg: "Legacy, no author kind" }),
+        entry({ from: "user", authorKind: "user", kind: "chat", msg: "Really me" }),
+      ],
+    });
+    const byBody = (body: string) => snap.messages.find((message) => message.body === body)!;
+    expect(byBody("Spoofed as you")).toMatchObject({ isSelf: false, senderName: "you" });
+    expect(byBody("Legacy, no author kind")).toMatchObject({ isSelf: false, senderName: "user" });
+    expect(byBody("Really me")).toMatchObject({ isSelf: true, senderName: "You" });
+    expect(snap.members.has("board:you")).toBe(true);
+  });
+});
+
+describe("thread replies", () => {
+  it("normalizes replyTo written raw, prefixed, or double-prefixed onto one parent", () => {
+    expect(boardReplyRef("board:e-9")).toBe("e-9");
+    expect(boardReplyRef("board:board:e-9")).toBe("e-9");
+    expect(boardReplyRef("e-9")).toBe("e-9");
+    expect(boardReplyRef("thread:env:t:message:m")).toBe("thread:env:t:message:m");
+    expect(canonicalReplyTarget("e-9")).toBe("board:e-9");
+    expect(canonicalReplyTarget("board:board:e-9")).toBe("board:e-9");
+    expect(canonicalReplyTarget("thread:env:t:message:m")).toBe("thread:env:t:message:m");
+
+    const parent = entry({ from: "planner", kind: "status", msg: "Plan ready", ts: iso(5 * MIN) });
+    const replies = [
+      entry({
+        from: "user",
+        authorKind: "user",
+        kind: "chat",
+        replyTo: parent.id,
+        ts: iso(4 * MIN),
+      }),
+      entry({
+        from: "user",
+        authorKind: "user",
+        kind: "chat",
+        replyTo: `board:${parent.id}`,
+        ts: iso(3 * MIN),
+      }),
+      entry({
+        from: "user",
+        authorKind: "user",
+        kind: "chat",
+        replyTo: `board:board:${parent.id}`,
+        ts: iso(2 * MIN),
+      }),
+    ];
+    const snap = snapshot({ boardEntries: [parent, ...replies] });
+    const parentMessage = snap.messages.find((message) => message.id === `board:${parent.id}`)!;
+    expect(parentMessage.replyCount).toBe(3);
+    expect(
+      snap.messages.filter((message) => message.replyTo === parentMessage.id).map((m) => m.id),
+    ).toEqual(replies.map((reply) => `board:${reply.id}`));
+  });
+
+  it("treats a blocker answered by a prefixed reply as answered", () => {
+    const blocker = entry({ from: "builder", kind: "blocker", msg: "Need a key" });
+    const snap = snapshot({
+      boardEntries: [
+        blocker,
+        entry({ from: "user", authorKind: "user", kind: "chat", replyTo: `board:${blocker.id}` }),
+      ],
+    });
+    expect(snap.needsYouCount).toBe(0);
+  });
+});
+
+describe("mention handles", () => {
+  it("gives same-named agents on two machines distinct handles", () => {
+    const snap = snapshot({
+      shells: [
+        thread("a", { title: "Builder" }),
+        thread("b", { title: "Builder", environmentId: REMOTE, projectId: APP_REMOTE.id }),
+        thread("c", { title: "Planner" }),
+      ],
+    });
+    const keys = [...snap.members.values()].map((member) => member.key).toSorted();
+    expect(keys).toEqual(["builder-build-box", "builder-workstation", "planner"]);
+    expect(memberOf(snap, LOCAL, "a").baseKey).toBe("builder");
+    expect(memberOf(snap, LOCAL, "c").baseKey).toBeUndefined();
+  });
+
+  it("falls back to an id hash when two same-named agents share a host", () => {
+    const snap = snapshot({
+      shells: [thread("a", { title: "Builder" }), thread("b", { title: "Builder" })],
+    });
+    const keys = [...snap.members.values()].map((member) => member.key);
+    expect(new Set(keys).size).toBe(2);
+    for (const key of keys) expect(key).toMatch(/^builder-[0-9a-z]{4}$/u);
+  });
+
+  it("resolves picked and unique handles and refuses an ambiguous one", () => {
+    const snap = snapshot({
+      shells: [
+        thread("a", { title: "Builder" }),
+        thread("b", { title: "Builder", environmentId: REMOTE, projectId: APP_REMOTE.id }),
+        thread("c", { title: "Planner" }),
+      ],
+    });
+    const members = [...snap.members.values()];
+    const local = `thread:${LOCAL}:a`;
+    const remote = `thread:${REMOTE}:b`;
+    const planner = `thread:${LOCAL}:c`;
+
+    expect(resolveMentionHandles("@builder ship it", members)).toEqual({
+      memberIds: [],
+      ambiguousHandles: ["builder"],
+    });
+    expect(resolveMentionHandles("@builder-build-box and @planner, go", members)).toEqual({
+      memberIds: [remote, planner],
+      ambiguousHandles: [],
+    });
+    expect(
+      resolveMentionHandles("@builder ship it", members, new Map([["builder", local]])),
+    ).toEqual({ memberIds: [local], ambiguousHandles: [] });
+    expect(resolveMentionHandles("mail me@example.com", members).memberIds).toEqual([]);
+  });
+});
+
+describe("approval safety and provider scope", () => {
+  it("offers only a review link when the shell knows an approval waits but not what it runs", () => {
+    const snap = snapshot({ shells: [thread("gate", { hasPendingApprovals: true })] });
+    const request = snap.messages.find((message) => message.kind === "approval-request")!;
+    expect(request.approvalAction).toMatchObject({
+      environmentId: LOCAL,
+      threadId: "gate",
+      kind: "approval",
+      requestId: "",
+    });
+    expect(request.approvalAction?.detail).toBeUndefined();
+    expect(memberOf(snap, LOCAL, "gate").pendingApprovalDetail).toBeUndefined();
+  });
+
+  it("records the provider instance a thread member runs on", () => {
+    const snap = snapshot({ shells: [thread("one", { model: "opus" })] });
+    expect(memberOf(snap, LOCAL, "one").providerInstanceId).toBe("claudeAgent");
   });
 });

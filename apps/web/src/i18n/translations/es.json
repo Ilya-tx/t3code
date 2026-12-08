@@ -9248,6 +9248,7 @@
   "2dca723ed7c7dff1": [["name"], " no tiene ningún hilo al que escribir."],
   "dd88aececcd49181": "No hay ningún entorno conectado.",
   "6bea6a3beadb67fd": [["name"], " no está cargado en este dispositivo."],
+  "7b371fa78706bbfb": [["name"], " cambió de proveedor. Vuelve a elegir el modelo."],
   "12ea02b077f55d38": "Esa pregunta ya no está esperando respuesta.",
   "148bdf408bc16284": "El comando t3 no está disponible.",
   "1fd1fd941607f813": "No se pudo cargar el estado del comando t3.",
@@ -9453,6 +9454,8 @@
   "52aa798b84ea6aed": "Quirúrgico",
   "6d61e874d849dc88": [["minutes"], " min en silencio"],
   "c33f889d90234042": [["hours"], " h en silencio"],
+  "9f9eecc2d8875183": "Cargar imagen externa",
+  "355a7669d2250814": "Revisar y aprobar en el hilo",
   "126002ac44e1a301": "Referencia",
   "d0a75b841b8090d9": ["Auditoría a ciegas · Ronda ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Auditoría · Ronda ", ["round"], "/", ["max"]],
@@ -9485,6 +9488,10 @@
   "a522c23cc0fda3ca": "Detiene el turno actual y luego envía.",
   "d8f3b79d0c00079d": "Mencionar a un agente",
   "c374f94670e02629": "Intro para enviar, Mayús+Intro para una línea nueva",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " coincide con más de un agente. Elige el agente exacto en el menú @."
+  ],
   "e6ab8007382cf43b": ["Enviado a ", ["target"]],
   "b6faea6713740d14": ["Abrir el perfil de ", ["name"]],
   "921c92f57e23ee1d": [["role"], " · A ciegas"],

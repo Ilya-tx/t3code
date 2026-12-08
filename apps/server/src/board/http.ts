@@ -13,10 +13,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import {
   annotateEnvironmentRequest,
   failEnvironmentInternal,
@@ -129,7 +131,8 @@ export const boardHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("environment.board.post")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
-          return yield* board.post(args.payload).pipe(
+          // Authenticated browser/client posts are stamped server-side as user-authored.
+          return yield* board.post(args.payload, { authorKind: "user" }).pipe(
             Effect.catchTags({
               BoardPathValidationError: () => failEnvironmentInvalidRequest("invalid_command"),
               BoardOperationError: (error) => failEnvironmentInternal("internal_error", error),
@@ -157,6 +160,7 @@ export const boardStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const board = yield* BoardStreamService.BoardStreamService;
+    const sessionsOpt = yield* Effect.serviceOption(SessionStore.SessionStore);
 
     return HttpRouter.add(
       "GET",
@@ -176,15 +180,28 @@ export const boardStreamRouteLayer = Layer.unwrap(
         const headerCursor = request.headers["last-event-id"];
         const sinceCursor = parseOptionalNonNegativeInt(queryCursor ?? headerCursor);
 
-        const stream = yield* board
+        const rawStream = yield* board
           .subscribe(sinceCursor)
           .pipe(Effect.orElseSucceed(() => undefined));
 
-        if (!stream) {
+        if (!rawStream) {
           return HttpServerResponse.empty({ status: 500 });
         }
 
-        return eventStreamResponse(stream, encodeStreamEvent);
+        // Interrupt open SSE streams immediately when the session is revoked or expires.
+        const principal = session.success;
+        const guardedStream =
+          Option.isSome(sessionsOpt) && principal.sessionId !== undefined
+            ? rawStream.pipe(
+                Stream.interruptWhen(
+                  sessionsOpt.value
+                    .awaitInvalidation(principal.sessionId, principal.proofKeyThumbprint)
+                    .pipe(Effect.orElseSucceed(() => undefined)),
+                ),
+              )
+            : rawStream;
+
+        return eventStreamResponse(guardedStream, encodeStreamEvent);
       }),
     );
   }),

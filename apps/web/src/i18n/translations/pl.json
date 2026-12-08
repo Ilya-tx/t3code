@@ -10206,6 +10206,7 @@
   "2dca723ed7c7dff1": [["name"], " nie ma wątku, do którego można napisać."],
   "dd88aececcd49181": "Brak połączonego środowiska.",
   "6bea6a3beadb67fd": [["name"], " nie jest wczytany na tym urządzeniu."],
+  "7b371fa78706bbfb": [["name"], " ma teraz innego dostawcę. Wybierz model ponownie."],
   "12ea02b077f55d38": "To pytanie nie czeka już na odpowiedź.",
   "148bdf408bc16284": "Polecenie t3 jest niedostępne.",
   "1fd1fd941607f813": "Nie udało się wczytać stanu polecenia t3.",
@@ -10425,6 +10426,8 @@
   "52aa798b84ea6aed": "Punktowo",
   "6d61e874d849dc88": ["Milczy od ", ["minutes"], " min"],
   "c33f889d90234042": ["Milczy od ", ["hours"], " godz."],
+  "9f9eecc2d8875183": "Wczytaj obraz zewnętrzny",
+  "355a7669d2250814": "Sprawdź i zatwierdź w wątku",
   "126002ac44e1a301": "Odnośnik",
   "d0a75b841b8090d9": ["Ślepy audyt · Runda ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Audyt · Runda ", ["round"], "/", ["max"]],
@@ -10457,6 +10460,10 @@
   "a522c23cc0fda3ca": "Zatrzymuje bieżącą turę, potem wysyła.",
   "d8f3b79d0c00079d": "Wspomnij agenta",
   "c374f94670e02629": "Enter wysyła, Shift+Enter dodaje nową linię",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " pasuje do więcej niż jednego agenta. Wybierz właściwego agenta z menu @."
+  ],
   "e6ab8007382cf43b": ["Przekazano do: ", ["target"]],
   "b6faea6713740d14": ["Otwórz profil: ", ["name"]],
   "921c92f57e23ee1d": [["role"], " · W ciemno"],

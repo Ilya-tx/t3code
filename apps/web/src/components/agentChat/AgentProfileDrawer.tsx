@@ -20,7 +20,7 @@ import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { toastManager } from "../ui/toast";
-import { ActionButton, type GT, reportActionError } from "./InlineCards";
+import { ActionButton, type GT, reportActionError, ReviewInThreadButton } from "./InlineCards";
 import { deliveryModeLabel, MemberAvatar, StatusDot, statusLabel, tierLabel } from "./MessageRow";
 import { DrawerShell } from "./ThreadDrawer";
 import type { AgentChatActions, AgentChatMember, ComposerDeliveryMode } from "./types";
@@ -93,9 +93,16 @@ function Meter({
   );
 }
 
+/** Only the thread's own provider instance: a model switch never carries a slug across providers. */
 function useModelOptions(member: AgentChatMember) {
   const providers = useEnvironmentProviders();
-  const entries = member.environmentId ? (providers.get(member.environmentId) ?? []) : [];
+  const instanceId = member.providerInstanceId;
+  const entries =
+    member.environmentId && instanceId
+      ? (providers.get(member.environmentId) ?? []).filter(
+          (provider) => provider.instanceId === instanceId,
+        )
+      : [];
   const seen = new Set<string>();
   const options: Array<{ readonly slug: string; readonly label: string }> = [];
   for (const provider of entries) {
@@ -260,6 +267,7 @@ function PendingGate({
   const approvalId = member.pendingApprovalId;
   const inputId = member.pendingUserInputId;
   if (!approvalId && !inputId) return null;
+  const approvalDetail = member.pendingApprovalDetail?.trim() ?? "";
   return (
     <section className="mx-4 mb-3 rounded-md border border-border/70 border-l-2 border-l-primary bg-primary/4 px-3 py-2.5">
       <div className="text-xs font-medium text-primary">
@@ -268,7 +276,19 @@ function PendingGate({
       <p className="mt-1 text-sm leading-snug text-foreground">
         {approvalId ? member.pendingApprovalSummary : member.pendingUserInputQuestion}
       </p>
-      {approvalId ? (
+      {approvalId && approvalDetail.length > 0 ? (
+        <pre
+          data-testid="approval-detail"
+          className="mt-1.5 max-h-40 overflow-auto rounded bg-muted/60 px-2 py-1.5 font-mono text-xs break-words whitespace-pre-wrap text-foreground/85"
+        >
+          {approvalDetail}
+        </pre>
+      ) : null}
+      {approvalId && approvalDetail.length === 0 ? (
+        <div className="mt-2 flex gap-2">
+          <ReviewInThreadButton environmentId={environmentId} threadId={threadId} />
+        </div>
+      ) : approvalId ? (
         <div className="mt-2 flex gap-2">
           <ActionButton
             variant="default"

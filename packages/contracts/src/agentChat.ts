@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { OrchestratorMcpEnvironmentTarget } from "./orchestratorMcp.ts";
 
 export const BOARD_SNAPSHOT_PATH = "/api/board/snapshot";
 export const BOARD_STREAM_PATH = "/api/board/stream";
@@ -23,6 +24,9 @@ export type SwarmPhase = typeof SwarmPhase.Type;
 
 export const SwarmScaleMode = Schema.Literals(["wide", "balanced", "narrow", "surgical"]);
 export type SwarmScaleMode = typeof SwarmScaleMode.Type;
+
+export const BoardAuthorKind = Schema.Literals(["user", "agent", "system"]);
+export type BoardAuthorKind = typeof BoardAuthorKind.Type;
 
 export const BoardEntryKind = Schema.Literals([
   "status",
@@ -145,6 +149,7 @@ export const BoardEntry = Schema.Struct({
   projectSlug: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
   room: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
   from: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  authorKind: Schema.optional(BoardAuthorKind),
   kind: BoardEntryKind,
   msg: Schema.String.check(Schema.isMaxLength(16_000)),
   tier: Schema.optional(AgentOrgTier),
@@ -164,6 +169,7 @@ export const BoardEntry = Schema.Struct({
   media: Schema.optional(BoardMediaMeta),
   sourceLabel: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
   byteOffset: Schema.optional(NonNegativeInt),
+  seq: Schema.optional(NonNegativeInt),
 });
 export type BoardEntry = typeof BoardEntry.Type;
 
@@ -279,7 +285,7 @@ export const BoardStreamEvent = Schema.Union([
 export type BoardStreamEvent = typeof BoardStreamEvent.Type;
 
 export const BoardMcpPostInput = Schema.Struct({
-  environmentId: Schema.optional(EnvironmentId),
+  environmentId: OrchestratorMcpEnvironmentTarget,
   mission: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
   from: TrimmedNonEmptyString.check(Schema.isMaxLength(120)),
   kind: Schema.optional(BoardEntryKind),
@@ -307,7 +313,7 @@ export const BoardMcpPostResult = BoardPostResponse;
 export type BoardMcpPostResult = typeof BoardMcpPostResult.Type;
 
 export const BoardMcpReadInput = Schema.Struct({
-  environmentId: Schema.optional(EnvironmentId),
+  environmentId: OrchestratorMcpEnvironmentTarget,
   mission: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
   kind: Schema.optional(BoardEntryKind),
   limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 500 }))),

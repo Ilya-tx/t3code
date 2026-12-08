@@ -42,7 +42,6 @@ const PHASE_SIGNAL_WINDOW_MS = 15 * 60 * 1000;
 const MAX_MESSAGES = 400;
 const MAX_BODY_CHARS = 600;
 const SELF_MEMBER_ID = "self";
-const SELF_SENDERS = new Set([AGENT_CHAT_SELF_SENDER, "you", "me"]);
 const URGENT_BOARD_KINDS: ReadonlySet<BoardEntryKind> = new Set(["blocker", "approval", "breaker"]);
 const PING_TEXT = /^(?:alive|ping|pong|ok|okay|working|still working|heartbeat|busy|on it)[.!]*$/iu;
 
@@ -115,6 +114,88 @@ function threadMemberId(environmentId: EnvironmentId, threadId: ThreadId | strin
 
 function boardMemberId(from: string): string {
   return `board:${normalizeSlug(from) || from}`;
+}
+
+function shortHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  return hash.toString(36).slice(-4).padStart(4, "0");
+}
+
+/**
+ * Handles are derived from names, so the same agent name on two machines collides. Colliding
+ * members take their host as a suffix, then a short id hash when the host does not separate them.
+ */
+function disambiguateMemberKeys(drafts: Iterable<{ member: AgentChatMember }>): void {
+  const groups = new Map<string, Array<{ member: AgentChatMember }>>();
+  for (const draft of drafts) {
+    const key = draft.member.key.toLowerCase();
+    groups.set(key, [...(groups.get(key) ?? []), draft]);
+  }
+  const taken = new Set(groups.keys());
+  for (const [key, group] of groups) {
+    if (group.length < 2) continue;
+    taken.delete(key);
+    const ordered = group.toSorted((a, b) => a.member.id.localeCompare(b.member.id));
+    const byHost = new Map<string, number>();
+    for (const draft of ordered) {
+      const host = normalizeSlug(draft.member.hostLabel);
+      byHost.set(host, (byHost.get(host) ?? 0) + 1);
+    }
+    for (const draft of ordered) {
+      const base = draft.member.key;
+      const host = normalizeSlug(draft.member.hostLabel);
+      let next =
+        host.length > 0 && byHost.get(host) === 1
+          ? `${base}-${host}`
+          : `${base}-${shortHash(draft.member.id)}`;
+      while (taken.has(next.toLowerCase())) next = `${next}-${shortHash(next)}`;
+      taken.add(next.toLowerCase());
+      draft.member = { ...draft.member, key: next, baseKey: base };
+    }
+  }
+}
+
+const MENTION_TOKEN = /(?:^|\s)@([\w.-]*\w)/gu;
+
+export interface MentionResolution {
+  readonly memberIds: ReadonlyArray<string>;
+  /** Handles that name more than one agent and were not picked from the menu. */
+  readonly ambiguousHandles: ReadonlyArray<string>;
+}
+
+/**
+ * The agents a message's `@handles` name. A handle picked from the menu resolves to that agent;
+ * a typed one resolves only when it names exactly one agent, and is reported as ambiguous
+ * otherwise, so a shared name never fans out to several threads.
+ */
+export function resolveMentionHandles(
+  text: string,
+  members: ReadonlyArray<AgentChatMember>,
+  picked: ReadonlyMap<string, string> = new Map(),
+): MentionResolution {
+  const memberIds = new Set<string>();
+  const ambiguous = new Set<string>();
+  const known = new Set(members.map((member) => member.id));
+  for (const match of text.matchAll(MENTION_TOKEN)) {
+    const handle = (match[1] ?? "").toLowerCase();
+    if (handle.length === 0) continue;
+    const pickedId = picked.get(handle);
+    if (pickedId !== undefined && known.has(pickedId)) {
+      memberIds.add(pickedId);
+      continue;
+    }
+    const exact = members.filter((member) => member.key.toLowerCase() === handle);
+    const candidates =
+      exact.length > 0
+        ? exact
+        : members.filter((member) => member.baseKey?.toLowerCase() === handle);
+    if (candidates.length === 1) memberIds.add(candidates[0]!.id);
+    else if (candidates.length > 1) ambiguous.add(handle);
+  }
+  return { memberIds: [...memberIds], ambiguousHandles: [...ambiguous] };
 }
 
 function shellKey(environmentId: EnvironmentId, threadId: ThreadId | string): string {
@@ -192,8 +273,28 @@ function hasStructuredPayload(entry: BoardEntry): boolean {
   );
 }
 
-function isSelfSender(from: string): boolean {
-  return SELF_SENDERS.has(from.trim().toLowerCase());
+/**
+ * A board entry is the user's own only when the server stamped it so. An agent can post with any
+ * `from`, including "you" or "user", so the sender name never decides.
+ */
+export function isSelfEntry(entry: Pick<BoardEntry, "authorKind">): boolean {
+  return entry.authorKind === "user";
+}
+
+const BOARD_MESSAGE_PREFIX = "board:";
+const THREAD_MESSAGE_PREFIX = "thread:";
+
+/** The id a board post stores in `replyTo`: a raw board entry id, or a thread message id as is. */
+export function boardReplyRef(messageId: string): string {
+  let id = messageId;
+  while (id.startsWith(BOARD_MESSAGE_PREFIX)) id = id.slice(BOARD_MESSAGE_PREFIX.length);
+  return id;
+}
+
+/** The chat message id a stored `replyTo` points at, whether it was written raw or prefixed. */
+export function canonicalReplyTarget(replyTo: string): string {
+  const id = boardReplyRef(replyTo);
+  return id.startsWith(THREAD_MESSAGE_PREFIX) ? id : `${BOARD_MESSAGE_PREFIX}${id}`;
 }
 
 /** Tier for a delegated child, read from its model and title. */
@@ -334,7 +435,7 @@ export function openBoardAlerts(
   const answered = new Set<string>();
   const lastDoneBySender = new Map<string, number>();
   for (const entry of entries) {
-    if (entry.replyTo) answered.add(entry.replyTo);
+    if (entry.replyTo) answered.add(boardReplyRef(entry.replyTo));
     if (entry.kind === "done") {
       const key = `${entry.mission}\u0000${normalizeSlug(entry.from)}`;
       lastDoneBySender.set(key, Math.max(lastDoneBySender.get(key) ?? 0, parseTs(entry.ts)));
@@ -503,6 +604,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       tier,
       roleLabel: tierRoleLabel(tier),
       model,
+      providerInstanceId: shell.modelSelection.instanceId,
       hostLabel: environment?.label ?? latestBoard?.host ?? "",
       environmentId: shell.environmentId,
       threadId: shell.id,
@@ -550,7 +652,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
   const openAlerts = openBoardAlerts(boardEntries, nowMs);
   const openAlertSenders = new Set(openAlerts.map((entry) => normalizeSlug(entry.from)));
   for (const entry of boardEntries) {
-    if (isSelfSender(entry.from)) continue;
+    if (isSelfEntry(entry)) continue;
     const sender = normalizeSlug(entry.from);
     const threadKey = shellKeyOfEntry(entry);
     if (threadKey && memberIdByShellKey.has(threadKey)) {
@@ -612,7 +714,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
   }
 
   const memberIdOfEntry = (entry: BoardEntry): string | undefined => {
-    if (isSelfSender(entry.from)) return undefined;
+    if (isSelfEntry(entry)) return undefined;
     const key = shellKeyOfEntry(entry);
     if (key && memberIdByShellKey.has(key)) return memberIdByShellKey.get(key);
     return memberIdBySender.get(normalizeSlug(entry.from));
@@ -725,6 +827,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     addSwarm(`swarm:${missionSlug}`, bucket.label, bucket.slug || undefined, bucket.senders);
   }
 
+  disambiguateMemberKeys(drafts.values());
   const members = new Map<string, AgentChatMember>();
   for (const [id, draft] of drafts) members.set(id, draft.member);
 
@@ -738,20 +841,19 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     return [...ids];
   };
   const selfName = m(msg("You"));
+  const selfFields = () => ({
+    senderId: SELF_MEMBER_ID,
+    senderName: selfName,
+    senderInitials: initialsOf(selfName),
+    senderTier: "solo" as const,
+    senderRoleLabel: "",
+    hostLabel: "",
+    isSelf: true,
+    isContractor: false,
+  });
   const senderFields = (memberId: string | undefined) => {
     const member = memberId ? members.get(memberId) : undefined;
-    if (!member) {
-      return {
-        senderId: SELF_MEMBER_ID,
-        senderName: selfName,
-        senderInitials: initialsOf(selfName),
-        senderTier: "solo" as const,
-        senderRoleLabel: "",
-        hostLabel: "",
-        isSelf: true,
-        isContractor: false,
-      };
-    }
+    if (!member) return selfFields();
     return {
       senderId: member.id,
       senderName: member.name,
@@ -843,6 +945,18 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
         body: shell.hasPendingApprovals
           ? m(msg("Waiting for your approval"))
           : m(msg("Waiting on you to continue")),
+        // The shell says an approval waits but not what it runs: review it in the thread.
+        ...(shell.hasPendingApprovals
+          ? {
+              approvalAction: {
+                environmentId: shell.environmentId,
+                threadId: shell.id,
+                requestId: "",
+                kind: "approval" as const,
+                summary: m(msg("Waiting for your approval")),
+              },
+            }
+          : {}),
       });
     }
     const pullRequest = shell.pullRequests.at(-1);
@@ -884,10 +998,23 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     if (openAlertIds.has(entry.id)) extra.push(NEEDS_YOU_ROOM_ID);
     const shellKeyForEntry = shellKeyOfEntry(entry);
     const shell = shellKeyForEntry ? shellByKey.get(shellKeyForEntry) : undefined;
+    const self = isSelfEntry(entry);
     messages.push({
-      ...senderFields(memberId),
-      ...(memberId === undefined && !isSelfSender(entry.from) ? { senderName: entry.from } : {}),
-      id: `board:${entry.id}`,
+      ...(self
+        ? selfFields()
+        : memberId !== undefined
+          ? senderFields(memberId)
+          : {
+              senderId: boardMemberId(entry.from),
+              senderName: entry.from,
+              senderInitials: initialsOf(entry.from),
+              senderTier: "solo" as const,
+              senderRoleLabel: "",
+              hostLabel: entry.host,
+              isSelf: false,
+              isContractor: false,
+            }),
+      id: `${BOARD_MESSAGE_PREFIX}${entry.id}`,
       ts: entry.ts,
       timeLabel: formatTimeLabel(entry.ts),
       roomIds: memberId ? roomIdsForMember(memberId, extra) : [LIVE_ROOM_ID, ...new Set(extra)],
@@ -896,7 +1023,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       isRoutineHeartbeat: routineIds.has(entry.id),
       kind: entry.kind,
       body: entry.msg,
-      replyTo: entry.replyTo ? `board:${entry.replyTo}` : undefined,
+      replyTo: entry.replyTo ? canonicalReplyTarget(entry.replyTo) : undefined,
       replyCount: 0,
       environmentId: shell?.environmentId ?? entry.environmentId,
       threadId: shell?.id,
@@ -1291,7 +1418,10 @@ function appendHandoffs(
   return added.length === 0 ? current : [...current, ...added];
 }
 
-/** Folds one `/api/board/stream` event into an environment's feed; a reconnect resumes by cursor. */
+/**
+ * Folds one `/api/board/stream` event into an environment's feed. The cursor is the server's
+ * ordered sequence across every source: it only moves forward, except a reset, which restarts it.
+ */
 export function applyBoardStreamEvent(
   state: BoardFeedState,
   event: BoardStreamEvent,
@@ -1302,7 +1432,7 @@ export function applyBoardStreamEvent(
         entries: appendEntries(state.entries, event.snapshot.entries),
         handoffs: appendHandoffs(state.handoffs, event.snapshot.handoffs),
         telemetry: event.snapshot.telemetry,
-        cursor: event.snapshot.cursor,
+        cursor: Math.max(state.cursor, event.snapshot.cursor),
         connected: true,
       };
     case "entry":
@@ -1317,7 +1447,8 @@ export function applyBoardStreamEvent(
     case "telemetry":
       return { ...state, telemetry: event.telemetry };
     case "reset":
-      return { ...state, entries: [], handoffs: [], cursor: event.cursor };
+      // The server's sequence restarted or moved behind us: drop what we hold and resume from 0.
+      return { ...state, entries: [], handoffs: [], cursor: 0 };
   }
 }
 

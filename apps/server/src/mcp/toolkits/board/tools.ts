@@ -9,14 +9,12 @@ import { Tool, Toolkit } from "effect/ai";
 
 import * as BoardStreamService from "../../../board/BoardStreamService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
-import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
   BoardStreamService.BoardStreamService,
-  PeerMcpClient.PeerMcpClient,
 ];
 
 const BoardPostTool = Tool.make("t3_board_post", {

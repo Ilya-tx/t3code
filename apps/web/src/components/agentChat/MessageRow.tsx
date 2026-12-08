@@ -275,8 +275,12 @@ export function MessageRow({
             </button>
             <span className="truncate text-xs text-muted-foreground">
               {message.isContractor
-                ? gt`${{ role: message.senderRoleLabel }} · Blind`
-                : `${message.senderRoleLabel} · ${message.hostLabel}`}
+                ? /blind/iu.test(message.senderRoleLabel)
+                  ? message.senderRoleLabel
+                  : gt`${{ role: message.senderRoleLabel }} · Blind`
+                : [message.senderRoleLabel, message.hostLabel]
+                    .filter((part) => part.length > 0)
+                    .join(" · ")}
             </span>
             {exitCode === undefined ? null : <ExitBadge code={exitCode} />}
             <time

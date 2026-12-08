@@ -1,7 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off - Low-level fs.watch, realpathSync, O_APPEND fsync, and optional nvidia-smi probe require Node builtins directly.
+// @effect-diagnostics nodeBuiltinImport:off - Low-level fs.watch, O_NOFOLLOW fstat, bounded pread, O_APPEND fsync, and optional nvidia-smi probe require Node builtins directly.
 import {
   type AgentOrgTier,
   type BoardAuditMeta,
+  type BoardAuthorKind,
   type BoardBestOfTwoMeta,
   type BoardBreakerMeta,
   type BoardEntry,
@@ -48,7 +49,10 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 
 const MAX_CACHED_ENTRIES = 500;
 const MAX_LINE_BYTES = 64 * 1024;
+const MAX_READ_CHUNK_BYTES = 1024 * 1024;
+const MAX_REGISTERED_SOURCES = 32;
 const MAX_HANDOFF_BYTES = 256 * 1024;
+const PUBSUB_SLIDING_CAPACITY = 256;
 const POLL_INTERVAL_MS = 1_500;
 const GPU_CACHE_TTL_MS = 10_000;
 
@@ -76,6 +80,8 @@ const VALID_TIERS: ReadonlySet<AgentOrgTier> = new Set([
   "contractor",
   "solo",
 ]);
+
+const VALID_AUTHOR_KINDS: ReadonlySet<BoardAuthorKind> = new Set(["user", "agent", "system"]);
 
 const decodePointer = Schema.decodeUnknownOption(BoardPointerMetaSchema);
 const decodeVerifier = Schema.decodeUnknownOption(BoardVerifierMetaSchema);
@@ -106,6 +112,10 @@ export interface BoardSnapshotOptions {
   readonly sinceCursor?: number | undefined;
 }
 
+export interface BoardPostOptions {
+  readonly authorKind?: BoardAuthorKind | undefined;
+}
+
 export interface BoardStreamServiceOptions {
   readonly primaryBoardPath: string;
   readonly allowedRoots: ReadonlyArray<string>;
@@ -122,6 +132,7 @@ export class BoardStreamService extends Context.Service<
     ) => Effect.Effect<BoardSnapshotResponse, BoardOperationError>;
     readonly post: (
       input: BoardPostRequest,
+      postOptions?: BoardPostOptions,
     ) => Effect.Effect<BoardPostResponse, BoardPathValidationError | BoardOperationError>;
     readonly registerSource: (
       input: BoardRegisterSourceRequest,
@@ -140,6 +151,7 @@ interface WatchedSource {
   readonly path: string;
   readonly mission?: string | undefined;
   byteOffset: number;
+  fileIdentity: string | null;
   updatedAt: string | null;
   watcher: NodeFS.FSWatcher | null;
 }
@@ -147,6 +159,15 @@ interface WatchedSource {
 function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   const rel = NodePath.relative(rootPath, candidatePath);
   return rel === "" || (!rel.startsWith("..") && !NodePath.isAbsolute(rel));
+}
+
+function normalizeAllowedRoots(allowedRoots: ReadonlyArray<string>): ReadonlyArray<string> {
+  return allowedRoots
+    .filter((root) => root.length > 0)
+    .map((root) => {
+      const abs = NodePath.resolve(root);
+      return NodeFS.existsSync(abs) ? NodeFS.realpathSync(abs) : abs;
+    });
 }
 
 function resolveNearestExistingRealpath(targetPath: string): string {
@@ -164,8 +185,9 @@ function resolveNearestExistingRealpath(targetPath: string): string {
 
 /**
  * Validates that a registered board/warroom/handoff path is absolute, contains no null bytes
- * or traversal segments, uses an expected filename/extension, and resolves strictly within
- * one of the configured allowed root directories (blocking symlink escapes).
+ * or traversal segments, uses an expected filename/extension, resolves strictly within
+ * one of the configured allowed root directories (blocking symlink escapes), and if it exists
+ * is a regular file (rejecting directories, FIFOs, sockets, devices, and symlinks escaping roots).
  */
 export function validateBoardSourcePath(
   rawPath: string,
@@ -198,13 +220,7 @@ export function validateBoardSourcePath(
 
   const normalized = NodePath.resolve(rawPath);
   const resolved = resolveNearestExistingRealpath(normalized);
-
-  const normalizedRoots = allowedRoots
-    .filter((root) => root.length > 0)
-    .map((root) => {
-      const abs = NodePath.resolve(root);
-      return NodeFS.existsSync(abs) ? NodeFS.realpathSync(abs) : abs;
-    });
+  const normalizedRoots = normalizeAllowedRoots(allowedRoots);
 
   const allowed = normalizedRoots.some((root) => isWithinRoot(resolved, root));
   if (!allowed) {
@@ -213,25 +229,67 @@ export function validateBoardSourcePath(
     });
   }
 
-  if (NodeFS.existsSync(resolved)) {
-    const stat = NodeFS.lstatSync(resolved);
-    if (stat.isDirectory()) {
+  if (NodeFS.existsSync(normalized)) {
+    const lstat = NodeFS.lstatSync(normalized);
+    if (lstat.isSymbolicLink()) {
       throw new BoardPathValidationError({
-        message: "Source path must point to a file, not a directory.",
+        message: "Source path must not be a symbolic link.",
       });
     }
-    if (stat.isSymbolicLink()) {
-      const realTarget = NodeFS.realpathSync(resolved);
-      if (!normalizedRoots.some((root) => isWithinRoot(realTarget, root))) {
-        throw new BoardPathValidationError({
-          message: "Symlink target resolves outside allowed workspace directories.",
-        });
-      }
-      return realTarget;
+    if (!lstat.isFile()) {
+      throw new BoardPathValidationError({
+        message: "Source path must point to a regular file.",
+      });
     }
   }
 
   return resolved;
+}
+
+/**
+ * Re-verifies the parent directory realpath stays inside allowedRoots and opens the target
+ * with O_NOFOLLOW, then verifies fstat().isFile() on the opened descriptor before any I/O.
+ */
+function openValidatedFile(
+  targetPath: string,
+  kind: "board" | "warroom" | "handoff",
+  allowedRoots: ReadonlyArray<string>,
+  mode: "read" | "append",
+): { readonly fd: number; readonly stat: NodeFS.Stats } {
+  const verifiedPath = validateBoardSourcePath(targetPath, kind, allowedRoots);
+  const parentDir = NodePath.dirname(verifiedPath);
+  if (mode === "append") {
+    NodeFS.mkdirSync(parentDir, { recursive: true });
+    // Re-check parent realpath after mkdir to defeat ancestor symlink swap.
+    const parentReal = NodeFS.realpathSync(parentDir);
+    const normalizedRoots = normalizeAllowedRoots(allowedRoots);
+    if (!normalizedRoots.some((root) => isWithinRoot(parentReal, root))) {
+      throw new BoardPathValidationError({
+        message: "Parent directory resolved outside allowed workspace directories.",
+      });
+    }
+  }
+
+  const noFollow = NodeFS.constants.O_NOFOLLOW ?? 0;
+  const nonBlock = NodeFS.constants.O_NONBLOCK ?? 0;
+  const flags =
+    mode === "read"
+      ? NodeFS.constants.O_RDONLY | noFollow | nonBlock
+      : NodeFS.constants.O_WRONLY | NodeFS.constants.O_APPEND | NodeFS.constants.O_CREAT | noFollow;
+
+  const fd = NodeFS.openSync(verifiedPath, flags, 0o600);
+  try {
+    const stat = NodeFS.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new BoardPathValidationError({
+        message: "Opened board target is not a regular file.",
+      });
+    }
+    return { fd, stat };
+  } catch (error) {
+    NodeFS.closeSync(fd);
+    throw error;
+  }
 }
 
 function normalizeKind(raw: unknown): BoardEntryKind {
@@ -249,6 +307,12 @@ function normalizeTier(raw: unknown): AgentOrgTier | undefined {
   if (typeof raw !== "string") return undefined;
   const lower = raw.trim().toLowerCase();
   return VALID_TIERS.has(lower as AgentOrgTier) ? (lower as AgentOrgTier) : undefined;
+}
+
+function normalizeAuthorKind(raw: unknown): BoardAuthorKind | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  return VALID_AUTHOR_KINDS.has(lower as BoardAuthorKind) ? (lower as BoardAuthorKind) : undefined;
 }
 
 function safeString(raw: unknown, maxLen: number): string | undefined {
@@ -270,6 +334,7 @@ function parseJsonlLine(
   line: string,
   source: WatchedSource,
   byteOffset: number,
+  seq: number,
   fallbackIso: string,
   environmentId?: EnvironmentId,
 ): BoardEntry | null {
@@ -287,6 +352,7 @@ function parseJsonlLine(
   const host = safeString(obj.host, 120) ?? NodeOS.hostname().split(".")[0] ?? "local";
   const mission = safeString(obj.mission, 120) ?? source.mission ?? "general";
   const from = safeString(obj.from ?? obj.sender ?? obj.author, 120) ?? "agent";
+  const authorKind = normalizeAuthorKind(obj.authorKind);
   const kind = normalizeKind(obj.kind);
 
   const id = safeString(obj.id, 160) ?? makeDeterministicEntryId(source.id, byteOffset, line);
@@ -318,10 +384,12 @@ function parseJsonlLine(
     host,
     mission,
     from,
+    ...(authorKind !== undefined ? { authorKind } : {}),
     kind,
     msg,
     sourceLabel: source.label,
     byteOffset,
+    seq,
     ...(projectSlug !== undefined ? { projectSlug } : {}),
     ...(room !== undefined ? { room } : {}),
     ...(tier !== undefined ? { tier } : {}),
@@ -350,11 +418,15 @@ function parseJsonlLine(
   };
 }
 
-function parseHandoffFile(source: WatchedSource): BoardHandoffMeta | null {
-  if (!NodeFS.existsSync(source.path)) return null;
-  const stat = NodeFS.statSync(source.path);
+function parseHandoffFd(
+  fd: number,
+  stat: NodeFS.Stats,
+  source: WatchedSource,
+): BoardHandoffMeta | null {
   if (stat.size === 0 || stat.size > MAX_HANDOFF_BYTES) return null;
-  const raw = NodeFS.readFileSync(source.path, "utf8");
+  const buf = Buffer.alloc(stat.size);
+  const bytesRead = NodeFS.readSync(fd, buf, 0, stat.size, 0);
+  const raw = buf.subarray(0, bytesRead).toString("utf8");
   const decoded = decodeJsonLine(raw);
   if (decoded._tag === "None") return null;
   const parsed = decoded.value;
@@ -429,11 +501,14 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
 ) {
   const services = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(services);
-  const pubsub = yield* PubSub.unbounded<BoardStreamEvent>();
+  // Bounded sliding bus prevents slow SSE clients from retaining unbounded memory.
+  const pubsub = yield* PubSub.sliding<BoardStreamEvent>(PUBSUB_SLIDING_CAPACITY);
   const sources = new Map<string, WatchedSource>();
   const entries: BoardEntry[] = [];
   const seenIds = new Set<string>();
   const handoffs = new Map<string, BoardHandoffMeta>();
+  // Monotonic ordered cursor across all sources so resume never mixes per-file byte offsets.
+  let nextSeq = 0;
 
   let gpuCache: {
     sampledAtMs: number;
@@ -453,6 +528,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     kind: "board",
     path: primaryPath,
     byteOffset: 0,
+    fileIdentity: null,
     updatedAt: null,
     watcher: null,
   };
@@ -533,68 +609,94 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     if (!NodeFS.existsSync(source.path)) {
       if (source.byteOffset > 0) {
         source.byteOffset = 0;
+        source.fileIdentity = null;
         if (emitEvents) {
-          emitted.push({ type: "reset", cursor: 0, reason: "source-missing" });
+          emitted.push({ type: "reset", cursor: nextSeq, reason: "source-missing" });
         }
       }
       return emitted;
     }
 
-    const stat = NodeFS.statSync(source.path);
-    if (stat.size < source.byteOffset) {
-      source.byteOffset = 0;
-      if (source.id === "primary") {
-        entries.length = 0;
-        seenIds.clear();
-      }
-      if (emitEvents) {
-        emitted.push({ type: "reset", cursor: 0, reason: "truncated" });
-      }
-    }
-
-    if (stat.size === source.byteOffset) return emitted;
-
-    const bytesToRead = stat.size - source.byteOffset;
-    const fd = NodeFS.openSync(source.path, "r");
-    let chunk: Buffer;
+    const { fd, stat } = openValidatedFile(source.path, source.kind, options.allowedRoots, "read");
     try {
-      chunk = Buffer.alloc(bytesToRead);
-      const bytesRead = NodeFS.readSync(fd, chunk, 0, bytesToRead, source.byteOffset);
-      chunk = chunk.subarray(0, bytesRead);
+      const identity = `${stat.dev}:${stat.ino}`;
+      const rotated =
+        (source.fileIdentity !== null && source.fileIdentity !== identity) ||
+        stat.size < source.byteOffset;
+
+      if (rotated) {
+        source.byteOffset = 0;
+        source.fileIdentity = identity;
+        if (source.id === "primary") {
+          entries.length = 0;
+          seenIds.clear();
+        }
+        if (emitEvents) {
+          emitted.push({ type: "reset", cursor: nextSeq, reason: "rotated-or-truncated" });
+        }
+      } else if (source.fileIdentity === null) {
+        source.fileIdentity = identity;
+      }
+
+      if (stat.size === source.byteOffset) return emitted;
+
+      // Read in bounded chunks so large unread files never trigger unbounded allocations.
+      const reusableBuf = Buffer.alloc(
+        Math.min(MAX_READ_CHUNK_BYTES, stat.size - source.byteOffset),
+      );
+      while (source.byteOffset < stat.size) {
+        const remaining = stat.size - source.byteOffset;
+        const chunkLen = Math.min(reusableBuf.length, remaining);
+        const bytesRead = NodeFS.readSync(fd, reusableBuf, 0, chunkLen, source.byteOffset);
+        if (bytesRead <= 0) break;
+
+        const slice = reusableBuf.subarray(0, bytesRead);
+        const lastNewline = slice.lastIndexOf(0x0a);
+        if (lastNewline === -1) {
+          // If a single unread line already exceeds MAX_LINE_BYTES without newline, advance past it safely.
+          if (bytesRead >= MAX_LINE_BYTES) {
+            source.byteOffset += bytesRead;
+            continue;
+          }
+          break;
+        }
+
+        const completeSlice = slice.subarray(0, lastNewline + 1);
+        const startOffset = source.byteOffset;
+        let lineStart = 0;
+
+        for (let i = 0; i < completeSlice.length; i++) {
+          if (completeSlice[i] === 0x0a) {
+            const lineBuf = completeSlice.subarray(lineStart, i);
+            const lineOffset = startOffset + lineStart;
+            const lineStr = lineBuf.toString("utf8").replace(/\r$/, "");
+            const candidateSeq = nextSeq + 1;
+            const entry = parseJsonlLine(
+              lineStr,
+              source,
+              lineOffset,
+              candidateSeq,
+              fallbackIso,
+              options.environmentId,
+            );
+            if (entry && pushEntry(entry)) {
+              nextSeq = candidateSeq;
+              if (emitEvents) {
+                emitted.push({ type: "entry", entry, cursor: nextSeq });
+              }
+            }
+            lineStart = i + 1;
+          }
+        }
+
+        source.byteOffset = startOffset + completeSlice.length;
+      }
+
+      source.updatedAt = stat.mtime.toISOString();
+      return emitted;
     } finally {
       NodeFS.closeSync(fd);
     }
-
-    const lastNewline = chunk.lastIndexOf(0x0a);
-    if (lastNewline === -1) return emitted;
-
-    const completeSlice = chunk.subarray(0, lastNewline + 1);
-    const startOffset = source.byteOffset;
-    let lineStart = 0;
-
-    for (let i = 0; i < completeSlice.length; i++) {
-      if (completeSlice[i] === 0x0a) {
-        const lineBuf = completeSlice.subarray(lineStart, i);
-        const lineOffset = startOffset + lineStart;
-        const lineEndOffset = startOffset + i + 1;
-        const lineStr = lineBuf.toString("utf8").replace(/\r$/, "");
-        const entry = parseJsonlLine(
-          lineStr,
-          source,
-          lineOffset,
-          fallbackIso,
-          options.environmentId,
-        );
-        if (entry && pushEntry(entry) && emitEvents) {
-          emitted.push({ type: "entry", entry, cursor: lineEndOffset });
-        }
-        lineStart = i + 1;
-      }
-    }
-
-    source.byteOffset = startOffset + completeSlice.length;
-    source.updatedAt = stat.mtime.toISOString();
-    return emitted;
   };
 
   const readHandoffSource = (
@@ -602,15 +704,20 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     emitEvents: boolean,
   ): ReadonlyArray<BoardStreamEvent> => {
     if (!NodeFS.existsSync(source.path)) return [];
-    const stat = NodeFS.statSync(source.path);
-    const mtime = stat.mtime.toISOString();
-    if (source.updatedAt === mtime && source.byteOffset === stat.size) return [];
-    const parsed = parseHandoffFile(source);
-    source.updatedAt = mtime;
-    source.byteOffset = stat.size;
-    if (!parsed) return [];
-    handoffs.set(source.id, parsed);
-    return emitEvents ? [{ type: "handoff", handoff: parsed }] : [];
+    const { fd, stat } = openValidatedFile(source.path, "handoff", options.allowedRoots, "read");
+    try {
+      const mtime = stat.mtime.toISOString();
+      if (source.updatedAt === mtime && source.byteOffset === stat.size) return [];
+      const parsed = parseHandoffFd(fd, stat, source);
+      source.updatedAt = mtime;
+      source.byteOffset = stat.size;
+      source.fileIdentity = `${stat.dev}:${stat.ino}`;
+      if (!parsed) return [];
+      handoffs.set(source.id, parsed);
+      return emitEvents ? [{ type: "handoff", handoff: parsed }] : [];
+    } finally {
+      NodeFS.closeSync(fd);
+    }
   };
 
   const refreshSource = Effect.fn("BoardStreamService.refreshSource")(function* (
@@ -656,6 +763,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     }
   };
 
+  // Initial load before any subscribers attach.
   yield* refreshAll(false);
   attachWatcher(primarySource);
 
@@ -689,7 +797,8 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const buildSnapshot = Effect.fn("BoardStreamService.snapshot")(function* (
     query?: BoardSnapshotOptions,
   ) {
-    yield* refreshAll(false);
+    // Always publish newly ingested updates so snapshot reads never swallow events from live subscribers.
+    yield* refreshAll(true);
     const telemetry = yield* sampleTelemetry;
     let filtered = entries.slice();
     if (query?.mission) {
@@ -705,23 +814,24 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       filtered = filtered.filter((entry) => entry.kind === query.kind);
     }
     if (query?.sinceCursor !== undefined && Number.isFinite(query.sinceCursor)) {
-      const minOffset = Math.max(0, Math.floor(query.sinceCursor));
-      filtered = filtered.filter(
-        (entry) => entry.byteOffset === undefined || entry.byteOffset >= minOffset,
-      );
+      const minSeq = Math.max(0, Math.floor(query.sinceCursor));
+      filtered = filtered.filter((entry) => entry.seq === undefined || entry.seq > minSeq);
     }
     const limit = Math.min(500, Math.max(1, query?.limit ?? 200));
     const sliced = filtered.length > limit ? filtered.slice(-limit) : filtered;
     return {
       entries: sliced,
-      cursor: primarySource.byteOffset,
+      cursor: nextSeq,
       sources: buildSourcesList(),
       handoffs: [...handoffs.values()],
       telemetry,
     };
   });
 
-  const post = Effect.fn("BoardStreamService.post")(function* (input: BoardPostRequest) {
+  const post = Effect.fn("BoardStreamService.post")(function* (
+    input: BoardPostRequest,
+    postOptions?: BoardPostOptions,
+  ) {
     const targetSource = input.sourceId ? sources.get(input.sourceId) : primarySource;
     if (!targetSource || targetSource.kind === "handoff") {
       return yield* new BoardPathValidationError({
@@ -732,12 +842,14 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     const nowIso = DateTime.formatIso(yield* DateTime.now);
     const host = NodeOS.hostname().split(".")[0] ?? "local";
     const kind: BoardEntryKind = input.kind ?? "chat";
+    const authorKind: BoardAuthorKind = postOptions?.authorKind ?? "agent";
 
     const rawRecord: Record<string, unknown> = {
       ts: nowIso,
       host,
       mission: input.mission,
       from: input.from,
+      authorKind,
       kind,
       msg: input.msg,
       ...(input.projectSlug !== undefined ? { projectSlug: input.projectSlug } : {}),
@@ -759,7 +871,9 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     const serialized = yield* encodeJsonLine(rawRecord).pipe(
       Effect.mapError(
         (cause) =>
-          new BoardOperationError({ message: `Failed to serialize board entry: ${String(cause)}` }),
+          new BoardOperationError({
+            message: `Failed to serialize board entry: ${String(cause)}`,
+          }),
       ),
     );
     if (Buffer.byteLength(serialized, "utf8") > MAX_LINE_BYTES) {
@@ -770,23 +884,26 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
 
     const writtenOffset = yield* Effect.try({
       try: () => {
-        NodeFS.mkdirSync(NodePath.dirname(targetSource.path), { recursive: true });
-        const preSize = NodeFS.existsSync(targetSource.path)
-          ? NodeFS.statSync(targetSource.path).size
-          : 0;
-        const fd = NodeFS.openSync(targetSource.path, "a", 0o600);
+        const { fd, stat } = openValidatedFile(
+          targetSource.path,
+          targetSource.kind,
+          options.allowedRoots,
+          "append",
+        );
         try {
           NodeFS.writeSync(fd, `${serialized}\n`, null, "utf8");
           NodeFS.fsyncSync(fd);
+          return stat.size;
         } finally {
           NodeFS.closeSync(fd);
         }
-        return preSize;
       },
       catch: (cause) =>
-        new BoardOperationError({
-          message: `Failed to append board entry: ${String(cause)}`,
-        }),
+        isBoardPathValidationError(cause)
+          ? cause
+          : new BoardOperationError({
+              message: `Failed to append board entry: ${String(cause)}`,
+            }),
     });
 
     attachWatcher(targetSource);
@@ -796,7 +913,15 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       entries.find(
         (item) =>
           item.byteOffset === writtenOffset && item.ts === nowIso && item.from === input.from,
-      ) ?? parseJsonlLine(serialized, targetSource, writtenOffset, nowIso, options.environmentId);
+      ) ??
+      parseJsonlLine(
+        serialized,
+        targetSource,
+        writtenOffset,
+        nextSeq,
+        nowIso,
+        options.environmentId,
+      );
 
     if (!matched) {
       return yield* new BoardOperationError({
@@ -807,7 +932,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     return {
       ok: true as const,
       entry: matched,
-      cursor: targetSource.byteOffset,
+      cursor: nextSeq,
     };
   });
 
@@ -838,6 +963,12 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       };
     }
 
+    if (sources.size >= MAX_REGISTERED_SOURCES) {
+      return yield* new BoardPathValidationError({
+        message: `Maximum registered board sources (${MAX_REGISTERED_SOURCES}) reached.`,
+      });
+    }
+
     const id = `${input.kind}-${NodeCrypto.createHash("sha256").update(resolved).digest("hex").slice(0, 10)}`;
     const label =
       input.label?.trim() ||
@@ -850,6 +981,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       path: resolved,
       ...(input.mission !== undefined ? { mission: input.mission } : {}),
       byteOffset: 0,
+      fileIdentity: null,
       updatedAt: null,
       watcher: null,
     };
@@ -870,23 +1002,41 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     };
   });
 
-  const subscribe = Effect.fn("BoardStreamService.subscribe")(function* (sinceCursor?: number) {
-    const live = Stream.fromPubSub(pubsub);
-    const snap = yield* buildSnapshot(
-      sinceCursor !== undefined && sinceCursor > 0 ? { sinceCursor } : undefined,
+  const subscribe = (
+    sinceCursor?: number,
+  ): Effect.Effect<Stream.Stream<BoardStreamEvent>, BoardOperationError> => {
+    // Subscribe to the live bus BEFORE capturing the snapshot boundary so no event is missed between snapshot and live stream.
+    const liveStream = Stream.unwrap(
+      Effect.gen(function* () {
+        const sub = yield* PubSub.subscribe(pubsub);
+        const snap = yield* buildSnapshot(
+          sinceCursor !== undefined && sinceCursor > 0 ? { sinceCursor } : undefined,
+        );
+        const boundaryCursor = snap.cursor;
+
+        const initialEvents: BoardStreamEvent[] = [];
+        if (sinceCursor !== undefined && sinceCursor > boundaryCursor) {
+          initialEvents.push({ type: "reset", cursor: boundaryCursor, reason: "cursor-ahead" });
+          const fullSnap = yield* buildSnapshot();
+          initialEvents.push({ type: "snapshot", snapshot: fullSnap });
+        } else {
+          initialEvents.push({ type: "snapshot", snapshot: snap });
+        }
+
+        const tail = Stream.fromSubscription(sub).pipe(
+          Stream.filter((event) => {
+            if (event.type === "entry" && event.cursor <= boundaryCursor) {
+              return false;
+            }
+            return true;
+          }),
+        );
+        return Stream.concat(Stream.fromIterable(initialEvents), tail);
+      }),
     );
 
-    const initialEvents: BoardStreamEvent[] = [];
-    if (sinceCursor !== undefined && sinceCursor > snap.cursor) {
-      initialEvents.push({ type: "reset", cursor: snap.cursor, reason: "cursor-ahead" });
-      const fullSnap = yield* buildSnapshot();
-      initialEvents.push({ type: "snapshot", snapshot: fullSnap });
-    } else {
-      initialEvents.push({ type: "snapshot", snapshot: snap });
-    }
-
-    return Stream.concat(Stream.fromIterable(initialEvents), live);
-  });
+    return Effect.succeed(liveStream);
+  };
 
   return {
     snapshot: buildSnapshot,

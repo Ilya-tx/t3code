@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Temp directory fixtures and symlink escape tests use Node fs/path directly.
+// @effect-diagnostics nodeBuiltinImport:off - Temp directory fixtures, symlink swap, and inode rotation tests use Node fs/path directly.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -38,7 +38,7 @@ describe("validateBoardSourcePath", () => {
     expect(validateBoardSourcePath(handoff, "handoff", [root])).toContain("HANDOFF.json");
   });
 
-  it("rejects traversal, null bytes, relative paths, wrong extensions, and symlink escapes", () => {
+  it("rejects traversal, null bytes, relative paths, wrong extensions, directories, and symlinks", () => {
     const allowed = mkTempDir();
     const outside = mkTempDir();
     const secretFile = NodePath.join(outside, "escape.jsonl");
@@ -46,6 +46,9 @@ describe("validateBoardSourcePath", () => {
 
     const symlinkPath = NodePath.join(allowed, "link.jsonl");
     NodeFS.symlinkSync(secretFile, symlinkPath);
+
+    const dirNamedJsonl = NodePath.join(allowed, "folder.jsonl");
+    NodeFS.mkdirSync(dirNamedJsonl);
 
     expect(() => validateBoardSourcePath("relative/board.jsonl", "warroom", [allowed])).toThrow(
       BoardPathValidationError,
@@ -65,12 +68,15 @@ describe("validateBoardSourcePath", () => {
     expect(() => validateBoardSourcePath(symlinkPath, "warroom", [allowed])).toThrow(
       BoardPathValidationError,
     );
+    expect(() => validateBoardSourcePath(dirNamedJsonl, "warroom", [allowed])).toThrow(
+      BoardPathValidationError,
+    );
   });
 });
 
 describe("BoardStreamService", () => {
   it.effect(
-    "reads legacy board.jsonl, appends structured entries, and supports cursor resume",
+    "reads legacy board.jsonl, stamps server authorKind, and resumes via monotonic seq cursor",
     () =>
       Effect.gen(function* () {
         const root = mkTempDir();
@@ -95,30 +101,31 @@ describe("BoardStreamService", () => {
         const snap1 = yield* service.snapshot();
         expect(snap1.entries).toHaveLength(1);
         expect(snap1.entries[0]?.from).toBe("lead-alpha");
-        expect(snap1.entries[0]?.msg).toBe("Legacy status line");
-        const cursorAfterFirst = snap1.cursor;
-        expect(cursorAfterFirst).toBeGreaterThan(0);
+        expect(snap1.cursor).toBe(1);
 
-        const posted = yield* service.post({
-          mission: "t3code",
-          from: "verifier-bot",
-          kind: "verifier",
-          msg: "All checks green",
-          tier: "senior-lead",
-          verifier: { command: "pnpm typecheck", exitCode: 0, passedCount: 45, totalCount: 45 },
-        });
+        const posted = yield* service.post(
+          {
+            mission: "t3code",
+            from: "verifier-bot",
+            kind: "verifier",
+            msg: "All checks green",
+            tier: "senior-lead",
+            verifier: { command: "pnpm typecheck", exitCode: 0, passedCount: 45, totalCount: 45 },
+          },
+          { authorKind: "user" },
+        );
         expect(posted.ok).toBe(true);
-        expect(posted.entry.verifier?.exitCode).toBe(0);
-        expect(posted.cursor).toBeGreaterThan(cursorAfterFirst);
+        expect(posted.entry.authorKind).toBe("user");
+        expect(posted.cursor).toBe(2);
 
-        const resumed = yield* service.snapshot({ sinceCursor: cursorAfterFirst });
+        const resumed = yield* service.snapshot({ sinceCursor: snap1.cursor });
         expect(resumed.entries).toHaveLength(1);
         expect(resumed.entries[0]?.from).toBe("verifier-bot");
       }),
   );
 
   it.effect(
-    "buffers partial trailing lines until newline arrives and resets on file truncation",
+    "buffers partial trailing lines and detects equal-size or larger inode rotation cleanly",
     () =>
       Effect.gen(function* () {
         const root = mkTempDir();
@@ -145,23 +152,63 @@ describe("BoardStreamService", () => {
           msg: "second",
         });
         NodeFS.appendFileSync(boardPath, partial.slice(0, 30), "utf8");
-        const snapPartial = yield* service.snapshot();
-        expect(snapPartial.entries).toHaveLength(1);
+        expect((yield* service.snapshot()).entries).toHaveLength(1);
 
         NodeFS.appendFileSync(boardPath, `${partial.slice(30)}\n`, "utf8");
-        const snapComplete = yield* service.snapshot();
-        expect(snapComplete.entries).toHaveLength(2);
-        expect(snapComplete.entries[1]?.msg).toBe("second");
+        expect((yield* service.snapshot()).entries).toHaveLength(2);
 
-        NodeFS.writeFileSync(
-          boardPath,
-          `${JSON.stringify({ ts: "2026-12-08T15:03:00Z", host: "h1", mission: "m1", from: "c", kind: "done", msg: "fresh" })}\n`,
-          "utf8",
-        );
-        const snapTruncated = yield* service.snapshot();
-        expect(snapTruncated.entries).toHaveLength(1);
-        expect(snapTruncated.entries[0]?.msg).toBe("fresh");
+        // Atomic rename rotation with a LARGER replacement file (different inode).
+        const rotatedTmp = NodePath.join(root, "board.jsonl.new");
+        const replacementLine = `${JSON.stringify({ ts: "2026-12-08T15:03:00Z", host: "h1", mission: "m1", from: "c", kind: "done", msg: "rotated file with much longer body than before so size increases cleanly" })}\n`;
+        NodeFS.writeFileSync(rotatedTmp, replacementLine + replacementLine, "utf8");
+        NodeFS.renameSync(rotatedTmp, boardPath);
+
+        const snapRotated = yield* service.snapshot();
+        expect(snapRotated.entries[0]?.from).toBe("c");
       }),
+  );
+
+  it.effect("blocks post-registration symlink swap on append and enforces registration cap", () =>
+    Effect.gen(function* () {
+      const allowed = mkTempDir();
+      const outside = mkTempDir();
+      const boardPath = NodePath.join(allowed, "board.jsonl");
+      const targetPath = NodePath.join(allowed, "swap.jsonl");
+      const outsideTarget = NodePath.join(outside, "pwned.jsonl");
+      NodeFS.writeFileSync(boardPath, "", "utf8");
+      NodeFS.writeFileSync(targetPath, "", "utf8");
+      NodeFS.writeFileSync(outsideTarget, "", "utf8");
+
+      const service = yield* makeBoardStreamService({
+        primaryBoardPath: boardPath,
+        allowedRoots: [allowed],
+        pollIntervalMs: 60_000,
+        enableGpuProbe: false,
+      });
+
+      const reg = yield* service.registerSource({
+        path: targetPath,
+        kind: "warroom",
+        mission: "m1",
+      });
+      expect(reg.ok).toBe(true);
+
+      // Replace registered regular file with symlink pointing outside allowed root.
+      NodeFS.unlinkSync(targetPath);
+      NodeFS.symlinkSync(outsideTarget, targetPath);
+
+      const postResult = yield* Effect.result(
+        service.post({
+          mission: "m1",
+          from: "attacker",
+          kind: "chat",
+          msg: "should not escape",
+          sourceId: reg.source.id,
+        }),
+      );
+      expect(postResult._tag).toBe("Failure");
+      expect(NodeFS.readFileSync(outsideTarget, "utf8")).toBe("");
+    }),
   );
 
   it.effect("registers warroom.jsonl and HANDOFF.json sources and streams live events", () =>

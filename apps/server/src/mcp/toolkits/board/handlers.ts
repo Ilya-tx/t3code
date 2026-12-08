@@ -1,30 +1,17 @@
-import { BoardMcpPostResult, BoardMcpReadResult, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import * as BoardStreamService from "../../../board/BoardStreamService.ts";
-import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
-import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { BoardToolkit } from "./tools.ts";
 
+// Cross-machine forwarding for `environmentId` is enforced centrally by McpToolAccess.routed + PeerForwarding.
 const handlers = {
   t3_board_post: McpToolAccess.writes(
-    (input) =>
+    ({ environmentId: _forwarded, ...payload }) =>
       Effect.gen(function* () {
-        const scope = yield* McpInvocationContext.McpInvocationContext;
-        const { environmentId, ...payload } = input;
-        if (environmentId !== undefined && environmentId !== scope.environmentId) {
-          const peer = yield* PeerMcpClient.PeerMcpClient;
-          return yield* peer.call({
-            environmentId,
-            tool: "t3_board_post",
-            arguments: payload,
-            limits: { runtimeMode: "auto-accept-edits", interactionMode: "default" },
-            success: BoardMcpPostResult,
-          });
-        }
         const board = yield* BoardStreamService.BoardStreamService;
-        return yield* board.post(payload).pipe(
+        return yield* board.post(payload, { authorKind: "agent" }).pipe(
           Effect.mapError(
             (error) =>
               new OrchestratorMcpFailure({
@@ -39,20 +26,8 @@ const handlers = {
       }),
     { linkedCallers: "allowed" },
   ),
-  t3_board_read: McpToolAccess.reads((input) =>
+  t3_board_read: McpToolAccess.reads(({ environmentId: _forwarded, ...query }) =>
     Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const { environmentId, ...query } = input;
-      if (environmentId !== undefined && environmentId !== scope.environmentId) {
-        const peer = yield* PeerMcpClient.PeerMcpClient;
-        return yield* peer.call({
-          environmentId,
-          tool: "t3_board_read",
-          arguments: query,
-          limits: { runtimeMode: "approval-required", interactionMode: "default" },
-          success: BoardMcpReadResult,
-        });
-      }
       const board = yield* BoardStreamService.BoardStreamService;
       return yield* board.snapshot(query).pipe(
         Effect.mapError(

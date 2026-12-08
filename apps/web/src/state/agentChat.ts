@@ -17,6 +17,7 @@ import {
   type BoardPostRequest,
   type BoardSnapshotQuery,
   type EnvironmentId,
+  type MessageId,
   NodeId,
   RuntimeRequestId,
   type ThreadId,
@@ -31,6 +32,7 @@ import {
   type AgentChatEnvironmentInfo,
   applyBoardStreamEvent,
   type BoardFeedState,
+  boardReplyRef,
   buildAgentChatSnapshot,
   EMPTY_BOARD_FEED,
   mergeBoardFeeds,
@@ -63,6 +65,9 @@ const FEED_IDLE_TTL_MS = 30_000;
 const STREAM_RETRY_MIN_MS = 2_000;
 const STREAM_RETRY_MAX_MS = 30_000;
 const SNAPSHOT_POLL_MS = 20_000;
+/** A relay snapshot poll that fails backs off 5s, 10s, 20s, then holds at 30s until it recovers. */
+const SNAPSHOT_RETRY_MIN_MS = 5_000;
+const SNAPSHOT_RETRY_MAX_MS = 30_000;
 const BOARD_REQUEST_TIMEOUT_MS = 8_000;
 const PENDING_REQUEST_WAIT_MS = 5_000;
 
@@ -165,10 +170,12 @@ async function runBoardFeed(input: {
   readonly prepared: PreparedValue;
   readonly signal: AbortSignal;
   readonly onEvent: (event: BoardStreamEvent) => void;
+  readonly onDisconnected: () => void;
 }): Promise<void> {
   const { environmentId, prepared, signal } = input;
   const authorization = prepared.httpAuthorization;
   if (authorization?._tag === "Dpop") {
+    let retryMs = SNAPSHOT_RETRY_MIN_MS;
     while (!signal.aborted) {
       const cursor = resumeCursors.get(environmentId);
       const result = await runAtomCommand(
@@ -176,16 +183,31 @@ async function runBoardFeed(input: {
         boardSnapshotCommand,
         {
           environmentId,
-          input: cursor === undefined ? {} : { sinceCursor: String(cursor) },
+          input: cursor === undefined || cursor === 0 ? {} : { sinceCursor: String(cursor) },
         },
         { reportFailure: false, reportDefect: false },
       );
+      if (signal.aborted) return;
       if (result._tag === "Success") {
+        retryMs = SNAPSHOT_RETRY_MIN_MS;
+        if (cursor !== undefined && result.value.cursor < cursor) {
+          // The server's sequence restarted: start over from a full snapshot.
+          input.onEvent({ type: "reset", cursor: 0, reason: "cursor-ahead" });
+          continue;
+        }
         input.onEvent({ type: "snapshot", snapshot: result.value });
-      } else if (!isAtomCommandInterrupted(result)) {
-        return;
+        await waitFor(SNAPSHOT_POLL_MS, signal);
+        continue;
       }
-      await waitFor(SNAPSHOT_POLL_MS, signal);
+      if (isAtomCommandInterrupted(result)) {
+        await waitFor(SNAPSHOT_POLL_MS, signal);
+        continue;
+      }
+      // A failed poll is usually a dropped relay or a restarting server: show the feed as
+      // disconnected and keep trying.
+      input.onDisconnected();
+      await waitFor(retryMs, signal);
+      retryMs = Math.min(retryMs * 2, SNAPSHOT_RETRY_MAX_MS);
     }
     return;
   }
@@ -213,6 +235,7 @@ async function runBoardFeed(input: {
     } catch {
       if (signal.aborted) return;
     }
+    input.onDisconnected();
     await waitFor(retryMs, signal);
     retryMs = Math.min(retryMs * 2, STREAM_RETRY_MAX_MS);
   }
@@ -235,6 +258,11 @@ const boardFeedAtom = Atom.family((environmentId: EnvironmentId) =>
         if (controller.signal.aborted) return;
         state = applyBoardStreamEvent(state, event);
         resumeCursors.set(environmentId, state.cursor);
+        get.setSelf(state);
+      },
+      onDisconnected: () => {
+        if (controller.signal.aborted || !state.connected) return;
+        state = { ...state, connected: false };
         get.setSelf(state);
       },
     });
@@ -333,6 +361,21 @@ function memberThread(member: AgentChatMember): {
   return { environmentId: member.environmentId, threadId: member.threadId };
 }
 
+/**
+ * One draft sent to several agents. When a later target fails, a retry of the same draft skips
+ * the targets that already have it and reuses each target's message id, so nobody gets it twice.
+ */
+interface DeliveryBatch {
+  readonly messageIds: Map<string, MessageId>;
+  readonly delivered: Set<string>;
+}
+
+const deliveryBatches = new Map<string, DeliveryBatch>();
+
+function deliveryBatchKey(roomId: string, mode: ComposerDeliveryMode, text: string): string {
+  return `${roomId}\u0000${mode}\u0000${text}`;
+}
+
 function boardEnvironmentId(preferred?: EnvironmentId): EnvironmentId {
   const environmentId =
     readPrimaryEnvironmentId() ??
@@ -382,6 +425,7 @@ export function useAgentChatActions(): AgentChatActions {
     member: AgentChatMember,
     text: string,
     mode: ComposerDeliveryMode = "steer",
+    messageId: MessageId = newMessageId(),
   ) => {
     const ref = memberThread(member);
     const shell = readThreadShell(ref);
@@ -399,7 +443,7 @@ export function useAgentChatActions(): AgentChatActions {
         environmentId: ref.environmentId,
         input: {
           threadId: ref.threadId,
-          message: { messageId: newMessageId(), role: "user", text, attachments: [] },
+          message: { messageId, role: "user", text, attachments: [] },
           runtimeMode: shell.runtimeMode,
           interactionMode: shell.interactionMode,
           dispatchMode,
@@ -417,7 +461,23 @@ export function useAgentChatActions(): AgentChatActions {
         await postBoard({ mission: route.mission, kind: "chat", msg: text, room: input.roomId });
         return { routedTo: route.mission };
       }
-      for (const target of route.targets) await steerAgent(target, text, input.mode);
+      const batchKey = deliveryBatchKey(input.roomId, input.mode, text);
+      const batch: DeliveryBatch = deliveryBatches.get(batchKey) ?? {
+        messageIds: new Map(),
+        delivered: new Set(),
+      };
+      deliveryBatches.set(batchKey, batch);
+      for (const target of route.targets) {
+        if (batch.delivered.has(target.id)) continue;
+        let messageId = batch.messageIds.get(target.id);
+        if (messageId === undefined) {
+          messageId = newMessageId();
+          batch.messageIds.set(target.id, messageId);
+        }
+        await steerAgent(target, text, input.mode, messageId);
+        batch.delivered.add(target.id);
+      }
+      deliveryBatches.delete(batchKey);
       const first = route.targets[0]!;
       // The thread already has the message; the board copy only keeps the room's history whole.
       await postBoard(
@@ -435,7 +495,7 @@ export function useAgentChatActions(): AgentChatActions {
       ).catch(() => undefined);
       return { routedTo: route.targets.map((target) => target.name).join(", ") };
     },
-    steerAgent,
+    steerAgent: (member, text, mode) => steerAgent(member, text, mode),
     interruptAgent: async (member) => {
       const ref = memberThread(member);
       unwrap(
@@ -460,6 +520,13 @@ export function useAgentChatActions(): AgentChatActions {
       const ref = memberThread(member);
       const shell = readThreadShell(ref);
       if (!shell) throw new Error(m(msg`${{ name: member.name }} is not loaded on this device.`));
+      // The picker lists one provider's models; a thread that moved provider since must re-pick.
+      if (
+        member.providerInstanceId === undefined ||
+        shell.modelSelection.instanceId !== member.providerInstanceId
+      ) {
+        throw new Error(m(msg`${{ name: member.name }} changed provider. Pick the model again.`));
+      }
       unwrap(
         await setModelSelection({
           environmentId: ref.environmentId,
@@ -516,7 +583,7 @@ export function useAgentChatActions(): AgentChatActions {
         mission: input.mission,
         kind: input.kind,
         msg: input.msg,
-        ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+        ...(input.replyTo ? { replyTo: boardReplyRef(input.replyTo) } : {}),
       });
     },
   };

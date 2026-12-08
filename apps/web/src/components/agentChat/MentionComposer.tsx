@@ -11,6 +11,7 @@ import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { resolveMentionHandles } from "./agentChat.logic";
 import { reportActionError } from "./InlineCards";
 import { deliveryModeLabel, MemberAvatar, StatusDot, tierLabel } from "./MessageRow";
 import type {
@@ -66,17 +67,6 @@ function suggestionsFor(members: ReadonlyArray<AgentChatMember>, query: string) 
     .slice(0, MAX_SUGGESTIONS);
 }
 
-function mentionedIds(text: string, members: ReadonlyArray<AgentChatMember>) {
-  return members
-    .filter((member) =>
-      new RegExp(
-        `(?:^|\\s)@${member.key.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}(?![\\w.-])`,
-        "u",
-      ).test(text),
-    )
-    .map((member) => member.id);
-}
-
 export interface MentionComposerProps {
   readonly roomId: string;
   readonly roomLabel: string;
@@ -105,6 +95,9 @@ export function MentionComposer({
   const [highlight, setHighlight] = useState(0);
   const [sending, setSending] = useState(false);
   const [lastRoute, setLastRoute] = useState<string | null>(null);
+  const [ambiguous, setAmbiguous] = useState<ReadonlyArray<string>>([]);
+  /** Handles picked from the menu, so a later same-named agent cannot redirect them. */
+  const pickedRef = useRef(new Map<string, string>());
 
   const suggestions = mention ? suggestionsFor(members, mention.query) : [];
   const popoverOpen = mention !== null && suggestions.length > 0;
@@ -120,6 +113,8 @@ export function MentionComposer({
     if (!mention) return;
     const caret = mention.start + mention.query.length + 1;
     const inserted = `@${member.key} `;
+    pickedRef.current.set(member.key.toLowerCase(), member.id);
+    setAmbiguous([]);
     const next = text.slice(0, mention.start) + inserted + text.slice(caret);
     const position = mention.start + inserted.length;
     setText(next);
@@ -149,18 +144,27 @@ export function MentionComposer({
   const send = () => {
     const message = text.trim();
     if (message.length === 0 || sending) return;
+    const mentions = resolveMentionHandles(message, members, pickedRef.current);
+    // A shared handle would reach every agent that has it: make the user pick one instead.
+    if (mentions.ambiguousHandles.length > 0) {
+      setAmbiguous(mentions.ambiguousHandles);
+      setLastRoute(null);
+      return;
+    }
+    setAmbiguous([]);
     setSending(true);
     actions
       .sendRoomMessage({
         roomId,
         text: message,
         mode,
-        mentionMemberIds: mentionedIds(message, members),
+        mentionMemberIds: mentions.memberIds,
         targetMember: targetMember ?? null,
       })
       .then((result) => {
         setText("");
         setMention(null);
+        pickedRef.current.clear();
         setLastRoute(result.routedTo);
       })
       .catch((error: unknown) => reportActionError(gt, error))
@@ -263,6 +267,7 @@ export function MentionComposer({
           onChange={(event) => {
             setText(event.target.value);
             setLastRoute(null);
+            setAmbiguous([]);
             syncMention(event.target.value, event.target.selectionStart);
           }}
           onSelect={(event) =>
@@ -347,6 +352,15 @@ export function MentionComposer({
           </Button>
         </div>
       </div>
+      {ambiguous.length > 0 ? (
+        <p
+          role="alert"
+          data-testid="mention-ambiguity-hint"
+          className="mt-1 px-1 text-xs text-warning-foreground"
+        >
+          {gt`${{ handles: ambiguous.map((handle) => `@${handle}`).join(", ") }} matches more than one agent. Pick the exact agent from the @ menu.`}
+        </p>
+      ) : null}
       {lastRoute ? (
         <p className="mt-1 truncate px-1 text-xs text-muted-foreground" aria-live="polite">
           ↳ {gt`Routed to ${{ target: lastRoute }}`}

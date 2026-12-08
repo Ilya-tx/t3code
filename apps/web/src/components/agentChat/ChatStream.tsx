@@ -90,7 +90,10 @@ export interface ChatStreamProps {
   readonly fallbackMission: string;
 }
 
-/** The room's conversation. It scrolls from the bottom, so new messages stay in view. */
+/**
+ * The room's conversation. A long room scrolls from the bottom so new messages stay in view; a
+ * short one reads top-down under the header instead of hugging the composer.
+ */
 export function ChatStream({
   roomLabel,
   messages,
@@ -129,7 +132,7 @@ export function ChatStream({
       aria-label={gt`Messages in #${{ room: roomLabel }}`}
       className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto overscroll-contain scrollbar-gutter-stable"
     >
-      <div className="flex flex-col pb-3">
+      <div data-testid="agent-chat-stream-body" className="mb-auto flex flex-col pb-3">
         {showAmbient ? <AmbientBar context={context} /> : null}
         {ordered.map((message, position) => (
           <MessageRow

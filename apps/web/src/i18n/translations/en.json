@@ -9105,6 +9105,7 @@
   "2dca723ed7c7dff1": [["name"], " has no thread to message."],
   "dd88aececcd49181": "No environment is connected.",
   "6bea6a3beadb67fd": [["name"], " is not loaded on this device."],
+  "7b371fa78706bbfb": [["name"], " changed provider. Pick the model again."],
   "12ea02b077f55d38": "That question is no longer waiting for an answer.",
   "148bdf408bc16284": "The t3 command is unavailable.",
   "1fd1fd941607f813": "Failed to load the t3 command state.",
@@ -9310,6 +9311,8 @@
   "52aa798b84ea6aed": "Surgical",
   "6d61e874d849dc88": [["minutes"], "m silent"],
   "c33f889d90234042": [["hours"], "h silent"],
+  "9f9eecc2d8875183": "Load external image",
+  "355a7669d2250814": "Review & approve in thread",
   "126002ac44e1a301": "Pointer",
   "d0a75b841b8090d9": ["Blind audit · Round ", ["round"], "/", ["max"]],
   "945f962646821f8b": ["Audit · Round ", ["round"], "/", ["max"]],
@@ -9342,6 +9345,10 @@
   "a522c23cc0fda3ca": "Stops the current turn, then sends.",
   "d8f3b79d0c00079d": "Mention an agent",
   "c374f94670e02629": "Enter to send, Shift+Enter for a new line",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " matches more than one agent. Pick the exact agent from the @ menu."
+  ],
   "e6ab8007382cf43b": ["Routed to ", ["target"]],
   "b6faea6713740d14": ["Open profile of ", ["name"]],
   "921c92f57e23ee1d": [["role"], " · Blind"],

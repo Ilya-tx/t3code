@@ -11,7 +11,14 @@ import {
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "../ui/dialog";
-import { diffLineClass, ExitBadge, keyedStrings } from "./InlineCards";
+import {
+  diffLineClass,
+  ExitBadge,
+  ExternalImagePlaceholder,
+  type ImageSource,
+  keyedStrings,
+  useImageAllowed,
+} from "./InlineCards";
 import { MemberAvatar } from "./MessageRow";
 import type { AgentChatMessage } from "./types";
 
@@ -21,7 +28,8 @@ export interface VisualProof {
   readonly kind: "image" | "diff" | "artifact";
   readonly title: string;
   readonly caption: string | undefined;
-  readonly imageUrl: string | null;
+  /** An external image shows a placeholder until the user loads it. */
+  readonly image: ImageSource | null;
   readonly link: string | null;
   readonly path: string | undefined;
   readonly badge: string | undefined;
@@ -100,6 +108,7 @@ export function ProofLightbox({
 }: ProofLightboxProps) {
   const gt = useGT();
   const proof = proofs[index];
+  const [imageAllowed, allowImage] = useImageAllowed(proof?.image ?? null);
   if (!proof) return null;
   const { message } = proof;
   const hasPrevious = index > 0;
@@ -138,11 +147,18 @@ export function ProofLightbox({
           </header>
 
           <div className="min-h-0 overflow-auto bg-background scrollbar-gutter-both">
-            {proof.imageUrl ? (
+            {proof.image && imageAllowed ? (
               <img
-                src={proof.imageUrl}
+                src={proof.image.url}
                 alt={proof.title}
+                referrerPolicy="no-referrer"
                 className="mx-auto max-h-[65vh] w-full object-contain"
+              />
+            ) : proof.image?.kind === "external" ? (
+              <ExternalImagePlaceholder
+                host={proof.image.host}
+                onLoad={allowImage}
+                className="min-h-48"
               />
             ) : proof.lines.length > 0 ? (
               <ProofLines proof={proof} className="max-h-[65vh] overflow-auto py-2" />
