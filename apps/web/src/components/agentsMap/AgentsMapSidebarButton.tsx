@@ -2,26 +2,27 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { part, plural, useGT } from "gt-react";
 import { NetworkIcon } from "lucide-react";
 
-import { useQuietThreadShells } from "~/state/entities";
+import { useAgentChatBadges } from "~/state/agentChat";
 import { useNavigateToMainApp } from "../sidebar/mainAppLocation";
 import { SidebarMenuButton } from "../ui/sidebar";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { agentStatusOf } from "./agentsMap.logic";
 
-/** Opens the agents map from the sidebar's search row; a green dot says agents are at work. */
+/** Opens the agent chat from the sidebar's search row: a count when agents need you, a green dot while they work. */
 export function AgentsMapSidebarButton() {
   const gt = useGT();
   const navigate = useNavigate();
   const leave = useNavigateToMainApp();
   const open = useLocation({ select: (location) => location.pathname === "/agents" });
-  const running = useQuietThreadShells().filter(
-    (shell) => shell.archivedAt === null && agentStatusOf(shell) === "running",
-  ).length;
+  const { runningCount: running, needsYouCount: needsYou } = useAgentChatBadges();
   const label = gt`Agents map`;
   const tooltip =
-    running === 0
-      ? label
-      : gt`Agents map (${plural({ running }, { one: part`${{ running }} running`, other: part`${{ running }} running` })})`;
+    needsYou > 0
+      ? running > 0
+        ? gt`Agents map (${plural({ needsYou }, { one: part`${{ needsYou }} needs you`, other: part`${{ needsYou }} need you` })}, ${plural({ running }, { one: part`${{ running }} running`, other: part`${{ running }} running` })})`
+        : gt`Agents map (${plural({ needsYou }, { one: part`${{ needsYou }} needs you`, other: part`${{ needsYou }} need you` })})`
+      : running > 0
+        ? gt`Agents map (${plural({ running }, { one: part`${{ running }} running`, other: part`${{ running }} running` })})`
+        : label;
   return (
     <SharedTooltipTrigger
       render={
@@ -38,11 +39,24 @@ export function AgentsMapSidebarButton() {
       label={tooltip}
     >
       <NetworkIcon />
+      {needsYou > 0 ? (
+        <span
+          aria-hidden
+          data-testid="agents-needs-you-badge"
+          className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-3xs leading-none font-semibold text-primary-foreground tabular-nums ring-2 ring-sidebar"
+        >
+          {needsYou > 9 ? "9+" : needsYou}
+        </span>
+      ) : null}
       {running > 0 ? (
         <span
           aria-hidden
           data-testid="agents-running-dot"
-          className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-success ring-2 ring-sidebar"
+          className={
+            needsYou > 0
+              ? "pointer-events-none absolute right-1 bottom-1 size-1.5 rounded-full bg-success ring-2 ring-sidebar"
+              : "pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-success ring-2 ring-sidebar"
+          }
         />
       ) : null}
       <span
