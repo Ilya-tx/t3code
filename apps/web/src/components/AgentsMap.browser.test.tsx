@@ -149,6 +149,39 @@ describe("AgentsMapView", () => {
     expect(onOpen).toHaveBeenCalledWith(PC, "builder");
   });
 
+  it("keeps a held pan and zoom while agents join, until Fit", async () => {
+    const view = (shown: ReadonlyArray<AgentThreadInput>) => (
+      <div style={{ width: 1200, height: 800, display: "flex" }}>
+        <AgentsMapView threads={shown} machines={machines} onOpen={vi.fn()} />
+      </div>
+    );
+    const transform = () =>
+      screen.container.querySelector<HTMLElement>("[data-agents-scene]")?.style.transform;
+    await using screen = await render(view(threads));
+    await expect.poll(transform).toBeTruthy();
+    const fitted = transform();
+    // Tests load no app stylesheet, so the unclipped scene covers the footer: click the button itself.
+    const press = async (name: string) =>
+      (screen.getByRole("button", { name }).element() as HTMLButtonElement).click();
+    await press("Zoom in");
+    await expect.poll(transform).not.toBe(fitted);
+    const zoomed = transform();
+
+    const helper = thread(PC, "helper", "Check the links", {
+      parentThreadId: "lead",
+      status: "running",
+    });
+    await screen.rerender(view([...threads, helper]));
+    await expect.poll(() => card(screen, "Check the links")).not.toBeNull();
+    expect(transform()).toBe(zoomed);
+
+    await press("Fit the map to view");
+    await expect.poll(transform).not.toBe(zoomed);
+    await expect
+      .element(screen.getByRole("button", { name: "Fit the map to view" }))
+      .toBeDisabled();
+  });
+
   it("falls back to all machines when the filtered machine's last thread goes", async () => {
     const BOX = "env-box";
     const three: ReadonlyArray<AgentsMapMachine> = [

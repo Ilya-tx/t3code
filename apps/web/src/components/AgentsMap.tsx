@@ -70,6 +70,13 @@ export interface AgentsMapViewProps {
   readonly threads: ReadonlyArray<AgentThreadInput>;
   readonly machines: ReadonlyArray<AgentsMapMachine>;
   readonly onOpen: (environmentId: string, threadId: string) => void;
+  /** Inside another page's panel, so the toolbar blends into that panel's chrome. */
+  readonly embedded?: boolean | undefined;
+}
+
+export interface AgentThreadRef {
+  readonly environmentId: string;
+  readonly threadId: string;
 }
 
 const MIN_SCALE = 0.2;
@@ -134,23 +141,36 @@ function useAgentMachines(): ReadonlyArray<AgentsMapMachine> {
     .sort((left, right) => Number(left.remote) - Number(right.remote));
 }
 
-/** The org chart wired to live state: clicking an agent opens its thread, on any machine. */
-function AgentsMap() {
+/** Opens an agent's thread, on any machine. */
+export function useOpenAgentThread() {
   const navigate = useNavigate();
+  return ({ environmentId, threadId }: AgentThreadRef) =>
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(
+        scopeThreadRef(EnvironmentId.make(environmentId), ThreadId.make(threadId)),
+      ),
+    });
+}
+
+/** The org chart wired to live state: clicking an agent opens its thread, or `onSelectAgent` when given. */
+export function AgentsMap({
+  embedded = false,
+  onSelectAgent,
+}: {
+  readonly embedded?: boolean | undefined;
+  readonly onSelectAgent?: ((ref: AgentThreadRef) => void) | undefined;
+}) {
+  const openThread = useOpenAgentThread();
   const threads = useAgentThreads();
   const machines = useAgentMachines();
+  const select = onSelectAgent ?? openThread;
   return (
     <AgentsMapView
       threads={threads}
       machines={machines}
-      onOpen={(environmentId, threadId) =>
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(
-            scopeThreadRef(EnvironmentId.make(environmentId), ThreadId.make(threadId)),
-          ),
-        })
-      }
+      embedded={embedded}
+      onOpen={(environmentId, threadId) => select({ environmentId, threadId })}
     />
   );
 }
@@ -184,7 +204,7 @@ export function AgentsMapPage() {
 const ALL_MACHINES = "all";
 
 /** Who started whom, across every machine: a map to pan around, or the same tree as a list. */
-export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps) {
+export function AgentsMapView({ threads, machines, onOpen, embedded = false }: AgentsMapViewProps) {
   const gt = useGT();
   const [mode, setMode] = useState<"map" | "list">("map");
   const [scope, setScope] = useState<AgentScope>("active");
@@ -237,7 +257,12 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/60 bg-background/50 px-3 py-1.5">
+      <div
+        className={cn(
+          "flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/60 px-3 py-1.5",
+          !embedded && "bg-background/50",
+        )}
+      >
         <ToggleGroup
           aria-label={gt`Show agents as`}
           value={[mode]}
@@ -328,7 +353,6 @@ export function AgentsMapView({ threads, machines, onOpen }: AgentsMapViewProps)
           forest={forest}
           shown={shown}
           card={card}
-
           footer={<AgentsSummary agents={members.length} active={activeCount} links={linkCount} />}
         />
       ) : (
@@ -604,31 +628,20 @@ function AgentsCanvas({
   const [canvas, setCanvas] = useState<HTMLDivElement | null>(null);
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const layout = layoutAgentForest(forest, shown, card.collapsed);
-  // A pan or zoom holds while the map keeps its shape; a new shape fits itself again.
-  const shapeKey = [
-    layout.width,
-    layout.height,
-    ...shown.trees,
-    "|",
-    ...shown.standalone,
-    "|",
-    ...card.collapsed,
-  ].join(",");
-  const [held, setHeld] = useState<{ key: string; view: View } | null>(null);
+  // A pan or zoom holds while agents come and go; only Fit, or the canvas remounting
+  // after the map was empty, fits the map again.
+  const [held, setHeld] = useState<View | null>(null);
   const [dragging, setDragging] = useState(false);
   const drag = useRef<{ pointerId: number; x: number; y: number; origin: View } | null>(null);
   const fitted = size === null ? null : fitAgentLayout(layout, size);
-  const view = held?.key === shapeKey ? held.view : fitted;
+  const view = held ?? fitted;
 
   const zoom = (factor: number, anchor?: { x: number; y: number }) => {
     if (view === null || size === null) return;
     const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, view.scale * factor));
     const at = anchor ?? { x: size.width / 2, y: size.height / 2 };
     const ratio = scale / view.scale;
-    setHeld({
-      key: shapeKey,
-      view: { scale, x: at.x - (at.x - view.x) * ratio, y: at.y - (at.y - view.y) * ratio },
-    });
+    setHeld({ scale, x: at.x - (at.x - view.x) * ratio, y: at.y - (at.y - view.y) * ratio });
   };
   const fit = () => setHeld(null);
   const onWheel = useEffectEvent((event: WheelEvent) => {
@@ -667,10 +680,7 @@ function AgentsCanvas({
     const dy = event.clientY - current.y;
     if (!dragging && Math.hypot(dx, dy) < 4) return;
     setDragging(true);
-    setHeld({
-      key: shapeKey,
-      view: { ...current.origin, x: current.origin.x + dx, y: current.origin.y + dy },
-    });
+    setHeld({ ...current.origin, x: current.origin.x + dx, y: current.origin.y + dy });
   };
   const endDrag = (event: PointerEvent<HTMLDivElement>) => {
     if (drag.current?.pointerId !== event.pointerId) return;
@@ -802,7 +812,7 @@ function AgentsCanvas({
               size="icon-xs"
               variant="ghost"
               aria-label={gt`Fit the map to view`}
-              disabled={held?.key !== shapeKey}
+              disabled={held === null}
               onClick={fit}
             >
               <MaximizeIcon />

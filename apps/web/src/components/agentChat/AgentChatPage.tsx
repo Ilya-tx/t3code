@@ -13,6 +13,7 @@ import { SidebarInset } from "../ui/sidebar";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { filterRoomMessages, roomMission } from "./agentChat.logic";
+import { AgentOrgTab } from "./AgentOrgTab";
 import { AgentProfileDrawer } from "./AgentProfileDrawer";
 import { ChannelSidebar } from "./ChannelSidebar";
 import { ChatStream } from "./ChatStream";
@@ -21,6 +22,7 @@ import type { GT } from "./InlineCards";
 import { MentionComposer } from "./MentionComposer";
 import { MemberAvatar, type MessageHandlers } from "./MessageRow";
 import { ThreadDrawer } from "./ThreadDrawer";
+import { VisualProofGallery } from "./VisualProofGallery";
 import type {
   AgentChatMember,
   AgentChatMessage,
@@ -53,6 +55,9 @@ export interface AgentChatPageProps {
   readonly visuals?: ((context: AgentChatSlotContext) => ReactNode) | undefined;
   readonly org?: ((context: AgentChatSlotContext) => ReactNode) | undefined;
 }
+
+const defaultVisuals = (context: AgentChatSlotContext) => <VisualProofGallery context={context} />;
+const defaultOrg = (context: AgentChatSlotContext) => <AgentOrgTab context={context} />;
 
 type Panel =
   | { readonly kind: "profile"; readonly memberId: string }
@@ -127,25 +132,8 @@ function findMember(members: ReadonlyArray<AgentChatMember>, handle: string) {
   );
 }
 
-function TabPlaceholder({
-  testId,
-  children,
-}: {
-  readonly testId: string;
-  readonly children: ReactNode;
-}) {
-  return (
-    <div
-      data-testid={testId}
-      className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-sm text-muted-foreground"
-    >
-      {children}
-    </div>
-  );
-}
-
 /** `/agents`: one group chat across every project, thread, and machine. */
-export function AgentChatPage({ visuals, org }: AgentChatPageProps) {
+export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: AgentChatPageProps) {
   const gt = useGT();
   const snapshot = useAgentChatSnapshot();
   const actions = useAgentChatActions();
@@ -457,24 +445,13 @@ export function AgentChatPage({ visuals, org }: AgentChatPageProps) {
                   initialText={draft.text}
                 />
               </>
-            ) : tab === "visuals" ? (
-              visuals ? (
-                <div data-testid="agent-chat-visuals-slot" className="flex min-h-0 flex-1 flex-col">
-                  {visuals(slotContext)}
-                </div>
-              ) : (
-                <TabPlaceholder testId="agent-chat-visuals-slot">
-                  {gt`Screenshots, diffs, and artifacts agents post show up here.`}
-                </TabPlaceholder>
-              )
-            ) : org ? (
-              <div data-testid="agent-chat-org-slot" className="flex min-h-0 flex-1 flex-col">
-                {org(slotContext)}
-              </div>
             ) : (
-              <TabPlaceholder testId="agent-chat-org-slot">
-                {gt`The org chart of every agent shows up here.`}
-              </TabPlaceholder>
+              <div
+                data-testid={tab === "visuals" ? "agent-chat-visuals-slot" : "agent-chat-org-slot"}
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                {tab === "visuals" ? visuals(slotContext) : org(slotContext)}
+              </div>
             )}
           </main>
           {profileMember ? (

@@ -1,0 +1,422 @@
+import "~/index.css";
+
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { render } from "../../../test/render";
+import { SidebarProvider } from "../ui/sidebar";
+import { AgentChatPage } from "./AgentChatPage";
+import type {
+  AgentChatActions,
+  AgentChatMember,
+  AgentChatMessage,
+  AgentChatRoom,
+  AgentChatSnapshot,
+} from "./types";
+
+const ENV_A = EnvironmentId.make("env-laptop");
+const ENV_B = EnvironmentId.make("env-buildbox");
+
+function member(
+  id: string,
+  name: string,
+  tier: AgentChatMember["tier"],
+  overrides: Partial<AgentChatMember> = {},
+): AgentChatMember {
+  return {
+    id,
+    key: id,
+    name,
+    initials: name
+      .split(" ")
+      .map((word) => word[0])
+      .join("")
+      .slice(0, 2),
+    tier,
+    roleLabel: tier,
+    model: "Sonnet 5.5",
+    hostLabel: "laptop",
+    environmentId: ENV_A,
+    threadId: ThreadId.make(`thread-${id}`),
+    projectSlug: "api-service",
+    status: "running",
+    needsAttention: false,
+    isContractor: false,
+    isRemote: false,
+    lastSyncAgoSec: 12,
+    locks: [],
+    ...overrides,
+  };
+}
+
+const MEMBERS = [
+  member("orchestrator", "Release Orchestrator", "chief-orch", { roleLabel: "Orchestrator" }),
+  member("docs-lead", "Docs Lead", "senior-lead", {
+    roleLabel: "Lead",
+    status: "waiting",
+    needsAttention: true,
+    pendingApprovalId: "approval-1",
+    pendingApprovalSummary: "Run the release script",
+  }),
+  member("builder", "Builder One", "helper", {
+    roleLabel: "Helper",
+    hostLabel: "buildbox",
+    environmentId: ENV_B,
+    isRemote: true,
+    currentGoal: "Write the changelog",
+  }),
+  member("spec-reader", "Spec Reader", "reader", { roleLabel: "Reader", status: "done" }),
+  member("auditor", "Blind Auditor", "contractor", {
+    roleLabel: "Contractor",
+    isContractor: true,
+    model: "Judge 6.2",
+  }),
+  member("solo-fixer", "Solo Fixer", "solo", { roleLabel: "Solo", projectSlug: "web-app" }),
+];
+const byId = new Map(MEMBERS.map((entry) => [entry.id, entry]));
+
+const API_ROOM_MEMBERS = ["orchestrator", "docs-lead", "builder", "spec-reader", "auditor"];
+
+const ROOMS: ReadonlyArray<AgentChatRoom> = [
+  room(
+    "live",
+    "live",
+    "Every agent on every connected machine",
+    MEMBERS.map((entry) => entry.id),
+  ),
+  { ...room("needs-you", "needs-you", "Waiting on you", ["docs-lead"]), urgentCount: 1 },
+  room("project:api-service", "api-service", "3 active", API_ROOM_MEMBERS, "project"),
+  {
+    ...room("swarm:api-service/release", "release", "Release swarm", ["docs-lead", "builder"]),
+    kind: "swarm",
+    parentRoomId: "project:api-service",
+    isNested: true,
+  },
+  room("project:web-app", "web-app", "1 active", ["solo-fixer"], "project"),
+];
+
+function room(
+  id: string,
+  label: string,
+  subtitle: string,
+  memberIds: ReadonlyArray<string>,
+  kind: AgentChatRoom["kind"] = id === "live" ? "live" : "needs-you",
+): AgentChatRoom {
+  return {
+    id,
+    kind,
+    label,
+    subtitle,
+    unreadCount: 0,
+    urgentCount: 0,
+    activeCount: memberIds.length,
+    memberIds,
+  };
+}
+
+let minute = 0;
+function message(
+  id: string,
+  senderId: string,
+  roomIds: ReadonlyArray<string>,
+  body: string,
+  overrides: Partial<AgentChatMessage> = {},
+): AgentChatMessage {
+  const sender = byId.get(senderId)!;
+  minute += 1;
+  return {
+    id,
+    ts: new Date(Date.UTC(2026, 0, 1, 9, minute)).toISOString(),
+    timeLabel: `09:${String(minute).padStart(2, "0")}`,
+    roomIds,
+    projectSlug: sender.projectSlug,
+    mission: "release",
+    senderId,
+    senderName: sender.name,
+    senderInitials: sender.initials,
+    senderTier: sender.tier,
+    senderRoleLabel: sender.roleLabel,
+    hostLabel: sender.hostLabel,
+    isSelf: false,
+    isContractor: sender.isContractor,
+    isRoutineHeartbeat: false,
+    kind: "status",
+    body,
+    replyCount: 0,
+    environmentId: sender.environmentId,
+    threadId: sender.threadId,
+    ...overrides,
+  };
+}
+
+const PIXEL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+const API = ["live", "project:api-service"];
+
+const MESSAGES = [
+  message("m-kickoff", "orchestrator", API, "Kickoff: ship the release by tonight."),
+  message("m-approval", "docs-lead", ["live", "needs-you", "project:api-service"], "", {
+    kind: "approval-request",
+    approvalAction: {
+      environmentId: ENV_A,
+      threadId: ThreadId.make("thread-docs-lead"),
+      requestId: "approval-1",
+      kind: "approval",
+      summary: "Run the release script",
+    },
+  }),
+  message("m-shot", "builder", API, "Settings page at phone width.", {
+    kind: "status",
+    media: {
+      kind: "image",
+      title: "Settings at 390px",
+      caption: "No clipped labels.",
+      url: PIXEL,
+      badge: "0 OVERFLOW",
+    },
+  }),
+  message("m-diff", "builder", API, "Changelog diff.", {
+    kind: "verifier",
+    verifier: { command: "vp test run", exitCode: 0 },
+    media: {
+      kind: "diff",
+      title: "CHANGELOG.md",
+      diffPreview: ["@@ -1,2 +1,3 @@", "+## 1.2.0", "-## Unreleased"],
+    },
+  }),
+  message("m-pointer", "spec-reader", API, "Spec digest.", {
+    kind: "pointer",
+    pointer: {
+      title: "Release spec digest",
+      summaryLines: ["3 breaking changes", "2 migrations"],
+      path: "docs/release.md",
+    },
+  }),
+  message("m-unsafe", "auditor", API, "Audit screenshot.", {
+    kind: "status",
+    media: { kind: "image", title: "Unsafe link", url: "javascript:alert(1)" },
+  }),
+  message("m-solo", "solo-fixer", ["live", "project:web-app"], "Fixed the flaky login test."),
+];
+
+const SNAPSHOT: AgentChatSnapshot = {
+  rooms: ROOMS,
+  members: byId,
+  messages: MESSAGES,
+  context: {
+    phase: "build",
+    scaleMode: "balanced",
+    activeCount: 4,
+    projectCount: 2,
+    locks: [{ path: "src/api/routes.ts", ownerId: "builder", ownerName: "Builder One" }],
+    silentMembers: [],
+    capAlerts: [],
+    foldedHeartbeats: [],
+    retiredHandoffs: [],
+  },
+  hostCount: 2,
+  connectedHosts: ["laptop", "buildbox"],
+  needsYouCount: 1,
+  activeAgentCount: 4,
+  boardConnected: true,
+};
+
+const actions = vi.hoisted(() => ({
+  sendRoomMessage: vi.fn(async () => ({ routedTo: "Builder One" })),
+  steerAgent: vi.fn(async () => {}),
+  interruptAgent: vi.fn(async () => {}),
+  stopAgentSession: vi.fn(async () => {}),
+  changeAgentModel: vi.fn(async () => {}),
+  respondToApproval: vi.fn(async () => {}),
+  respondToUserInput: vi.fn(async () => {}),
+  postBoardAction: vi.fn(async () => {}),
+}));
+const snapshotRef = vi.hoisted(() => ({ current: null as AgentChatSnapshot | null }));
+
+vi.mock("~/state/agentChat", () => ({
+  useAgentChatSnapshot: () => snapshotRef.current,
+  useAgentChatActions: (): AgentChatActions => actions,
+  useAgentChatBadges: () => ({ runningCount: 0, needsYouCount: 0 }),
+}));
+vi.mock("~/state/environments", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/state/environments")>()),
+  useEnvironments: () => ({ environments: [] }),
+  usePrimaryEnvironmentId: () => null,
+  useEnvironmentProviders: () => new Map(),
+  useEnvironmentMachines: () => new Map(),
+}));
+
+async function renderChat({ width = 1280, height = 900 } = {}) {
+  await page.viewport(width, height);
+  snapshotRef.current = SNAPSHOT;
+  for (const action of Object.values(actions)) action.mockClear();
+  return render(
+    <SidebarProvider>
+      <AgentChatPage />
+    </SidebarProvider>,
+    { router: "/agents" },
+  );
+}
+
+const heading = () => page.getByRole("heading", { level: 1 });
+const drawer = () => page.getByTestId("agent-chat-profile-drawer");
+
+describe("AgentChatPage", () => {
+  it("opens on #live with the needs-you count and switches project rooms", async () => {
+    await using screen = await renderChat();
+    await expect.element(heading()).toHaveTextContent("live");
+    const rooms = screen.getByRole("navigation", { name: "Agent rooms" });
+    await expect
+      .element(rooms.getByRole("button", { name: /needs-you/ }))
+      .toHaveTextContent("needs-you1");
+    await expect.element(screen.getByText("Kickoff: ship the release by tonight.")).toBeVisible();
+
+    await userEvent.click(rooms.getByRole("button", { name: "web-app" }));
+    await expect.element(heading()).toHaveTextContent("web-app");
+    await expect.element(screen.getByText("Fixed the flaky login test.")).toBeVisible();
+    await expect
+      .element(screen.getByText("Kickoff: ship the release by tonight."))
+      .not.toBeInTheDocument();
+
+    await userEvent.click(rooms.getByRole("button", { name: "api-service" }));
+    await expect.element(heading()).toHaveTextContent("api-service");
+    await expect.element(screen.getByText("Fixed the flaky login test.")).not.toBeInTheDocument();
+  });
+
+  it("folds the mission context into a Details strip", async () => {
+    await using screen = await renderChat();
+    const details = screen.getByRole("button", { name: "Details" });
+    await expect.element(details).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("File locks")).not.toBeInTheDocument();
+    await userEvent.click(details);
+    await expect.element(details).toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByText("File locks")).toBeVisible();
+    await expect.element(screen.getByText("src/api/routes.ts")).toBeVisible();
+    await userEvent.click(details);
+    await expect.element(screen.getByText("File locks")).not.toBeInTheDocument();
+  });
+
+  it("approves inline, then opens a profile from an avatar and steers the agent", async () => {
+    await using screen = await renderChat();
+    const stream = screen.getByRole("main", { name: "#live" });
+    await userEvent.click(stream.getByRole("button", { name: "Approve" }));
+    await expect.poll(() => actions.respondToApproval.mock.calls.length).toBe(1);
+    expect(actions.respondToApproval).toHaveBeenCalledWith({
+      environmentId: ENV_A,
+      threadId: "thread-docs-lead",
+      requestId: "approval-1",
+      decision: "accept",
+    });
+    await expect.element(stream.getByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+
+    await userEvent.click(
+      stream.getByRole("button", { name: "Open profile of Docs Lead" }).first(),
+    );
+    await expect.element(drawer()).toBeVisible();
+    await userEvent.fill(drawer().getByRole("textbox", { name: "Steer Docs Lead" }), "Wait for CI");
+    await userEvent.click(drawer().getByRole("button", { name: "Send", exact: true }));
+    await expect.poll(() => actions.steerAgent.mock.calls.length).toBe(1);
+    expect(actions.steerAgent).toHaveBeenCalledWith(byId.get("docs-lead"), "Wait for CI", "steer");
+  });
+
+  it("autocompletes an @mention and sends it to the room", async () => {
+    await using screen = await renderChat();
+    const composer = screen.getByRole("combobox", { name: /Message #live/ });
+    await userEvent.click(composer);
+    await userEvent.keyboard("@bui");
+    const options = screen.getByRole("listbox", { name: "Agents to mention" });
+    await expect.element(options.getByRole("option", { name: /Builder One/ })).toBeVisible();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(composer).toHaveValue("@builder ");
+    await userEvent.keyboard("please tag the release{Enter}");
+    await expect.poll(() => actions.sendRoomMessage.mock.calls.length).toBe(1);
+    expect(actions.sendRoomMessage).toHaveBeenCalledWith({
+      roomId: "live",
+      text: "@builder please tag the release",
+      mode: "steer",
+      mentionMemberIds: ["builder"],
+      targetMember: null,
+    });
+    await expect.element(screen.getByText("Routed to Builder One", { exact: false })).toBeVisible();
+  });
+
+  it("shows visual proof as a gallery with a keyboard lightbox", async () => {
+    await using screen = await renderChat();
+    await userEvent.click(screen.getByRole("button", { name: "Visuals", exact: true }));
+    const gallery = screen.getByRole("list", { name: "Visual proof" });
+    await expect.element(gallery).toBeVisible();
+    expect(gallery.element().querySelectorAll("[data-testid=visual-proof]")).toHaveLength(4);
+    await expect.element(gallery.getByText("0 OVERFLOW")).toBeVisible();
+    await expect.element(gallery.getByText("EXIT 0")).toBeVisible();
+    await expect.element(gallery.getByText("+## 1.2.0")).toBeVisible();
+    const images = [...gallery.element().querySelectorAll("img")].map((img) => img.src);
+    expect(images).toEqual([PIXEL]);
+
+    await userEvent.click(gallery.getByRole("button", { name: "Open proof: Settings at 390px" }));
+    const lightbox = page.getByTestId("proof-lightbox");
+    await expect.element(lightbox).toBeVisible();
+    await expect.element(lightbox.getByText("1 of 4")).toBeVisible();
+    await expect.element(lightbox.getByText("No clipped labels.")).toBeVisible();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(lightbox.getByText("2 of 4")).toBeVisible();
+    await expect.element(lightbox.getByRole("heading", { name: "CHANGELOG.md" })).toBeVisible();
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect.element(lightbox.getByText("1 of 4")).toBeVisible();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(lightbox).not.toBeInTheDocument();
+
+    await userEvent.click(gallery.getByRole("button", { name: "Open proof: Release spec digest" }));
+    await userEvent.click(lightbox.getByRole("button", { name: "Open profile" }));
+    await expect.element(lightbox).not.toBeInTheDocument();
+    await expect.element(drawer()).toBeVisible();
+    await expect.element(drawer().getByText("Spec Reader")).toBeVisible();
+  });
+
+  it("shows an empty gallery for a room with no visual proof", async () => {
+    await using screen = await renderChat();
+    await userEvent.click(
+      screen.getByRole("navigation", { name: "Agent rooms" }).getByRole("button", {
+        name: "web-app",
+      }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Visuals", exact: true }));
+    await expect.element(screen.getByTestId("visual-proof-empty")).toBeVisible();
+  });
+
+  it("groups the org into tiers and opens a profile without leaving the page", async () => {
+    await using screen = await renderChat();
+    await userEvent.click(screen.getByRole("button", { name: "Org", exact: true }));
+    const groups = [...screen.container.querySelectorAll("[data-org-group]")].map((section) =>
+      section.getAttribute("data-org-group"),
+    );
+    expect(groups).toEqual(["orchestrators", "leads", "helpers", "contractors", "solo"]);
+    expect(screen.container.querySelectorAll("[data-testid=org-card]")).toHaveLength(6);
+    const contractors = screen.getByRole("region", { name: "External blind contractors" });
+    await userEvent.click(contractors.getByRole("button", { name: /^Blind Auditor,/ }));
+    await expect.element(drawer()).toBeVisible();
+    await expect.element(drawer().getByText("Contractor · Blind")).toBeVisible();
+    expect(screen.router?.state.location.pathname).toBe("/agents");
+  });
+
+  it("fits a phone: rooms open as a drawer and nothing scrolls sideways", async () => {
+    await using screen = await renderChat({ width: 390, height: 844 });
+    const openRooms = screen.getByRole("button", { name: "Open rooms" });
+    await expect.element(openRooms).toBeVisible();
+    await expect.element(openRooms).toHaveAttribute("aria-expanded", "false");
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+
+    await userEvent.click(openRooms);
+    await expect.element(openRooms).toHaveAttribute("aria-expanded", "true");
+    const rooms = screen.getByRole("navigation", { name: "Agent rooms" });
+    await expect.element(rooms.getByRole("button", { name: "Close rooms" })).toBeVisible();
+    await userEvent.click(rooms.getByRole("button", { name: "web-app" }));
+    await expect.element(openRooms).toHaveAttribute("aria-expanded", "false");
+    await expect.element(heading()).toHaveTextContent("web-app");
+
+    for (const tab of ["Visuals", "Org", "Chat"]) {
+      await userEvent.click(screen.getByRole("button", { name: tab, exact: true }));
+      expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+    }
+  });
+});

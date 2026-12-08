@@ -108,9 +108,10 @@ export function safeWebUrl(url: string | undefined): string | null {
   return /^https?:\/\//iu.test(url) ? url : null;
 }
 
-function safeImageUrl(url: string | undefined): string | null {
+/** Web, same-origin, or inline raster images only; `//host` and other schemes never render. */
+export function safeImageUrl(url: string | undefined): string | null {
   if (!url) return null;
-  return /^(?:https?:\/\/|data:image\/(?:png|jpe?g|gif|webp);)/iu.test(url) ? url : null;
+  return /^(?:https?:\/\/|\/(?!\/)|data:image\/(?:png|jpe?g|gif|webp);)/iu.test(url) ? url : null;
 }
 
 const CARD = "rounded-md border border-border/70 px-3 py-2.5";
@@ -551,7 +552,7 @@ export function BestOfTwoCard({
   );
 }
 
-function diffLineClass(line: string) {
+export function diffLineClass(line: string) {
   if (line.startsWith("+") && !line.startsWith("+++"))
     return "bg-success/8 text-success-foreground";
   if (line.startsWith("-") && !line.startsWith("---")) return "bg-destructive/8 text-destructive";
