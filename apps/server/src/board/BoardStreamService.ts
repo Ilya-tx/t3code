@@ -1,0 +1,914 @@
+// @effect-diagnostics nodeBuiltinImport:off - Low-level fs.watch, realpathSync, O_APPEND fsync, and optional nvidia-smi probe require Node builtins directly.
+import {
+  type AgentOrgTier,
+  type BoardAuditMeta,
+  type BoardBestOfTwoMeta,
+  type BoardBreakerMeta,
+  type BoardEntry,
+  type BoardEntryKind,
+  type BoardHandoffMeta,
+  type BoardHostTelemetry,
+  type BoardMediaMeta,
+  type BoardPointerMeta,
+  type BoardPostRequest,
+  type BoardPostResponse,
+  type BoardRegisterSourceRequest,
+  type BoardRegisterSourceResponse,
+  type BoardRegisteredSource,
+  type BoardSnapshotResponse,
+  type BoardStreamEvent,
+  type BoardVerifierMeta,
+  type EnvironmentId,
+  BoardAuditMeta as BoardAuditMetaSchema,
+  BoardBestOfTwoMeta as BoardBestOfTwoMetaSchema,
+  BoardBreakerMeta as BoardBreakerMetaSchema,
+  BoardHandoffMeta as BoardHandoffMetaSchema,
+  BoardMediaMeta as BoardMediaMetaSchema,
+  BoardPointerMeta as BoardPointerMetaSchema,
+  BoardVerifierMeta as BoardVerifierMetaSchema,
+} from "@t3tools/contracts";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+
+const MAX_CACHED_ENTRIES = 500;
+const MAX_LINE_BYTES = 64 * 1024;
+const MAX_HANDOFF_BYTES = 256 * 1024;
+const POLL_INTERVAL_MS = 1_500;
+const GPU_CACHE_TTL_MS = 10_000;
+
+const VALID_KINDS: ReadonlySet<BoardEntryKind> = new Set([
+  "status",
+  "pointer",
+  "verifier",
+  "audit",
+  "blocker",
+  "approval",
+  "breaker",
+  "best-of-2",
+  "handoff",
+  "done",
+  "chat",
+  "heartbeat",
+]);
+
+const VALID_TIERS: ReadonlySet<AgentOrgTier> = new Set([
+  "chief-orch",
+  "sub-orch",
+  "senior-lead",
+  "helper",
+  "reader",
+  "contractor",
+  "solo",
+]);
+
+const decodePointer = Schema.decodeUnknownOption(BoardPointerMetaSchema);
+const decodeVerifier = Schema.decodeUnknownOption(BoardVerifierMetaSchema);
+const decodeAudit = Schema.decodeUnknownOption(BoardAuditMetaSchema);
+const decodeBreaker = Schema.decodeUnknownOption(BoardBreakerMetaSchema);
+const decodeBestOfTwo = Schema.decodeUnknownOption(BoardBestOfTwoMetaSchema);
+const decodeHandoff = Schema.decodeUnknownOption(BoardHandoffMetaSchema);
+const decodeMedia = Schema.decodeUnknownOption(BoardMediaMetaSchema);
+const encodeJsonLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+export class BoardPathValidationError extends Schema.TaggedError<BoardPathValidationError>()(
+  "BoardPathValidationError",
+  { message: Schema.String },
+) {}
+
+const isBoardPathValidationError = Schema.is(BoardPathValidationError);
+
+export class BoardOperationError extends Schema.TaggedError<BoardOperationError>()(
+  "BoardOperationError",
+  { message: Schema.String },
+) {}
+
+export interface BoardSnapshotOptions {
+  readonly mission?: string | undefined;
+  readonly kind?: BoardEntryKind | undefined;
+  readonly limit?: number | undefined;
+  readonly sinceCursor?: number | undefined;
+}
+
+export interface BoardStreamServiceOptions {
+  readonly primaryBoardPath: string;
+  readonly allowedRoots: ReadonlyArray<string>;
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly pollIntervalMs?: number | undefined;
+  readonly enableGpuProbe?: boolean | undefined;
+}
+
+export class BoardStreamService extends Context.Service<
+  BoardStreamService,
+  {
+    readonly snapshot: (
+      options?: BoardSnapshotOptions,
+    ) => Effect.Effect<BoardSnapshotResponse, BoardOperationError>;
+    readonly post: (
+      input: BoardPostRequest,
+    ) => Effect.Effect<BoardPostResponse, BoardPathValidationError | BoardOperationError>;
+    readonly registerSource: (
+      input: BoardRegisterSourceRequest,
+    ) => Effect.Effect<BoardRegisterSourceResponse, BoardPathValidationError | BoardOperationError>;
+    readonly subscribe: (
+      sinceCursor?: number,
+    ) => Effect.Effect<Stream.Stream<BoardStreamEvent>, BoardOperationError>;
+    readonly telemetry: Effect.Effect<BoardHostTelemetry>;
+  }
+>()("t3/board/BoardStreamService") {}
+
+interface WatchedSource {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "board" | "warroom" | "handoff";
+  readonly path: string;
+  readonly mission?: string | undefined;
+  byteOffset: number;
+  updatedAt: string | null;
+  watcher: NodeFS.FSWatcher | null;
+}
+
+function isWithinRoot(candidatePath: string, rootPath: string): boolean {
+  const rel = NodePath.relative(rootPath, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !NodePath.isAbsolute(rel));
+}
+
+function resolveNearestExistingRealpath(targetPath: string): string {
+  const missingSegments: string[] = [];
+  let cursor = targetPath;
+  while (!NodeFS.existsSync(cursor)) {
+    const parent = NodePath.dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(NodePath.basename(cursor));
+    cursor = parent;
+  }
+  const baseReal = NodeFS.existsSync(cursor) ? NodeFS.realpathSync(cursor) : cursor;
+  return missingSegments.length === 0 ? baseReal : NodePath.join(baseReal, ...missingSegments);
+}
+
+/**
+ * Validates that a registered board/warroom/handoff path is absolute, contains no null bytes
+ * or traversal segments, uses an expected filename/extension, and resolves strictly within
+ * one of the configured allowed root directories (blocking symlink escapes).
+ */
+export function validateBoardSourcePath(
+  rawPath: string,
+  kind: "board" | "warroom" | "handoff",
+  allowedRoots: ReadonlyArray<string>,
+): string {
+  if (!rawPath || rawPath.includes("\0")) {
+    throw new BoardPathValidationError({ message: "Source path is empty or contains null bytes." });
+  }
+  if (!NodePath.isAbsolute(rawPath)) {
+    throw new BoardPathValidationError({ message: "Source path must be an absolute path." });
+  }
+  const segments = rawPath.split(/[\\/]+/);
+  if (segments.some((segment) => segment === "..")) {
+    throw new BoardPathValidationError({
+      message: "Source path must not contain parent traversal segments.",
+    });
+  }
+
+  const lowerName = NodePath.basename(rawPath).toLowerCase();
+  if (kind === "handoff") {
+    if (!lowerName.endsWith(".json")) {
+      throw new BoardPathValidationError({ message: "Handoff source must be a .json file." });
+    }
+  } else if (!lowerName.endsWith(".jsonl")) {
+    throw new BoardPathValidationError({
+      message: "Board or warroom source must be a .jsonl file.",
+    });
+  }
+
+  const normalized = NodePath.resolve(rawPath);
+  const resolved = resolveNearestExistingRealpath(normalized);
+
+  const normalizedRoots = allowedRoots
+    .filter((root) => root.length > 0)
+    .map((root) => {
+      const abs = NodePath.resolve(root);
+      return NodeFS.existsSync(abs) ? NodeFS.realpathSync(abs) : abs;
+    });
+
+  const allowed = normalizedRoots.some((root) => isWithinRoot(resolved, root));
+  if (!allowed) {
+    throw new BoardPathValidationError({
+      message: "Source path resolves outside allowed workspace directories.",
+    });
+  }
+
+  if (NodeFS.existsSync(resolved)) {
+    const stat = NodeFS.lstatSync(resolved);
+    if (stat.isDirectory()) {
+      throw new BoardPathValidationError({
+        message: "Source path must point to a file, not a directory.",
+      });
+    }
+    if (stat.isSymbolicLink()) {
+      const realTarget = NodeFS.realpathSync(resolved);
+      if (!normalizedRoots.some((root) => isWithinRoot(realTarget, root))) {
+        throw new BoardPathValidationError({
+          message: "Symlink target resolves outside allowed workspace directories.",
+        });
+      }
+      return realTarget;
+    }
+  }
+
+  return resolved;
+}
+
+function normalizeKind(raw: unknown): BoardEntryKind {
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (VALID_KINDS.has(lower as BoardEntryKind)) return lower as BoardEntryKind;
+    if (lower === "alert" || lower === "error" || lower === "blocked") return "blocker";
+    if (lower === "info" || lower === "update" || lower === "progress") return "status";
+    if (lower === "decision") return "approval";
+  }
+  return "status";
+}
+
+function normalizeTier(raw: unknown): AgentOrgTier | undefined {
+  if (typeof raw !== "string") return undefined;
+  const lower = raw.trim().toLowerCase();
+  return VALID_TIERS.has(lower as AgentOrgTier) ? (lower as AgentOrgTier) : undefined;
+}
+
+function safeString(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function makeDeterministicEntryId(sourceId: string, byteOffset: number, line: string): string {
+  const hash = NodeCrypto.createHash("sha256")
+    .update(`${sourceId}:${byteOffset}:${line}`)
+    .digest("hex")
+    .slice(0, 12);
+  return `${sourceId}:${byteOffset}:${hash}`;
+}
+
+function parseJsonlLine(
+  line: string,
+  source: WatchedSource,
+  byteOffset: number,
+  fallbackIso: string,
+  environmentId?: EnvironmentId,
+): BoardEntry | null {
+  if (!line.trim() || Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) return null;
+  const decoded = decodeJsonLine(line);
+  if (decoded._tag === "None") return null;
+  const parsed = decoded.value;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+
+  const msg = safeString(obj.msg ?? obj.message ?? obj.body, 16_000);
+  if (!msg) return null;
+
+  const ts = safeString(obj.ts ?? obj.timestamp, 64) ?? fallbackIso;
+  const host = safeString(obj.host, 120) ?? NodeOS.hostname().split(".")[0] ?? "local";
+  const mission = safeString(obj.mission, 120) ?? source.mission ?? "general";
+  const from = safeString(obj.from ?? obj.sender ?? obj.author, 120) ?? "agent";
+  const kind = normalizeKind(obj.kind);
+
+  const id = safeString(obj.id, 160) ?? makeDeterministicEntryId(source.id, byteOffset, line);
+  const projectSlug = safeString(obj.projectSlug ?? obj.project, 120);
+  const room = safeString(obj.room, 120);
+  const tier = normalizeTier(obj.tier);
+  const model = safeString(obj.model, 120);
+  const threadId = safeString(obj.threadId, 160);
+  const replyTo = safeString(obj.replyTo, 160);
+
+  const locks = Array.isArray(obj.locks)
+    ? obj.locks
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .slice(0, 24)
+        .map((item) => item.trim().slice(0, 260))
+    : undefined;
+
+  const pointerOpt = obj.pointer !== undefined ? decodePointer(obj.pointer) : undefined;
+  const verifierOpt = obj.verifier !== undefined ? decodeVerifier(obj.verifier) : undefined;
+  const auditOpt = obj.audit !== undefined ? decodeAudit(obj.audit) : undefined;
+  const breakerOpt = obj.breaker !== undefined ? decodeBreaker(obj.breaker) : undefined;
+  const bestOfTwoOpt = obj.bestOfTwo !== undefined ? decodeBestOfTwo(obj.bestOfTwo) : undefined;
+  const handoffOpt = obj.handoff !== undefined ? decodeHandoff(obj.handoff) : undefined;
+  const mediaOpt = obj.media !== undefined ? decodeMedia(obj.media) : undefined;
+
+  return {
+    id,
+    ts,
+    host,
+    mission,
+    from,
+    kind,
+    msg,
+    sourceLabel: source.label,
+    byteOffset,
+    ...(projectSlug !== undefined ? { projectSlug } : {}),
+    ...(room !== undefined ? { room } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(threadId !== undefined ? { threadId } : {}),
+    ...(environmentId !== undefined ? { environmentId } : {}),
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    ...(locks !== undefined && locks.length > 0 ? { locks } : {}),
+    ...(pointerOpt && pointerOpt._tag === "Some"
+      ? { pointer: pointerOpt.value as BoardPointerMeta }
+      : {}),
+    ...(verifierOpt && verifierOpt._tag === "Some"
+      ? { verifier: verifierOpt.value as BoardVerifierMeta }
+      : {}),
+    ...(auditOpt && auditOpt._tag === "Some" ? { audit: auditOpt.value as BoardAuditMeta } : {}),
+    ...(breakerOpt && breakerOpt._tag === "Some"
+      ? { breaker: breakerOpt.value as BoardBreakerMeta }
+      : {}),
+    ...(bestOfTwoOpt && bestOfTwoOpt._tag === "Some"
+      ? { bestOfTwo: bestOfTwoOpt.value as BoardBestOfTwoMeta }
+      : {}),
+    ...(handoffOpt && handoffOpt._tag === "Some"
+      ? { handoff: handoffOpt.value as BoardHandoffMeta }
+      : {}),
+    ...(mediaOpt && mediaOpt._tag === "Some" ? { media: mediaOpt.value as BoardMediaMeta } : {}),
+  };
+}
+
+function parseHandoffFile(source: WatchedSource): BoardHandoffMeta | null {
+  if (!NodeFS.existsSync(source.path)) return null;
+  const stat = NodeFS.statSync(source.path);
+  if (stat.size === 0 || stat.size > MAX_HANDOFF_BYTES) return null;
+  const raw = NodeFS.readFileSync(source.path, "utf8");
+  const decoded = decodeJsonLine(raw);
+  if (decoded._tag === "None") return null;
+  const parsed = decoded.value;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const retiredAgent =
+    safeString(obj.retiredAgent ?? obj.agent ?? obj.from ?? obj.role, 120) ?? source.label;
+  const contextUsedK =
+    typeof obj.contextUsedK === "number" &&
+    Number.isFinite(obj.contextUsedK) &&
+    obj.contextUsedK >= 0
+      ? Math.round(obj.contextUsedK)
+      : undefined;
+  const contextLimitK =
+    typeof obj.contextLimitK === "number" &&
+    Number.isFinite(obj.contextLimitK) &&
+    obj.contextLimitK >= 0
+      ? Math.round(obj.contextLimitK)
+      : undefined;
+  const nextOwner = safeString(obj.nextOwner ?? obj.next ?? obj.owner, 120);
+  const summary = safeString(obj.summary ?? obj.status ?? obj.note, 600);
+  const ts = safeString(obj.ts ?? obj.updatedAt, 64) ?? stat.mtime.toISOString();
+  return {
+    retiredAgent,
+    handoffPath: source.label,
+    ...(contextUsedK !== undefined ? { contextUsedK } : {}),
+    ...(contextLimitK !== undefined ? { contextLimitK } : {}),
+    ...(nextOwner !== undefined ? { nextOwner } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    ts,
+  };
+}
+
+export function resolveDefaultBoardPath(stateDir: string): string {
+  const fromEnv = process.env.T3_BOARD_PATH?.trim();
+  if (fromEnv) return NodePath.resolve(fromEnv);
+  const developerBoard = NodePath.join(
+    NodeOS.homedir(),
+    "Developer",
+    "system",
+    "board",
+    "board.jsonl",
+  );
+  if (NodeFS.existsSync(developerBoard) || NodeFS.existsSync(NodePath.dirname(developerBoard))) {
+    return developerBoard;
+  }
+  return NodePath.join(stateDir, "board", "board.jsonl");
+}
+
+export function resolveDefaultAllowedRoots(
+  stateDir: string,
+  primaryBoardPath: string,
+): ReadonlyArray<string> {
+  const roots = new Set<string>([
+    NodePath.resolve(stateDir),
+    NodePath.dirname(NodePath.resolve(primaryBoardPath)),
+  ]);
+  const devDir = NodePath.join(NodeOS.homedir(), "Developer");
+  if (NodeFS.existsSync(devDir)) {
+    roots.add(NodePath.resolve(devDir));
+  }
+  const extraRoots = process.env.T3_BOARD_ALLOWED_ROOTS?.split(NodePath.delimiter) ?? [];
+  for (const root of extraRoots) {
+    const trimmed = root.trim();
+    if (trimmed) roots.add(NodePath.resolve(trimmed));
+  }
+  return [...roots];
+}
+
+export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(function* (
+  options: BoardStreamServiceOptions,
+) {
+  const services = yield* Effect.context<never>();
+  const runFork = Effect.runForkWith(services);
+  const pubsub = yield* PubSub.unbounded<BoardStreamEvent>();
+  const sources = new Map<string, WatchedSource>();
+  const entries: BoardEntry[] = [];
+  const seenIds = new Set<string>();
+  const handoffs = new Map<string, BoardHandoffMeta>();
+
+  let gpuCache: {
+    sampledAtMs: number;
+    usedMiB?: number | undefined;
+    totalMiB?: number | undefined;
+  } = { sampledAtMs: 0 };
+
+  const primaryPath = validateBoardSourcePath(
+    options.primaryBoardPath,
+    "board",
+    options.allowedRoots,
+  );
+
+  const primarySource: WatchedSource = {
+    id: "primary",
+    label: NodePath.basename(primaryPath),
+    kind: "board",
+    path: primaryPath,
+    byteOffset: 0,
+    updatedAt: null,
+    watcher: null,
+  };
+  sources.set(primarySource.id, primarySource);
+
+  const sampleGpuMemory = (nowMs: number): { usedMiB?: number; totalMiB?: number } => {
+    if (options.enableGpuProbe === false || !NodeFS.existsSync("/usr/bin/nvidia-smi")) return {};
+    if (nowMs - gpuCache.sampledAtMs < GPU_CACHE_TTL_MS) {
+      return {
+        ...(gpuCache.usedMiB !== undefined ? { usedMiB: gpuCache.usedMiB } : {}),
+        ...(gpuCache.totalMiB !== undefined ? { totalMiB: gpuCache.totalMiB } : {}),
+      };
+    }
+    gpuCache.sampledAtMs = nowMs;
+    try {
+      const res = NodeChildProcess.spawnSync(
+        "nvidia-smi",
+        ["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+        { encoding: "utf8", timeout: 1_500 },
+      );
+      if (res.status === 0 && res.stdout) {
+        const firstLine = res.stdout.trim().split("\n")[0] ?? "";
+        const parts = firstLine.split(",").map((p) => Number.parseInt(p.trim(), 10));
+        const used = parts[0];
+        const total = parts[1];
+        if (
+          used !== undefined &&
+          total !== undefined &&
+          Number.isFinite(used) &&
+          Number.isFinite(total)
+        ) {
+          gpuCache = { sampledAtMs: nowMs, usedMiB: used, totalMiB: total };
+          return { usedMiB: used, totalMiB: total };
+        }
+      }
+    } catch {
+      // Non-GPU host or nvidia-smi unavailable.
+    }
+    return {};
+  };
+
+  const sampleTelemetry: Effect.Effect<BoardHostTelemetry> = Effect.gen(function* () {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const sampledAt = DateTime.formatIso(yield* DateTime.now);
+    const totalMem = NodeOS.totalmem();
+    const freeMem = NodeOS.freemem();
+    const usedMem = Math.max(0, totalMem - freeMem);
+    const load1m = NodeOS.loadavg()[0] ?? 0;
+    const gpu = sampleGpuMemory(nowMs);
+    return {
+      hostname: NodeOS.hostname().split(".")[0] ?? "local",
+      memoryUsedBytes: Math.round(usedMem),
+      memoryTotalBytes: Math.round(totalMem),
+      loadAvg1m: Math.round(load1m * 100) / 100,
+      ...(gpu.usedMiB !== undefined ? { gpuMemoryUsedMiB: gpu.usedMiB } : {}),
+      ...(gpu.totalMiB !== undefined ? { gpuMemoryTotalMiB: gpu.totalMiB } : {}),
+      sampledAt,
+    };
+  });
+
+  const pushEntry = (entry: BoardEntry): boolean => {
+    if (seenIds.has(entry.id)) return false;
+    seenIds.add(entry.id);
+    entries.push(entry);
+    while (entries.length > MAX_CACHED_ENTRIES) {
+      const removed = entries.shift();
+      if (removed) seenIds.delete(removed.id);
+    }
+    return true;
+  };
+
+  const readJsonlSource = (
+    source: WatchedSource,
+    emitEvents: boolean,
+    fallbackIso: string,
+  ): ReadonlyArray<BoardStreamEvent> => {
+    const emitted: BoardStreamEvent[] = [];
+    if (!NodeFS.existsSync(source.path)) {
+      if (source.byteOffset > 0) {
+        source.byteOffset = 0;
+        if (emitEvents) {
+          emitted.push({ type: "reset", cursor: 0, reason: "source-missing" });
+        }
+      }
+      return emitted;
+    }
+
+    const stat = NodeFS.statSync(source.path);
+    if (stat.size < source.byteOffset) {
+      source.byteOffset = 0;
+      if (source.id === "primary") {
+        entries.length = 0;
+        seenIds.clear();
+      }
+      if (emitEvents) {
+        emitted.push({ type: "reset", cursor: 0, reason: "truncated" });
+      }
+    }
+
+    if (stat.size === source.byteOffset) return emitted;
+
+    const bytesToRead = stat.size - source.byteOffset;
+    const fd = NodeFS.openSync(source.path, "r");
+    let chunk: Buffer;
+    try {
+      chunk = Buffer.alloc(bytesToRead);
+      const bytesRead = NodeFS.readSync(fd, chunk, 0, bytesToRead, source.byteOffset);
+      chunk = chunk.subarray(0, bytesRead);
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+
+    const lastNewline = chunk.lastIndexOf(0x0a);
+    if (lastNewline === -1) return emitted;
+
+    const completeSlice = chunk.subarray(0, lastNewline + 1);
+    const startOffset = source.byteOffset;
+    let lineStart = 0;
+
+    for (let i = 0; i < completeSlice.length; i++) {
+      if (completeSlice[i] === 0x0a) {
+        const lineBuf = completeSlice.subarray(lineStart, i);
+        const lineOffset = startOffset + lineStart;
+        const lineEndOffset = startOffset + i + 1;
+        const lineStr = lineBuf.toString("utf8").replace(/\r$/, "");
+        const entry = parseJsonlLine(
+          lineStr,
+          source,
+          lineOffset,
+          fallbackIso,
+          options.environmentId,
+        );
+        if (entry && pushEntry(entry) && emitEvents) {
+          emitted.push({ type: "entry", entry, cursor: lineEndOffset });
+        }
+        lineStart = i + 1;
+      }
+    }
+
+    source.byteOffset = startOffset + completeSlice.length;
+    source.updatedAt = stat.mtime.toISOString();
+    return emitted;
+  };
+
+  const readHandoffSource = (
+    source: WatchedSource,
+    emitEvents: boolean,
+  ): ReadonlyArray<BoardStreamEvent> => {
+    if (!NodeFS.existsSync(source.path)) return [];
+    const stat = NodeFS.statSync(source.path);
+    const mtime = stat.mtime.toISOString();
+    if (source.updatedAt === mtime && source.byteOffset === stat.size) return [];
+    const parsed = parseHandoffFile(source);
+    source.updatedAt = mtime;
+    source.byteOffset = stat.size;
+    if (!parsed) return [];
+    handoffs.set(source.id, parsed);
+    return emitEvents ? [{ type: "handoff", handoff: parsed }] : [];
+  };
+
+  const refreshSource = Effect.fn("BoardStreamService.refreshSource")(function* (
+    source: WatchedSource,
+    emitEvents: boolean,
+  ) {
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const events = yield* Effect.sync(() => {
+      try {
+        return source.kind === "handoff"
+          ? readHandoffSource(source, emitEvents)
+          : readJsonlSource(source, emitEvents, nowIso);
+      } catch {
+        return [] as ReadonlyArray<BoardStreamEvent>;
+      }
+    });
+    if (events.length > 0) {
+      yield* Effect.forEach(events, (event) => PubSub.publish(pubsub, event), { discard: true });
+    }
+  });
+
+  const refreshAll = (emitEvents: boolean) =>
+    Effect.forEach([...sources.values()], (source) => refreshSource(source, emitEvents), {
+      discard: true,
+    });
+
+  const attachWatcher = (source: WatchedSource) => {
+    if (source.watcher) return;
+    const dir = NodePath.dirname(source.path);
+    const base = NodePath.basename(source.path);
+    if (!NodeFS.existsSync(dir)) return;
+    try {
+      source.watcher = NodeFS.watch(dir, (_eventType, filename) => {
+        if (filename && filename.toString() !== base) return;
+        runFork(refreshSource(source, true));
+      });
+      source.watcher.on("error", () => {
+        source.watcher?.close();
+        source.watcher = null;
+      });
+    } catch {
+      source.watcher = null;
+    }
+  };
+
+  yield* refreshAll(false);
+  attachWatcher(primarySource);
+
+  const pollMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
+  yield* Effect.gen(function* () {
+    for (const source of sources.values()) {
+      if (!source.watcher) attachWatcher(source);
+    }
+    yield* refreshAll(true);
+  }).pipe(Effect.repeat(Schedule.spaced(Duration.millis(pollMs))), Effect.forkScoped);
+
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      for (const source of sources.values()) {
+        source.watcher?.close();
+        source.watcher = null;
+      }
+    }),
+  );
+
+  const buildSourcesList = (): ReadonlyArray<BoardRegisteredSource> =>
+    [...sources.values()].map((source) => ({
+      id: source.id,
+      label: source.label,
+      kind: source.kind,
+      ...(source.mission !== undefined ? { mission: source.mission } : {}),
+      byteOffset: source.byteOffset,
+      updatedAt: source.updatedAt,
+    }));
+
+  const buildSnapshot = Effect.fn("BoardStreamService.snapshot")(function* (
+    query?: BoardSnapshotOptions,
+  ) {
+    yield* refreshAll(false);
+    const telemetry = yield* sampleTelemetry;
+    let filtered = entries.slice();
+    if (query?.mission) {
+      const target = query.mission.toLowerCase();
+      filtered = filtered.filter(
+        (entry) =>
+          entry.mission.toLowerCase() === target ||
+          entry.projectSlug?.toLowerCase() === target ||
+          entry.room?.toLowerCase() === target,
+      );
+    }
+    if (query?.kind) {
+      filtered = filtered.filter((entry) => entry.kind === query.kind);
+    }
+    if (query?.sinceCursor !== undefined && Number.isFinite(query.sinceCursor)) {
+      const minOffset = Math.max(0, Math.floor(query.sinceCursor));
+      filtered = filtered.filter(
+        (entry) => entry.byteOffset === undefined || entry.byteOffset >= minOffset,
+      );
+    }
+    const limit = Math.min(500, Math.max(1, query?.limit ?? 200));
+    const sliced = filtered.length > limit ? filtered.slice(-limit) : filtered;
+    return {
+      entries: sliced,
+      cursor: primarySource.byteOffset,
+      sources: buildSourcesList(),
+      handoffs: [...handoffs.values()],
+      telemetry,
+    };
+  });
+
+  const post = Effect.fn("BoardStreamService.post")(function* (input: BoardPostRequest) {
+    const targetSource = input.sourceId ? sources.get(input.sourceId) : primarySource;
+    if (!targetSource || targetSource.kind === "handoff") {
+      return yield* new BoardPathValidationError({
+        message: `Unknown or non-appendable board source: ${input.sourceId ?? "primary"}`,
+      });
+    }
+
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const host = NodeOS.hostname().split(".")[0] ?? "local";
+    const kind: BoardEntryKind = input.kind ?? "chat";
+
+    const rawRecord: Record<string, unknown> = {
+      ts: nowIso,
+      host,
+      mission: input.mission,
+      from: input.from,
+      kind,
+      msg: input.msg,
+      ...(input.projectSlug !== undefined ? { projectSlug: input.projectSlug } : {}),
+      ...(input.room !== undefined ? { room: input.room } : {}),
+      ...(input.tier !== undefined ? { tier: input.tier } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+      ...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),
+      ...(input.locks !== undefined ? { locks: input.locks } : {}),
+      ...(input.pointer !== undefined ? { pointer: input.pointer } : {}),
+      ...(input.verifier !== undefined ? { verifier: input.verifier } : {}),
+      ...(input.audit !== undefined ? { audit: input.audit } : {}),
+      ...(input.breaker !== undefined ? { breaker: input.breaker } : {}),
+      ...(input.bestOfTwo !== undefined ? { bestOfTwo: input.bestOfTwo } : {}),
+      ...(input.handoff !== undefined ? { handoff: input.handoff } : {}),
+      ...(input.media !== undefined ? { media: input.media } : {}),
+    };
+
+    const serialized = yield* encodeJsonLine(rawRecord).pipe(
+      Effect.mapError(
+        (cause) =>
+          new BoardOperationError({ message: `Failed to serialize board entry: ${String(cause)}` }),
+      ),
+    );
+    if (Buffer.byteLength(serialized, "utf8") > MAX_LINE_BYTES) {
+      return yield* new BoardPathValidationError({
+        message: `Board entry exceeds maximum size (${MAX_LINE_BYTES} bytes).`,
+      });
+    }
+
+    const writtenOffset = yield* Effect.try({
+      try: () => {
+        NodeFS.mkdirSync(NodePath.dirname(targetSource.path), { recursive: true });
+        const preSize = NodeFS.existsSync(targetSource.path)
+          ? NodeFS.statSync(targetSource.path).size
+          : 0;
+        const fd = NodeFS.openSync(targetSource.path, "a", 0o600);
+        try {
+          NodeFS.writeSync(fd, `${serialized}\n`, null, "utf8");
+          NodeFS.fsyncSync(fd);
+        } finally {
+          NodeFS.closeSync(fd);
+        }
+        return preSize;
+      },
+      catch: (cause) =>
+        new BoardOperationError({
+          message: `Failed to append board entry: ${String(cause)}`,
+        }),
+    });
+
+    attachWatcher(targetSource);
+    yield* refreshSource(targetSource, true);
+
+    const matched =
+      entries.find(
+        (item) =>
+          item.byteOffset === writtenOffset && item.ts === nowIso && item.from === input.from,
+      ) ?? parseJsonlLine(serialized, targetSource, writtenOffset, nowIso, options.environmentId);
+
+    if (!matched) {
+      return yield* new BoardOperationError({
+        message: "Posted board entry could not be decoded after append.",
+      });
+    }
+
+    return {
+      ok: true as const,
+      entry: matched,
+      cursor: targetSource.byteOffset,
+    };
+  });
+
+  const registerSource = Effect.fn("BoardStreamService.registerSource")(function* (
+    input: BoardRegisterSourceRequest,
+  ) {
+    const resolved = yield* Effect.try({
+      try: () => validateBoardSourcePath(input.path, input.kind, options.allowedRoots),
+      catch: (cause) =>
+        isBoardPathValidationError(cause)
+          ? cause
+          : new BoardPathValidationError({ message: String(cause) }),
+    });
+
+    const existing = [...sources.values()].find((source) => source.path === resolved);
+    if (existing) {
+      yield* refreshSource(existing, true);
+      return {
+        ok: true as const,
+        source: {
+          id: existing.id,
+          label: existing.label,
+          kind: existing.kind,
+          ...(existing.mission !== undefined ? { mission: existing.mission } : {}),
+          byteOffset: existing.byteOffset,
+          updatedAt: existing.updatedAt,
+        },
+      };
+    }
+
+    const id = `${input.kind}-${NodeCrypto.createHash("sha256").update(resolved).digest("hex").slice(0, 10)}`;
+    const label =
+      input.label?.trim() ||
+      `${NodePath.basename(NodePath.dirname(resolved))}/${NodePath.basename(resolved)}`;
+
+    const watched: WatchedSource = {
+      id,
+      label,
+      kind: input.kind,
+      path: resolved,
+      ...(input.mission !== undefined ? { mission: input.mission } : {}),
+      byteOffset: 0,
+      updatedAt: null,
+      watcher: null,
+    };
+    sources.set(id, watched);
+    attachWatcher(watched);
+    yield* refreshSource(watched, true);
+
+    return {
+      ok: true as const,
+      source: {
+        id: watched.id,
+        label: watched.label,
+        kind: watched.kind,
+        ...(watched.mission !== undefined ? { mission: watched.mission } : {}),
+        byteOffset: watched.byteOffset,
+        updatedAt: watched.updatedAt,
+      },
+    };
+  });
+
+  const subscribe = Effect.fn("BoardStreamService.subscribe")(function* (sinceCursor?: number) {
+    const live = Stream.fromPubSub(pubsub);
+    const snap = yield* buildSnapshot(
+      sinceCursor !== undefined && sinceCursor > 0 ? { sinceCursor } : undefined,
+    );
+
+    const initialEvents: BoardStreamEvent[] = [];
+    if (sinceCursor !== undefined && sinceCursor > snap.cursor) {
+      initialEvents.push({ type: "reset", cursor: snap.cursor, reason: "cursor-ahead" });
+      const fullSnap = yield* buildSnapshot();
+      initialEvents.push({ type: "snapshot", snapshot: fullSnap });
+    } else {
+      initialEvents.push({ type: "snapshot", snapshot: snap });
+    }
+
+    return Stream.concat(Stream.fromIterable(initialEvents), live);
+  });
+
+  return {
+    snapshot: buildSnapshot,
+    post,
+    registerSource,
+    subscribe,
+    telemetry: sampleTelemetry,
+  };
+});
+
+export const layer = Layer.effect(
+  BoardStreamService,
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const serverEnv = yield* ServerEnvironment.ServerEnvironment;
+    const descriptor = yield* serverEnv.getDescriptor;
+    const primaryBoardPath = resolveDefaultBoardPath(config.stateDir);
+    const allowedRoots = resolveDefaultAllowedRoots(config.stateDir, primaryBoardPath);
+    return yield* makeBoardStreamService({
+      primaryBoardPath,
+      allowedRoots,
+      environmentId: descriptor.environmentId,
+    });
+  }),
+);

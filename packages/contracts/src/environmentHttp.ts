@@ -1,4 +1,15 @@
 import {
+  BOARD_POST_PATH,
+  BOARD_REGISTER_PATH,
+  BOARD_SNAPSHOT_PATH,
+  BoardPostRequest,
+  BoardPostResponse,
+  BoardRegisterSourceRequest,
+  BoardRegisterSourceResponse,
+  BoardSnapshotQuery,
+  BoardSnapshotResponse,
+} from "./agentChat.ts";
+import {
   SpeechSynthesisProvider,
   SpeechSynthesisRequest,
   SpeechSynthesisCatalog,
@@ -1278,6 +1289,32 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint))
   .annotate(HttpApi.RedactedNames, { params: ["token"] }) {}
 
+export class EnvironmentBoardHttpApi extends HttpApiGroup.make("board")
+  .add(
+    HttpApiEndpoint.get("snapshot", BOARD_SNAPSHOT_PATH, {
+      headers: OptionalBearerHeaders,
+      query: BoardSnapshotQuery,
+      success: BoardSnapshotResponse,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("post", BOARD_POST_PATH, {
+      headers: OptionalBearerHeaders,
+      payload: BoardPostRequest,
+      success: BoardPostResponse,
+      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("register", BOARD_REGISTER_PATH, {
+      headers: OptionalBearerHeaders,
+      payload: BoardRegisterSourceRequest,
+      success: BoardRegisterSourceResponse,
+      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
@@ -1286,6 +1323,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)
+  .add(EnvironmentBoardHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi)
   .add(EnvironmentPeerLinkHttpApi) {}
