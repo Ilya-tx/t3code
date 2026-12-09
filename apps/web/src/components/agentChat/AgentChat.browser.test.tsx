@@ -625,4 +625,43 @@ describe("AgentChatPage", () => {
       providersRef.current = new Map();
     }
   });
+  it("scrolls a long model list instead of clipping it", async () => {
+    providersRef.current = new Map([
+      [
+        ENV_B,
+        [
+          {
+            instanceId: "primary-main",
+            driver: "custom",
+            models: Array.from({ length: 30 }, (_, index) => ({
+              slug: `model-${index}`,
+              name: `Model ${index}`,
+              isCustom: false,
+            })),
+          },
+        ],
+      ],
+    ]);
+    try {
+      await using screen = await renderChat();
+      await userEvent.click(
+        screen
+          .getByRole("main", { name: "#live" })
+          .getByRole("button", { name: "Open profile of Builder One" })
+          .first(),
+      );
+      await userEvent.click(drawer().getByRole("button", { name: /^Model:/ }));
+      const menu = page.getByRole("menu", { name: "Switch model" });
+      await expect.element(menu.getByRole("menuitemradio", { name: "Model 0" })).toBeVisible();
+      const element = menu.element() as HTMLElement;
+      expect(getComputedStyle(element).overflowY).toBe("auto");
+      expect(element.scrollHeight).toBeGreaterThan(element.clientHeight);
+      const last = menu.getByRole("menuitemradio", { name: "Model 29" });
+      (last.element() as HTMLElement).scrollIntoView();
+      await expect.element(last).toBeVisible();
+      expect(element.scrollTop).toBeGreaterThan(0);
+    } finally {
+      providersRef.current = new Map();
+    }
+  });
 });

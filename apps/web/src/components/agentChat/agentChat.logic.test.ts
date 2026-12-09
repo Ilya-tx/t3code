@@ -13,16 +13,21 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
 import {
+  abortableDelay,
   type AgentChatEnvironmentInfo,
   type AgentChatProjectionInput,
   applyBoardStreamEvent,
   boardReplyRef,
+  boardStreamHasGap,
   buildAgentChatSnapshot,
   canonicalReplyTarget,
+  type DeliveryBatch,
+  deliverToTargets,
+  deliveryCommandId,
   EMPTY_BOARD_FEED,
   filterRoomMessages,
   formatHostPressure,
@@ -794,6 +799,54 @@ describe("board feed reducer", () => {
     expect(state).toMatchObject({ entries: [], cursor: 0 });
   });
 
+  it("replaces cached rows on a full snapshot and upserts handoffs by source key", () => {
+    const stale = entry({ from: "a", kind: "status" });
+    const fresh = entry({ from: "b", kind: "status" });
+    const handoff = { retiredAgent: "a", handoffPath: "h.md" };
+    const telemetry: BoardHostTelemetry = {
+      hostname: "workstation",
+      memoryUsedBytes: 1,
+      memoryTotalBytes: 2,
+      loadAvg1m: 0,
+      sampledAt: iso(0),
+    };
+    let state = applyBoardStreamEvent(EMPTY_BOARD_FEED, {
+      type: "snapshot",
+      snapshot: { entries: [stale], cursor: 9, sources: [], handoffs: [handoff], telemetry },
+    });
+    state = applyBoardStreamEvent(state, {
+      type: "handoff",
+      handoff: { ...handoff, summary: "updated" },
+    });
+    expect(state.handoffs).toEqual([{ ...handoff, summary: "updated" }]);
+    // A since-cursor snapshot merges rows; its handoff list is still the server's whole set.
+    state = applyBoardStreamEvent(state, {
+      type: "snapshot",
+      snapshot: { entries: [fresh], cursor: 10, sources: [], handoffs: [], telemetry },
+    });
+    expect(state.entries).toEqual([stale, fresh]);
+    expect(state.handoffs).toEqual([]);
+    state = applyBoardStreamEvent(
+      state,
+      {
+        type: "snapshot",
+        snapshot: { entries: [fresh], cursor: 4, sources: [], handoffs: [], telemetry },
+      },
+      { replace: true },
+    );
+    expect(state).toMatchObject({ entries: [fresh], cursor: 4 });
+  });
+
+  it("flags an entry that skips a cursor as a gap to resync", () => {
+    const state = { ...EMPTY_BOARD_FEED, cursor: 10 };
+    const at = (cursor: number) =>
+      ({ type: "entry", entry: entry({ from: "a", kind: "status" }), cursor }) as const;
+    expect(boardStreamHasGap(state, at(11))).toBe(false);
+    expect(boardStreamHasGap(state, at(10))).toBe(false);
+    expect(boardStreamHasGap(state, at(13))).toBe(true);
+    expect(boardStreamHasGap(EMPTY_BOARD_FEED, at(13))).toBe(false);
+  });
+
   it("keeps the cursor monotonic across snapshots and entries until a reset", () => {
     const telemetry: BoardHostTelemetry = {
       hostname: "workstation",
@@ -852,13 +905,14 @@ describe("self attribution", () => {
 
 describe("thread replies", () => {
   it("normalizes replyTo written raw, prefixed, or double-prefixed onto one parent", () => {
+    const known = new Set(["board:e-9", "thread:env:t:message:m"]);
     expect(boardReplyRef("board:e-9")).toBe("e-9");
-    expect(boardReplyRef("board:board:e-9")).toBe("e-9");
     expect(boardReplyRef("e-9")).toBe("e-9");
     expect(boardReplyRef("thread:env:t:message:m")).toBe("thread:env:t:message:m");
-    expect(canonicalReplyTarget("e-9")).toBe("board:e-9");
-    expect(canonicalReplyTarget("board:board:e-9")).toBe("board:e-9");
-    expect(canonicalReplyTarget("thread:env:t:message:m")).toBe("thread:env:t:message:m");
+    expect(canonicalReplyTarget("e-9", known)).toBe("board:e-9");
+    expect(canonicalReplyTarget("board:e-9", known)).toBe("board:e-9");
+    expect(canonicalReplyTarget("board:board:e-9", known)).toBe("board:e-9");
+    expect(canonicalReplyTarget("thread:env:t:message:m", known)).toBe("thread:env:t:message:m");
 
     const parent = entry({ from: "planner", kind: "status", msg: "Plan ready", ts: iso(5 * MIN) });
     const replies = [
@@ -890,6 +944,28 @@ describe("thread replies", () => {
     expect(
       snap.messages.filter((message) => message.replyTo === parentMessage.id).map((m) => m.id),
     ).toEqual(replies.map((reply) => `board:${reply.id}`));
+  });
+
+  it("never strips a board entry id that itself starts with board: or thread:", () => {
+    const boardish = entry({ id: "board:x", from: "cli", kind: "status", ts: iso(6 * MIN) });
+    const threadish = entry({ id: "thread:y", from: "mcp", kind: "status", ts: iso(6 * MIN) });
+    const plain = entry({ id: "x", from: "planner", kind: "status", ts: iso(6 * MIN) });
+    // The drawer writes a reply to `board:board:x` with its prefix, since `board:x` names `x`.
+    expect(boardReplyRef(`board:${boardish.id}`)).toBe("board:board:x");
+    expect(boardReplyRef(`board:${threadish.id}`)).toBe("board:thread:y");
+    const replies = [
+      entry({ from: "user", authorKind: "user", kind: "chat", replyTo: "board:board:x" }),
+      entry({ from: "user", authorKind: "user", kind: "chat", replyTo: "thread:y" }),
+      entry({ from: "user", authorKind: "user", kind: "chat", replyTo: "x" }),
+    ];
+    const snap = snapshot({ boardEntries: [boardish, threadish, plain, ...replies] });
+    const replyTo = (reply: BoardEntry) =>
+      snap.messages.find((message) => message.id === `board:${reply.id}`)!.replyTo;
+    expect(replyTo(replies[0]!)).toBe("board:board:x");
+    expect(replyTo(replies[1]!)).toBe("board:thread:y");
+    expect(replyTo(replies[2]!)).toBe("board:x");
+    expect(snap.messages.find((message) => message.id === "board:board:x")!.replyCount).toBe(1);
+    expect(snap.messages.find((message) => message.id === "board:x")!.replyCount).toBe(1);
   });
 
   it("treats a blocker answered by a prefixed reply as answered", () => {
@@ -954,6 +1030,30 @@ describe("mention handles", () => {
     ).toEqual({ memberIds: [local], ambiguousHandles: [] });
     expect(resolveMentionHandles("mail me@example.com", members).memberIds).toEqual([]);
   });
+
+  it("keeps a shared base handle reserved and ambiguous even when another agent matches it", () => {
+    const snap = snapshot({
+      shells: [
+        thread("a", { title: "Builder" }),
+        thread("b", { title: "Builder" }),
+        thread("c", { title: "Builder", environmentId: REMOTE, projectId: APP_REMOTE.id }),
+      ],
+    });
+    const members = [...snap.members.values()];
+    expect(members.map((member) => member.key)).not.toContain("builder");
+    expect(members.every((member) => member.baseKey === "builder")).toBe(true);
+    // A third agent whose own handle is the shared base must not take a typed `@builder`.
+    const impostor = { ...memberOf(snap, LOCAL, "a"), id: "board:builder", key: "builder" };
+    const withImpostor = [...members, { ...impostor, baseKey: undefined }];
+    expect(resolveMentionHandles("@builder go", withImpostor)).toEqual({
+      memberIds: [],
+      ambiguousHandles: ["builder"],
+    });
+    const remote = `thread:${REMOTE}:c`;
+    expect(
+      resolveMentionHandles("@builder go", withImpostor, new Map([["builder", remote]])),
+    ).toEqual({ memberIds: [remote], ambiguousHandles: [] });
+  });
 });
 
 describe("approval safety and provider scope", () => {
@@ -973,5 +1073,65 @@ describe("approval safety and provider scope", () => {
   it("records the provider instance a thread member runs on", () => {
     const snap = snapshot({ shells: [thread("one", { model: "opus" })] });
     expect(memberOf(snap, LOCAL, "one").providerInstanceId).toBe("claudeAgent");
+  });
+});
+
+describe("abortable delay", () => {
+  it("removes its abort listener when the timer completes", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const remove = vi.spyOn(controller.signal, "removeEventListener");
+      const done = abortableDelay(1_000, controller.signal);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await done;
+      expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resolves at once without listening when the signal already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const add = vi.spyOn(controller.signal, "addEventListener");
+    await abortableDelay(60_000, controller.signal);
+    expect(add).not.toHaveBeenCalled();
+  });
+});
+
+describe("group delivery", () => {
+  it("leaves an interrupted target pending and resends it with the same ids", async () => {
+    const batch: DeliveryBatch = { messageIds: new Map(), delivered: new Set() };
+    const targets = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    let next = 0;
+    const makeId = () => MessageId.make(`m-${(next += 1)}`);
+    const sent: Array<string> = [];
+    const first = await deliverToTargets(
+      batch,
+      targets,
+      async (target, messageId) => {
+        sent.push(`${target.id}:${messageId}`);
+        return target.id !== "b";
+      },
+      makeId,
+    );
+    expect(first).toBe(false);
+    expect([...batch.delivered]).toEqual(["a"]);
+    const retry = await deliverToTargets(
+      batch,
+      targets,
+      async (target, messageId) => {
+        sent.push(`${target.id}:${messageId}`);
+        return true;
+      },
+      makeId,
+    );
+    expect(retry).toBe(true);
+    expect(sent).toEqual(["a:m-1", "b:m-2", "b:m-2", "c:m-3"]);
+    expect(deliveryCommandId(MessageId.make("m-2"))).toBe(deliveryCommandId(MessageId.make("m-2")));
+    expect(deliveryCommandId(MessageId.make("m-2"))).not.toBe(
+      deliveryCommandId(MessageId.make("m-3")),
+    );
   });
 });

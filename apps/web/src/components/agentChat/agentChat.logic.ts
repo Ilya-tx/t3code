@@ -2,17 +2,19 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import type {
-  AgentOrgTier,
-  BoardEntry,
-  BoardStreamEvent,
-  BoardEntryKind,
-  BoardHandoffMeta,
-  BoardHostTelemetry,
-  EnvironmentId,
-  SwarmPhase,
-  SwarmScaleMode,
-  ThreadId,
+import {
+  type AgentOrgTier,
+  type BoardEntry,
+  type BoardStreamEvent,
+  type BoardEntryKind,
+  type BoardHandoffMeta,
+  type BoardHostTelemetry,
+  CommandId,
+  type EnvironmentId,
+  type MessageId,
+  type SwarmPhase,
+  type SwarmScaleMode,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
@@ -127,6 +129,7 @@ function shortHash(value: string): string {
 /**
  * Handles are derived from names, so the same agent name on two machines collides. Colliding
  * members take their host as a suffix, then a short id hash when the host does not separate them.
+ * Every base handle stays reserved, a shared one included, so no other agent is ever handed it.
  */
 function disambiguateMemberKeys(drafts: Iterable<{ member: AgentChatMember }>): void {
   const groups = new Map<string, Array<{ member: AgentChatMember }>>();
@@ -135,9 +138,8 @@ function disambiguateMemberKeys(drafts: Iterable<{ member: AgentChatMember }>): 
     groups.set(key, [...(groups.get(key) ?? []), draft]);
   }
   const taken = new Set(groups.keys());
-  for (const [key, group] of groups) {
+  for (const group of groups.values()) {
     if (group.length < 2) continue;
-    taken.delete(key);
     const ordered = group.toSorted((a, b) => a.member.id.localeCompare(b.member.id));
     const byHost = new Map<string, number>();
     for (const draft of ordered) {
@@ -169,7 +171,8 @@ export interface MentionResolution {
 /**
  * The agents a message's `@handles` name. A handle picked from the menu resolves to that agent;
  * a typed one resolves only when it names exactly one agent, and is reported as ambiguous
- * otherwise, so a shared name never fans out to several threads.
+ * otherwise, so a shared name never fans out to several threads. A typed base handle that several
+ * agents share is always ambiguous, even if some member's own handle happens to match it.
  */
 export function resolveMentionHandles(
   text: string,
@@ -187,13 +190,14 @@ export function resolveMentionHandles(
       memberIds.add(pickedId);
       continue;
     }
+    // `baseKey` is set only on members whose name collided, so any match is a shared handle.
+    if (members.some((member) => member.baseKey?.toLowerCase() === handle)) {
+      ambiguous.add(handle);
+      continue;
+    }
     const exact = members.filter((member) => member.key.toLowerCase() === handle);
-    const candidates =
-      exact.length > 0
-        ? exact
-        : members.filter((member) => member.baseKey?.toLowerCase() === handle);
-    if (candidates.length === 1) memberIds.add(candidates[0]!.id);
-    else if (candidates.length > 1) ambiguous.add(handle);
+    if (exact.length === 1) memberIds.add(exact[0]!.id);
+    else if (exact.length > 1) ambiguous.add(handle);
   }
   return { memberIds: [...memberIds], ambiguousHandles: [...ambiguous] };
 }
@@ -284,17 +288,38 @@ export function isSelfEntry(entry: Pick<BoardEntry, "authorKind">): boolean {
 const BOARD_MESSAGE_PREFIX = "board:";
 const THREAD_MESSAGE_PREFIX = "thread:";
 
-/** The id a board post stores in `replyTo`: a raw board entry id, or a thread message id as is. */
+/**
+ * The id a board post stores in `replyTo` for a chat message: the raw board entry id, or a thread
+ * message id as is. A raw entry id that itself starts like a chat message id keeps its prefix, so
+ * a reader cannot mistake it for another message.
+ */
 export function boardReplyRef(messageId: string): string {
-  let id = messageId;
-  while (id.startsWith(BOARD_MESSAGE_PREFIX)) id = id.slice(BOARD_MESSAGE_PREFIX.length);
-  return id;
+  if (!messageId.startsWith(BOARD_MESSAGE_PREFIX)) return messageId;
+  const raw = messageId.slice(BOARD_MESSAGE_PREFIX.length);
+  return raw.startsWith(BOARD_MESSAGE_PREFIX) || raw.startsWith(THREAD_MESSAGE_PREFIX)
+    ? messageId
+    : raw;
 }
 
-/** The chat message id a stored `replyTo` points at, whether it was written raw or prefixed. */
-export function canonicalReplyTarget(replyTo: string): string {
-  const id = boardReplyRef(replyTo);
-  return id.startsWith(THREAD_MESSAGE_PREFIX) ? id : `${BOARD_MESSAGE_PREFIX}${id}`;
+/**
+ * The chat message id a stored `replyTo` points at. An exact message id wins, then a raw board
+ * entry id (as the CLI and MCP post it), then the forms older clients wrote: every `board:`
+ * stripped, or the prefix doubled. Ids are never stripped before the exact match, because a board
+ * entry id may itself start with `board:` or `thread:`.
+ */
+export function canonicalReplyTarget(replyTo: string, knownIds: ReadonlySet<string>): string {
+  if (knownIds.has(replyTo)) return replyTo;
+  const raw = `${BOARD_MESSAGE_PREFIX}${replyTo}`;
+  if (knownIds.has(raw)) return raw;
+  let legacy = replyTo;
+  while (legacy.startsWith(BOARD_MESSAGE_PREFIX)) {
+    legacy = legacy.slice(BOARD_MESSAGE_PREFIX.length);
+    const candidate = `${BOARD_MESSAGE_PREFIX}${legacy}`;
+    if (knownIds.has(candidate)) return candidate;
+  }
+  return replyTo.startsWith(BOARD_MESSAGE_PREFIX) || replyTo.startsWith(THREAD_MESSAGE_PREFIX)
+    ? replyTo
+    : raw;
 }
 
 /** Tier for a delegated child, read from its model and title. */
@@ -432,17 +457,20 @@ export function openBoardAlerts(
   entries: ReadonlyArray<BoardEntry>,
   nowMs: number,
 ): ReadonlyArray<BoardEntry> {
+  const messageIds = new Set(entries.map((entry) => `${BOARD_MESSAGE_PREFIX}${entry.id}`));
   const answered = new Set<string>();
   const lastDoneBySender = new Map<string, number>();
   for (const entry of entries) {
-    if (entry.replyTo) answered.add(boardReplyRef(entry.replyTo));
+    if (entry.replyTo) answered.add(canonicalReplyTarget(entry.replyTo, messageIds));
     if (entry.kind === "done") {
       const key = `${entry.mission}\u0000${normalizeSlug(entry.from)}`;
       lastDoneBySender.set(key, Math.max(lastDoneBySender.get(key) ?? 0, parseTs(entry.ts)));
     }
   }
   return entries.filter((entry) => {
-    if (!URGENT_BOARD_KINDS.has(entry.kind) || answered.has(entry.id)) return false;
+    if (!URGENT_BOARD_KINDS.has(entry.kind) || answered.has(`${BOARD_MESSAGE_PREFIX}${entry.id}`)) {
+      return false;
+    }
     const ts = parseTs(entry.ts);
     if (!Number.isFinite(ts) || nowMs - ts > OPEN_BOARD_ALERT_WINDOW_MS) return false;
     const done = lastDoneBySender.get(`${entry.mission}\u0000${normalizeSlug(entry.from)}`);
@@ -1023,7 +1051,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       isRoutineHeartbeat: routineIds.has(entry.id),
       kind: entry.kind,
       body: entry.msg,
-      replyTo: entry.replyTo ? canonicalReplyTarget(entry.replyTo) : undefined,
+      replyTo: entry.replyTo,
       replyCount: 0,
       environmentId: shell?.environmentId ?? entry.environmentId,
       threadId: shell?.id,
@@ -1037,6 +1065,16 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     });
   }
 
+  // Replies resolve against every message id at once, so an exact id always wins over a rewrite.
+  const knownMessageIds = new Set(messages.map((message) => message.id));
+  for (const [index, message] of messages.entries()) {
+    if (message.replyTo) {
+      messages[index] = {
+        ...message,
+        replyTo: canonicalReplyTarget(message.replyTo, knownMessageIds),
+      };
+    }
+  }
   messages.sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id));
   const replyCounts = new Map<string, number>();
   for (const message of messages) {
@@ -1402,20 +1440,32 @@ function appendEntries(
   return merged.length > MAX_BOARD_FEED_ENTRIES ? merged.slice(-MAX_BOARD_FEED_ENTRIES) : merged;
 }
 
-function appendHandoffs(
+function handoffKey(handoff: BoardHandoffMeta): string {
+  return `${handoff.retiredAgent}\u0000${handoff.handoffPath}`;
+}
+
+/** Adds new handoffs and replaces any with the same source key in place, so updates land. */
+function upsertHandoffs(
   current: ReadonlyArray<BoardHandoffMeta>,
   incoming: ReadonlyArray<BoardHandoffMeta>,
 ): ReadonlyArray<BoardHandoffMeta> {
-  const seen = new Set(
-    current.map((handoff) => `${handoff.retiredAgent}\u0000${handoff.handoffPath}`),
-  );
-  const added = incoming.filter((handoff) => {
-    const key = `${handoff.retiredAgent}\u0000${handoff.handoffPath}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-  return added.length === 0 ? current : [...current, ...added];
+  if (incoming.length === 0) return current;
+  const byKey = new Map(current.map((handoff) => [handoffKey(handoff), handoff] as const));
+  for (const handoff of incoming) byKey.set(handoffKey(handoff), handoff);
+  return [...byKey.values()];
+}
+
+/** A full or since-cursor snapshot: `replace` drops what the feed held, as after a reset. */
+export interface ApplyBoardStreamOptions {
+  readonly replace?: boolean;
+}
+
+/**
+ * True when an entry skips past the next cursor: the server's bus dropped events, so the feed
+ * must resync from a snapshot rather than advance over the hole.
+ */
+export function boardStreamHasGap(state: BoardFeedState, event: BoardStreamEvent): boolean {
+  return event.type === "entry" && state.cursor > 0 && event.cursor > state.cursor + 1;
 }
 
 /**
@@ -1425,14 +1475,18 @@ function appendHandoffs(
 export function applyBoardStreamEvent(
   state: BoardFeedState,
   event: BoardStreamEvent,
+  options: ApplyBoardStreamOptions = {},
 ): BoardFeedState {
   switch (event.type) {
     case "snapshot":
       return {
-        entries: appendEntries(state.entries, event.snapshot.entries),
-        handoffs: appendHandoffs(state.handoffs, event.snapshot.handoffs),
+        entries: appendEntries(options.replace ? [] : state.entries, event.snapshot.entries),
+        // The server sends every live handoff in each snapshot, so one it removed disappears.
+        handoffs: upsertHandoffs([], event.snapshot.handoffs),
         telemetry: event.snapshot.telemetry,
-        cursor: Math.max(state.cursor, event.snapshot.cursor),
+        cursor: options.replace
+          ? event.snapshot.cursor
+          : Math.max(state.cursor, event.snapshot.cursor),
         connected: true,
       };
     case "entry":
@@ -1443,11 +1497,12 @@ export function applyBoardStreamEvent(
         connected: true,
       };
     case "handoff":
-      return { ...state, handoffs: appendHandoffs(state.handoffs, [event.handoff]) };
+      return { ...state, handoffs: upsertHandoffs(state.handoffs, [event.handoff]) };
     case "telemetry":
       return { ...state, telemetry: event.telemetry };
     case "reset":
-      // The server's sequence restarted or moved behind us: drop what we hold and resume from 0.
+      // The server's sequence restarted or moved behind us: drop what we hold, resume from 0 and
+      // let the replacement snapshot fill the feed.
       return { ...state, entries: [], handoffs: [], cursor: 0 };
   }
 }
@@ -1466,10 +1521,68 @@ export function mergeBoardFeeds(feeds: ReadonlyArray<BoardFeedState>): {
   return {
     entries: dedupeBoardEntries(feeds.flatMap((feed) => feed.entries)),
     handoffs: feeds.reduce<ReadonlyArray<BoardHandoffMeta>>(
-      (all, feed) => appendHandoffs(all, feed.handoffs),
+      (all, feed) => upsertHandoffs(all, feed.handoffs),
       [],
     ),
     telemetry: [...telemetryByHost.values()],
     connected: feeds.some((feed) => feed.connected),
   };
+}
+
+/** Resolves after `ms`, or at once when `signal` aborts; never leaves a listener behind. */
+export function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** The same message to the same thread is the same command, however often it is retried. */
+export function deliveryCommandId(messageId: MessageId): CommandId {
+  return CommandId.make(`agent-chat:${messageId}`);
+}
+
+/**
+ * One draft sent to several agents. When a later target fails, a retry of the same draft skips
+ * the targets that already have it and reuses each target's message id (and so its command id),
+ * so the server's command receipt drops a resend and nobody gets it twice.
+ */
+export interface DeliveryBatch {
+  readonly messageIds: Map<string, MessageId>;
+  readonly delivered: Set<string>;
+}
+
+/**
+ * Sends the draft to every target the batch has not delivered to. `send` resolves `true` only
+ * once the thread accepted the turn; an interrupted send stops the run and stays pending, so the
+ * result is `false` and a retry sends it again with the same ids. A thrown failure propagates.
+ */
+export async function deliverToTargets<T extends { readonly id: string }>(
+  batch: DeliveryBatch,
+  targets: ReadonlyArray<T>,
+  send: (target: T, messageId: MessageId) => Promise<boolean>,
+  makeMessageId: () => MessageId,
+): Promise<boolean> {
+  for (const target of targets) {
+    if (batch.delivered.has(target.id)) continue;
+    let messageId = batch.messageIds.get(target.id);
+    if (messageId === undefined) {
+      messageId = makeMessageId();
+      batch.messageIds.set(target.id, messageId);
+    }
+    if (!(await send(target, messageId))) return false;
+    batch.delivered.add(target.id);
+  }
+  return true;
 }

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Low-level fs.watch, O_NOFOLLOW fstat, bounded pread, O_APPEND fsync, and optional nvidia-smi probe require Node builtins directly.
+// @effect-diagnostics nodeBuiltinImport:off - Low-level fs.watch, O_NOFOLLOW/O_NONBLOCK fstat, bounded pread, O_APPEND fsync, and optional nvidia-smi probe require Node builtins directly.
 import {
   type AgentOrgTier,
   type BoardAuditMeta,
@@ -49,9 +49,11 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 
 const MAX_CACHED_ENTRIES = 500;
 const MAX_LINE_BYTES = 64 * 1024;
-const MAX_READ_CHUNK_BYTES = 1024 * 1024;
+const MAX_READ_CHUNK_BYTES = 256 * 1024;
+const MAX_EVENTS_PER_REFRESH = 128;
 const MAX_REGISTERED_SOURCES = 32;
 const MAX_HANDOFF_BYTES = 256 * 1024;
+const MAX_SOURCE_LABEL_LENGTH = 160;
 const PUBSUB_SLIDING_CAPACITY = 256;
 const POLL_INTERVAL_MS = 1_500;
 const GPU_CACHE_TTL_MS = 10_000;
@@ -156,6 +158,11 @@ interface WatchedSource {
   watcher: NodeFS.FSWatcher | null;
 }
 
+interface CachedEntryRecord {
+  readonly sourceId: string;
+  readonly entry: BoardEntry;
+}
+
 function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   const rel = NodePath.relative(rootPath, candidatePath);
   return rel === "" || (!rel.startsWith("..") && !NodePath.isAbsolute(rel));
@@ -184,10 +191,64 @@ function resolveNearestExistingRealpath(targetPath: string): string {
 }
 
 /**
+ * Walks every directory component beneath the matching pinned root, rejecting any symlink
+ * ancestor component (and optionally creating missing subdirectories step-by-step).
+ */
+function ensureNoSymlinkAncestors(
+  targetPath: string,
+  normalizedRoots: ReadonlyArray<string>,
+  createMissingDirs: boolean,
+): string {
+  const matchedRoot = normalizedRoots.find((root) => isWithinRoot(targetPath, root));
+  if (!matchedRoot) {
+    throw new BoardPathValidationError({
+      message: "Source path resolves outside allowed workspace directories.",
+    });
+  }
+  const rel = NodePath.relative(matchedRoot, targetPath);
+  const parts = rel.split(NodePath.sep).filter((part) => part.length > 0);
+  const dirParts = parts.slice(0, -1);
+
+  let current = matchedRoot;
+  if (NodeFS.existsSync(current)) {
+    const rootStat = NodeFS.lstatSync(current);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new BoardPathValidationError({
+        message: "Allowed root directory is invalid or a symbolic link.",
+      });
+    }
+  } else if (createMissingDirs) {
+    NodeFS.mkdirSync(current, { recursive: true });
+  }
+
+  for (const segment of dirParts) {
+    current = NodePath.join(current, segment);
+    if (NodeFS.existsSync(current)) {
+      const st = NodeFS.lstatSync(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new BoardPathValidationError({
+          message: "Ancestor path component is a symbolic link or non-directory.",
+        });
+      }
+    } else if (createMissingDirs) {
+      NodeFS.mkdirSync(current, { mode: 0o700 });
+      const st = NodeFS.lstatSync(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new BoardPathValidationError({
+          message: "Created ancestor component failed directory verification.",
+        });
+      }
+    } else {
+      break;
+    }
+  }
+  return matchedRoot;
+}
+
+/**
  * Validates that a registered board/warroom/handoff path is absolute, contains no null bytes
- * or traversal segments, uses an expected filename/extension, resolves strictly within
- * one of the configured allowed root directories (blocking symlink escapes), and if it exists
- * is a regular file (rejecting directories, FIFOs, sockets, devices, and symlinks escaping roots).
+ * or traversal segments, uses an expected filename/extension, has no symlink ancestors beneath
+ * a pinned allowed root, and if it exists is a regular file.
  */
 export function validateBoardSourcePath(
   rawPath: string,
@@ -222,12 +283,7 @@ export function validateBoardSourcePath(
   const resolved = resolveNearestExistingRealpath(normalized);
   const normalizedRoots = normalizeAllowedRoots(allowedRoots);
 
-  const allowed = normalizedRoots.some((root) => isWithinRoot(resolved, root));
-  if (!allowed) {
-    throw new BoardPathValidationError({
-      message: "Source path resolves outside allowed workspace directories.",
-    });
-  }
+  ensureNoSymlinkAncestors(resolved, normalizedRoots, false);
 
   if (NodeFS.existsSync(normalized)) {
     const lstat = NodeFS.lstatSync(normalized);
@@ -247,8 +303,9 @@ export function validateBoardSourcePath(
 }
 
 /**
- * Re-verifies the parent directory realpath stays inside allowedRoots and opens the target
- * with O_NOFOLLOW, then verifies fstat().isFile() on the opened descriptor before any I/O.
+ * Re-verifies every ancestor beneath the pinned root without following symlinks, opens with
+ * O_NOFOLLOW | O_NONBLOCK (preventing FIFO stalls and final-component symlinks), verifies
+ * fstat().isFile(), and re-verifies the opened descriptor inode matches the realpath inside root.
  */
 function openValidatedFile(
   targetPath: string,
@@ -257,25 +314,19 @@ function openValidatedFile(
   mode: "read" | "append",
 ): { readonly fd: number; readonly stat: NodeFS.Stats } {
   const verifiedPath = validateBoardSourcePath(targetPath, kind, allowedRoots);
-  const parentDir = NodePath.dirname(verifiedPath);
-  if (mode === "append") {
-    NodeFS.mkdirSync(parentDir, { recursive: true });
-    // Re-check parent realpath after mkdir to defeat ancestor symlink swap.
-    const parentReal = NodeFS.realpathSync(parentDir);
-    const normalizedRoots = normalizeAllowedRoots(allowedRoots);
-    if (!normalizedRoots.some((root) => isWithinRoot(parentReal, root))) {
-      throw new BoardPathValidationError({
-        message: "Parent directory resolved outside allowed workspace directories.",
-      });
-    }
-  }
+  const normalizedRoots = normalizeAllowedRoots(allowedRoots);
+  const pinnedRoot = ensureNoSymlinkAncestors(verifiedPath, normalizedRoots, mode === "append");
 
   const noFollow = NodeFS.constants.O_NOFOLLOW ?? 0;
   const nonBlock = NodeFS.constants.O_NONBLOCK ?? 0;
   const flags =
     mode === "read"
       ? NodeFS.constants.O_RDONLY | noFollow | nonBlock
-      : NodeFS.constants.O_WRONLY | NodeFS.constants.O_APPEND | NodeFS.constants.O_CREAT | noFollow;
+      : NodeFS.constants.O_WRONLY |
+        NodeFS.constants.O_APPEND |
+        NodeFS.constants.O_CREAT |
+        noFollow |
+        nonBlock;
 
   const fd = NodeFS.openSync(verifiedPath, flags, 0o600);
   try {
@@ -283,6 +334,18 @@ function openValidatedFile(
     if (!stat.isFile()) {
       throw new BoardPathValidationError({
         message: "Opened board target is not a regular file.",
+      });
+    }
+    const postReal = NodeFS.realpathSync(verifiedPath);
+    if (!isWithinRoot(postReal, pinnedRoot)) {
+      throw new BoardPathValidationError({
+        message: "Opened target resolved outside pinned allowed root.",
+      });
+    }
+    const pathStat = NodeFS.lstatSync(postReal);
+    if (pathStat.dev !== stat.dev || pathStat.ino !== stat.ino) {
+      throw new BoardPathValidationError({
+        message: "Target file changed concurrently during open.",
       });
     }
     return { fd, stat };
@@ -336,6 +399,7 @@ function parseJsonlLine(
   byteOffset: number,
   seq: number,
   fallbackIso: string,
+  authenticatedUserIds: ReadonlySet<string>,
   environmentId?: EnvironmentId,
 ): BoardEntry | null {
   if (!line.trim() || Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) return null;
@@ -352,10 +416,14 @@ function parseJsonlLine(
   const host = safeString(obj.host, 120) ?? NodeOS.hostname().split(".")[0] ?? "local";
   const mission = safeString(obj.mission, 120) ?? source.mission ?? "general";
   const from = safeString(obj.from ?? obj.sender ?? obj.author, 120) ?? "agent";
-  const authorKind = normalizeAuthorKind(obj.authorKind);
-  const kind = normalizeKind(obj.kind);
-
   const id = safeString(obj.id, 160) ?? makeDeterministicEntryId(source.id, byteOffset, line);
+
+  // Never trust an imported JSONL record claiming authorKind user unless minted by authenticated HTTP post.
+  const rawAuthorKind = normalizeAuthorKind(obj.authorKind);
+  const authorKind: BoardAuthorKind | undefined =
+    rawAuthorKind === "user" ? (authenticatedUserIds.has(id) ? "user" : "agent") : rawAuthorKind;
+
+  const kind = normalizeKind(obj.kind);
   const projectSlug = safeString(obj.projectSlug ?? obj.project, 120);
   const room = safeString(obj.room, 120);
   const tier = normalizeTier(obj.tier);
@@ -460,6 +528,12 @@ function parseHandoffFd(
   };
 }
 
+function clampSourceLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= MAX_SOURCE_LABEL_LENGTH) return trimmed;
+  return trimmed.slice(-MAX_SOURCE_LABEL_LENGTH);
+}
+
 export function resolveDefaultBoardPath(stateDir: string): string {
   const fromEnv = process.env.T3_BOARD_PATH?.trim();
   if (fromEnv) return NodePath.resolve(fromEnv);
@@ -501,13 +575,12 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
 ) {
   const services = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(services);
-  // Bounded sliding bus prevents slow SSE clients from retaining unbounded memory.
   const pubsub = yield* PubSub.sliding<BoardStreamEvent>(PUBSUB_SLIDING_CAPACITY);
   const sources = new Map<string, WatchedSource>();
-  const entries: BoardEntry[] = [];
+  const records: CachedEntryRecord[] = [];
   const seenIds = new Set<string>();
+  const authenticatedUserIds = new Set<string>();
   const handoffs = new Map<string, BoardHandoffMeta>();
-  // Monotonic ordered cursor across all sources so resume never mixes per-file byte offsets.
   let nextSeq = 0;
 
   let gpuCache: {
@@ -524,7 +597,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
 
   const primarySource: WatchedSource = {
     id: "primary",
-    label: NodePath.basename(primaryPath),
+    label: clampSourceLabel(NodePath.basename(primaryPath)),
     kind: "board",
     path: primaryPath,
     byteOffset: 0,
@@ -589,32 +662,43 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     };
   });
 
-  const pushEntry = (entry: BoardEntry): boolean => {
+  const evictSourceEntries = (sourceId: string) => {
+    for (let i = records.length - 1; i >= 0; i--) {
+      const rec = records[i];
+      if (rec && rec.sourceId === sourceId) {
+        seenIds.delete(rec.entry.id);
+        records.splice(i, 1);
+      }
+    }
+  };
+
+  const pushEntry = (sourceId: string, entry: BoardEntry): boolean => {
     if (seenIds.has(entry.id)) return false;
     seenIds.add(entry.id);
-    entries.push(entry);
-    while (entries.length > MAX_CACHED_ENTRIES) {
-      const removed = entries.shift();
-      if (removed) seenIds.delete(removed.id);
+    records.push({ sourceId, entry });
+    while (records.length > MAX_CACHED_ENTRIES) {
+      const removed = records.shift();
+      if (removed) seenIds.delete(removed.entry.id);
     }
     return true;
   };
 
-  const readJsonlSource = (
+  const readJsonlSourceBatch = (
     source: WatchedSource,
     emitEvents: boolean,
     fallbackIso: string,
-  ): ReadonlyArray<BoardStreamEvent> => {
+  ): { readonly events: ReadonlyArray<BoardStreamEvent>; readonly hasMore: boolean } => {
     const emitted: BoardStreamEvent[] = [];
     if (!NodeFS.existsSync(source.path)) {
       if (source.byteOffset > 0) {
         source.byteOffset = 0;
         source.fileIdentity = null;
+        evictSourceEntries(source.id);
         if (emitEvents) {
           emitted.push({ type: "reset", cursor: nextSeq, reason: "source-missing" });
         }
       }
-      return emitted;
+      return { events: emitted, hasMore: false };
     }
 
     const { fd, stat } = openValidatedFile(source.path, source.kind, options.allowedRoots, "read");
@@ -627,10 +711,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       if (rotated) {
         source.byteOffset = 0;
         source.fileIdentity = identity;
-        if (source.id === "primary") {
-          entries.length = 0;
-          seenIds.clear();
-        }
+        evictSourceEntries(source.id);
         if (emitEvents) {
           emitted.push({ type: "reset", cursor: nextSeq, reason: "rotated-or-truncated" });
         }
@@ -638,62 +719,66 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
         source.fileIdentity = identity;
       }
 
-      if (stat.size === source.byteOffset) return emitted;
-
-      // Read in bounded chunks so large unread files never trigger unbounded allocations.
-      const reusableBuf = Buffer.alloc(
-        Math.min(MAX_READ_CHUNK_BYTES, stat.size - source.byteOffset),
-      );
-      while (source.byteOffset < stat.size) {
-        const remaining = stat.size - source.byteOffset;
-        const chunkLen = Math.min(reusableBuf.length, remaining);
-        const bytesRead = NodeFS.readSync(fd, reusableBuf, 0, chunkLen, source.byteOffset);
-        if (bytesRead <= 0) break;
-
-        const slice = reusableBuf.subarray(0, bytesRead);
-        const lastNewline = slice.lastIndexOf(0x0a);
-        if (lastNewline === -1) {
-          // If a single unread line already exceeds MAX_LINE_BYTES without newline, advance past it safely.
-          if (bytesRead >= MAX_LINE_BYTES) {
-            source.byteOffset += bytesRead;
-            continue;
-          }
-          break;
-        }
-
-        const completeSlice = slice.subarray(0, lastNewline + 1);
-        const startOffset = source.byteOffset;
-        let lineStart = 0;
-
-        for (let i = 0; i < completeSlice.length; i++) {
-          if (completeSlice[i] === 0x0a) {
-            const lineBuf = completeSlice.subarray(lineStart, i);
-            const lineOffset = startOffset + lineStart;
-            const lineStr = lineBuf.toString("utf8").replace(/\r$/, "");
-            const candidateSeq = nextSeq + 1;
-            const entry = parseJsonlLine(
-              lineStr,
-              source,
-              lineOffset,
-              candidateSeq,
-              fallbackIso,
-              options.environmentId,
-            );
-            if (entry && pushEntry(entry)) {
-              nextSeq = candidateSeq;
-              if (emitEvents) {
-                emitted.push({ type: "entry", entry, cursor: nextSeq });
-              }
-            }
-            lineStart = i + 1;
-          }
-        }
-
-        source.byteOffset = startOffset + completeSlice.length;
+      if (stat.size === source.byteOffset) {
+        return { events: emitted, hasMore: false };
       }
 
+      const remaining = stat.size - source.byteOffset;
+      const chunkLen = Math.min(MAX_READ_CHUNK_BYTES, remaining);
+      const buf = Buffer.alloc(chunkLen);
+      const bytesRead = NodeFS.readSync(fd, buf, 0, chunkLen, source.byteOffset);
+      if (bytesRead <= 0) {
+        return { events: emitted, hasMore: false };
+      }
+
+      const slice = buf.subarray(0, bytesRead);
+      const lastNewline = slice.lastIndexOf(0x0a);
+      if (lastNewline === -1) {
+        if (bytesRead >= MAX_LINE_BYTES) {
+          source.byteOffset += bytesRead;
+          return { events: emitted, hasMore: source.byteOffset < stat.size };
+        }
+        return { events: emitted, hasMore: false };
+      }
+
+      const startOffset = source.byteOffset;
+      let lineStart = 0;
+      let acceptedInBatch = 0;
+      let consumedBytes = 0;
+
+      for (let i = 0; i <= lastNewline; i++) {
+        if (slice[i] === 0x0a) {
+          const lineBuf = slice.subarray(lineStart, i);
+          const lineOffset = startOffset + lineStart;
+          const lineStr = lineBuf.toString("utf8").replace(/\r$/, "");
+          const candidateSeq = nextSeq + 1;
+          const entry = parseJsonlLine(
+            lineStr,
+            source,
+            lineOffset,
+            candidateSeq,
+            fallbackIso,
+            authenticatedUserIds,
+            options.environmentId,
+          );
+          consumedBytes = i + 1;
+          lineStart = i + 1;
+          if (entry && pushEntry(source.id, entry)) {
+            nextSeq = candidateSeq;
+            acceptedInBatch++;
+            if (emitEvents) {
+              emitted.push({ type: "entry", entry, cursor: nextSeq });
+            }
+            if (acceptedInBatch >= MAX_EVENTS_PER_REFRESH) {
+              break;
+            }
+          }
+        }
+      }
+
+      source.byteOffset = startOffset + consumedBytes;
       source.updatedAt = stat.mtime.toISOString();
-      return emitted;
+      return { events: emitted, hasMore: source.byteOffset < stat.size };
     } finally {
       NodeFS.closeSync(fd);
     }
@@ -703,15 +788,30 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     source: WatchedSource,
     emitEvents: boolean,
   ): ReadonlyArray<BoardStreamEvent> => {
-    if (!NodeFS.existsSync(source.path)) return [];
+    if (!NodeFS.existsSync(source.path)) {
+      if (handoffs.delete(source.id)) {
+        source.updatedAt = null;
+        source.byteOffset = 0;
+        source.fileIdentity = null;
+        return emitEvents ? [{ type: "reset", cursor: nextSeq, reason: "handoff-removed" }] : [];
+      }
+      return [];
+    }
     const { fd, stat } = openValidatedFile(source.path, "handoff", options.allowedRoots, "read");
     try {
       const mtime = stat.mtime.toISOString();
-      if (source.updatedAt === mtime && source.byteOffset === stat.size) return [];
+      const identity = `${stat.dev}:${stat.ino}`;
+      if (
+        source.updatedAt === mtime &&
+        source.byteOffset === stat.size &&
+        source.fileIdentity === identity
+      ) {
+        return [];
+      }
       const parsed = parseHandoffFd(fd, stat, source);
       source.updatedAt = mtime;
       source.byteOffset = stat.size;
-      source.fileIdentity = `${stat.dev}:${stat.ino}`;
+      source.fileIdentity = identity;
       if (!parsed) return [];
       handoffs.set(source.id, parsed);
       return emitEvents ? [{ type: "handoff", handoff: parsed }] : [];
@@ -724,18 +824,37 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     source: WatchedSource,
     emitEvents: boolean,
   ) {
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    const events = yield* Effect.sync(() => {
-      try {
-        return source.kind === "handoff"
-          ? readHandoffSource(source, emitEvents)
-          : readJsonlSource(source, emitEvents, nowIso);
-      } catch {
-        return [] as ReadonlyArray<BoardStreamEvent>;
+    if (source.kind === "handoff") {
+      const events = yield* Effect.sync(() => {
+        try {
+          return readHandoffSource(source, emitEvents);
+        } catch {
+          return [] as ReadonlyArray<BoardStreamEvent>;
+        }
+      });
+      if (events.length > 0) {
+        yield* Effect.forEach(events, (event) => PubSub.publish(pubsub, event), { discard: true });
       }
-    });
-    if (events.length > 0) {
-      yield* Effect.forEach(events, (event) => PubSub.publish(pubsub, event), { discard: true });
+      return;
+    }
+
+    const maxBatches = 16;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const nowIso = DateTime.formatIso(yield* DateTime.now);
+      const result = yield* Effect.sync(() => {
+        try {
+          return readJsonlSourceBatch(source, emitEvents, nowIso);
+        } catch {
+          return { events: [] as ReadonlyArray<BoardStreamEvent>, hasMore: false };
+        }
+      });
+      if (result.events.length > 0) {
+        yield* Effect.forEach(result.events, (event) => PubSub.publish(pubsub, event), {
+          discard: true,
+        });
+      }
+      if (!result.hasMore) break;
+      yield* Effect.yieldNow;
     }
   });
 
@@ -763,7 +882,6 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     }
   };
 
-  // Initial load before any subscribers attach.
   yield* refreshAll(false);
   attachWatcher(primarySource);
 
@@ -797,10 +915,9 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const buildSnapshot = Effect.fn("BoardStreamService.snapshot")(function* (
     query?: BoardSnapshotOptions,
   ) {
-    // Always publish newly ingested updates so snapshot reads never swallow events from live subscribers.
     yield* refreshAll(true);
     const telemetry = yield* sampleTelemetry;
-    let filtered = entries.slice();
+    let filtered = records.map((rec) => rec.entry);
     if (query?.mission) {
       const target = query.mission.toLowerCase();
       filtered = filtered.filter(
@@ -819,9 +936,11 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     }
     const limit = Math.min(500, Math.max(1, query?.limit ?? 200));
     const sliced = filtered.length > limit ? filtered.slice(-limit) : filtered;
+    const snapshotCursor =
+      sliced.length > 0 ? (sliced[sliced.length - 1]?.seq ?? nextSeq) : nextSeq;
     return {
       entries: sliced,
-      cursor: nextSeq,
+      cursor: snapshotCursor,
       sources: buildSourcesList(),
       handoffs: [...handoffs.values()],
       telemetry,
@@ -843,8 +962,18 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     const host = NodeOS.hostname().split(".")[0] ?? "local";
     const kind: BoardEntryKind = input.kind ?? "chat";
     const authorKind: BoardAuthorKind = postOptions?.authorKind ?? "agent";
+    const entryId = `srv:${NodeCrypto.randomUUID()}`;
+    if (authorKind === "user") {
+      authenticatedUserIds.add(entryId);
+      while (authenticatedUserIds.size > MAX_CACHED_ENTRIES * 2) {
+        const oldest = authenticatedUserIds.values().next().value;
+        if (oldest === undefined) break;
+        authenticatedUserIds.delete(oldest);
+      }
+    }
 
     const rawRecord: Record<string, unknown> = {
+      id: entryId,
       ts: nowIso,
       host,
       mission: input.mission,
@@ -882,18 +1011,39 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       });
     }
 
-    const writtenOffset = yield* Effect.try({
+    yield* Effect.try({
       try: () => {
-        const { fd, stat } = openValidatedFile(
+        let needsLeadingNewline = false;
+        if (NodeFS.existsSync(targetSource.path)) {
+          const check = openValidatedFile(
+            targetSource.path,
+            targetSource.kind,
+            options.allowedRoots,
+            "read",
+          );
+          try {
+            if (check.stat.size > 0) {
+              const tail = Buffer.alloc(1);
+              const readCount = NodeFS.readSync(check.fd, tail, 0, 1, check.stat.size - 1);
+              if (readCount === 1 && tail[0] !== 0x0a) {
+                needsLeadingNewline = true;
+              }
+            }
+          } finally {
+            NodeFS.closeSync(check.fd);
+          }
+        }
+
+        const { fd } = openValidatedFile(
           targetSource.path,
           targetSource.kind,
           options.allowedRoots,
           "append",
         );
         try {
-          NodeFS.writeSync(fd, `${serialized}\n`, null, "utf8");
+          const payload = needsLeadingNewline ? `\n${serialized}\n` : `${serialized}\n`;
+          NodeFS.writeSync(fd, payload, null, "utf8");
           NodeFS.fsyncSync(fd);
-          return stat.size;
         } finally {
           NodeFS.closeSync(fd);
         }
@@ -909,30 +1059,17 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     attachWatcher(targetSource);
     yield* refreshSource(targetSource, true);
 
-    const matched =
-      entries.find(
-        (item) =>
-          item.byteOffset === writtenOffset && item.ts === nowIso && item.from === input.from,
-      ) ??
-      parseJsonlLine(
-        serialized,
-        targetSource,
-        writtenOffset,
-        nextSeq,
-        nowIso,
-        options.environmentId,
-      );
-
+    const matched = records.find((rec) => rec.entry.id === entryId)?.entry;
     if (!matched) {
       return yield* new BoardOperationError({
-        message: "Posted board entry could not be decoded after append.",
+        message: "Posted board entry was not confirmed in the ingested feed.",
       });
     }
 
     return {
       ok: true as const,
       entry: matched,
-      cursor: nextSeq,
+      cursor: matched.seq ?? nextSeq,
     };
   });
 
@@ -970,9 +1107,10 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     }
 
     const id = `${input.kind}-${NodeCrypto.createHash("sha256").update(resolved).digest("hex").slice(0, 10)}`;
-    const label =
+    const rawLabel =
       input.label?.trim() ||
       `${NodePath.basename(NodePath.dirname(resolved))}/${NodePath.basename(resolved)}`;
+    const label = clampSourceLabel(rawLabel);
 
     const watched: WatchedSource = {
       id,
@@ -1005,7 +1143,6 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const subscribe = (
     sinceCursor?: number,
   ): Effect.Effect<Stream.Stream<BoardStreamEvent>, BoardOperationError> => {
-    // Subscribe to the live bus BEFORE capturing the snapshot boundary so no event is missed between snapshot and live stream.
     const liveStream = Stream.unwrap(
       Effect.gen(function* () {
         const sub = yield* PubSub.subscribe(pubsub);
@@ -1013,10 +1150,20 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
           sinceCursor !== undefined && sinceCursor > 0 ? { sinceCursor } : undefined,
         );
         const boundaryCursor = snap.cursor;
+        const oldestCachedSeq = records[0]?.entry.seq ?? 0;
+        const missedRingWindow =
+          sinceCursor !== undefined &&
+          sinceCursor > 0 &&
+          oldestCachedSeq > 0 &&
+          sinceCursor + 1 < oldestCachedSeq;
 
         const initialEvents: BoardStreamEvent[] = [];
-        if (sinceCursor !== undefined && sinceCursor > boundaryCursor) {
-          initialEvents.push({ type: "reset", cursor: boundaryCursor, reason: "cursor-ahead" });
+        if ((sinceCursor !== undefined && sinceCursor > boundaryCursor) || missedRingWindow) {
+          initialEvents.push({
+            type: "reset",
+            cursor: boundaryCursor,
+            reason: missedRingWindow ? "cursor-evicted" : "cursor-ahead",
+          });
           const fullSnap = yield* buildSnapshot();
           initialEvents.push({ type: "snapshot", snapshot: fullSnap });
         } else {

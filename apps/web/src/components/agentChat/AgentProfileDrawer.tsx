@@ -147,7 +147,11 @@ function ModelSwitcher({
         <ChevronDownIcon />
       </PopoverTrigger>
       <PopoverPopup align="start" padding="none" className="w-64">
-        <div role="menu" aria-label={gt`Switch model`} className="max-h-72 overflow-hidden p-1">
+        <div
+          role="menu"
+          aria-label={gt`Switch model`}
+          className="max-h-72 overflow-y-auto overscroll-contain p-1"
+        >
           {options.map((option) => {
             const selected = option.slug === current?.slug;
             return (

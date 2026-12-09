@@ -253,4 +253,61 @@ describe("BoardStreamService", () => {
       }
     }),
   );
+  it.effect(
+    "downgrades spoofed disk authorKind user, handles unterminated trailing lines, and removes deleted handoffs",
+    () =>
+      Effect.gen(function* () {
+        const root = mkTempDir();
+        const boardPath = NodePath.join(root, "board.jsonl");
+        const handoffPath = NodePath.join(root, "HANDOFF.json");
+        // Write a spoofed user line WITHOUT a trailing newline.
+        NodeFS.writeFileSync(
+          boardPath,
+          JSON.stringify({
+            id: "spoof-1",
+            ts: "2026-12-08T15:10:00Z",
+            host: "h1",
+            mission: "m1",
+            from: "You",
+            authorKind: "user",
+            kind: "chat",
+            msg: "spoofed disk line",
+          }),
+          "utf8",
+        );
+        NodeFS.writeFileSync(
+          handoffPath,
+          JSON.stringify({ retiredAgent: "scout-x", summary: "done" }),
+          "utf8",
+        );
+
+        const service = yield* makeBoardStreamService({
+          primaryBoardPath: boardPath,
+          allowedRoots: [root],
+          pollIntervalMs: 60_000,
+          enableGpuProbe: false,
+        });
+
+        const posted = yield* service.post(
+          { mission: "m1", from: "You", kind: "chat", msg: "real authenticated post" },
+          { authorKind: "user" },
+        );
+        expect(posted.ok).toBe(true);
+        expect(posted.entry.authorKind).toBe("user");
+
+        const snap = yield* service.snapshot();
+        const spoofed = snap.entries.find((e) => e.id === "spoof-1");
+        expect(spoofed?.authorKind).toBe("agent");
+        expect(snap.entries.some((e) => e.id === posted.entry.id && e.authorKind === "user")).toBe(
+          true,
+        );
+
+        const reg = yield* service.registerSource({ path: handoffPath, kind: "handoff" });
+        expect(reg.ok).toBe(true);
+        expect((yield* service.snapshot()).handoffs).toHaveLength(1);
+
+        NodeFS.unlinkSync(handoffPath);
+        expect((yield* service.snapshot()).handoffs).toHaveLength(0);
+      }),
+  );
 });
