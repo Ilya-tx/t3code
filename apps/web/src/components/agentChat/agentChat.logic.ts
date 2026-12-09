@@ -1441,7 +1441,7 @@ function appendEntries(
 }
 
 function handoffKey(handoff: BoardHandoffMeta): string {
-  return `${handoff.retiredAgent}\u0000${handoff.handoffPath}`;
+  return handoff.handoffPath;
 }
 
 /** Adds new handoffs and replaces any with the same source key in place, so updates land. */

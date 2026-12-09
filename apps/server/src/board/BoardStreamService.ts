@@ -168,13 +168,35 @@ function isWithinRoot(candidatePath: string, rootPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !NodePath.isAbsolute(rel));
 }
 
-function normalizeAllowedRoots(allowedRoots: ReadonlyArray<string>): ReadonlyArray<string> {
+interface PinnedRoot {
+  readonly path: string;
+  readonly dev?: number | undefined;
+  readonly ino?: number | undefined;
+}
+
+function pinAllowedRoots(allowedRoots: ReadonlyArray<string>): ReadonlyArray<PinnedRoot> {
   return allowedRoots
     .filter((root) => root.length > 0)
     .map((root) => {
       const abs = NodePath.resolve(root);
-      return NodeFS.existsSync(abs) ? NodeFS.realpathSync(abs) : abs;
+      if (!NodeFS.existsSync(abs)) return { path: abs };
+      const real = NodeFS.realpathSync(abs);
+      const st = NodeFS.lstatSync(real);
+      return { path: real, dev: st.dev, ino: st.ino };
     });
+}
+
+function assertPinnedRootUnchanged(root: PinnedRoot): void {
+  if (root.dev === undefined || root.ino === undefined) return;
+  if (!NodeFS.existsSync(root.path)) {
+    throw new BoardPathValidationError({ message: "Pinned allowed root no longer exists." });
+  }
+  const st = NodeFS.lstatSync(root.path);
+  if (st.isSymbolicLink() || !st.isDirectory() || st.dev !== root.dev || st.ino !== root.ino) {
+    throw new BoardPathValidationError({
+      message: "Pinned allowed root changed or was redirected.",
+    });
+  }
 }
 
 function resolveNearestExistingRealpath(targetPath: string): string {
@@ -196,20 +218,21 @@ function resolveNearestExistingRealpath(targetPath: string): string {
  */
 function ensureNoSymlinkAncestors(
   targetPath: string,
-  normalizedRoots: ReadonlyArray<string>,
+  pinnedRoots: ReadonlyArray<PinnedRoot>,
   createMissingDirs: boolean,
-): string {
-  const matchedRoot = normalizedRoots.find((root) => isWithinRoot(targetPath, root));
+): PinnedRoot {
+  const matchedRoot = pinnedRoots.find((root) => isWithinRoot(targetPath, root.path));
   if (!matchedRoot) {
     throw new BoardPathValidationError({
       message: "Source path resolves outside allowed workspace directories.",
     });
   }
-  const rel = NodePath.relative(matchedRoot, targetPath);
+  assertPinnedRootUnchanged(matchedRoot);
+  const rel = NodePath.relative(matchedRoot.path, targetPath);
   const parts = rel.split(NodePath.sep).filter((part) => part.length > 0);
   const dirParts = parts.slice(0, -1);
 
-  let current = matchedRoot;
+  let current = matchedRoot.path;
   if (NodeFS.existsSync(current)) {
     const rootStat = NodeFS.lstatSync(current);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -254,6 +277,7 @@ export function validateBoardSourcePath(
   rawPath: string,
   kind: "board" | "warroom" | "handoff",
   allowedRoots: ReadonlyArray<string>,
+  pinnedRootsInput?: ReadonlyArray<PinnedRoot>,
 ): string {
   if (!rawPath || rawPath.includes("\0")) {
     throw new BoardPathValidationError({ message: "Source path is empty or contains null bytes." });
@@ -280,10 +304,10 @@ export function validateBoardSourcePath(
   }
 
   const normalized = NodePath.resolve(rawPath);
+  const pinnedRoots = pinnedRootsInput ?? pinAllowedRoots(allowedRoots);
+  // Walk ancestors on the resolved path against pinned roots before resolving target.
   const resolved = resolveNearestExistingRealpath(normalized);
-  const normalizedRoots = normalizeAllowedRoots(allowedRoots);
-
-  ensureNoSymlinkAncestors(resolved, normalizedRoots, false);
+  ensureNoSymlinkAncestors(resolved, pinnedRoots, false);
 
   if (NodeFS.existsSync(normalized)) {
     const lstat = NodeFS.lstatSync(normalized);
@@ -311,11 +335,11 @@ function openValidatedFile(
   targetPath: string,
   kind: "board" | "warroom" | "handoff",
   allowedRoots: ReadonlyArray<string>,
+  pinnedRoots: ReadonlyArray<PinnedRoot>,
   mode: "read" | "append",
 ): { readonly fd: number; readonly stat: NodeFS.Stats } {
-  const verifiedPath = validateBoardSourcePath(targetPath, kind, allowedRoots);
-  const normalizedRoots = normalizeAllowedRoots(allowedRoots);
-  const pinnedRoot = ensureNoSymlinkAncestors(verifiedPath, normalizedRoots, mode === "append");
+  const verifiedPath = validateBoardSourcePath(targetPath, kind, allowedRoots, pinnedRoots);
+  const pinnedRoot = ensureNoSymlinkAncestors(verifiedPath, pinnedRoots, mode === "append");
 
   const noFollow = NodeFS.constants.O_NOFOLLOW ?? 0;
   const nonBlock = NodeFS.constants.O_NONBLOCK ?? 0;
@@ -336,8 +360,9 @@ function openValidatedFile(
         message: "Opened board target is not a regular file.",
       });
     }
+    assertPinnedRootUnchanged(pinnedRoot);
     const postReal = NodeFS.realpathSync(verifiedPath);
-    if (!isWithinRoot(postReal, pinnedRoot)) {
+    if (!isWithinRoot(postReal, pinnedRoot.path)) {
       throw new BoardPathValidationError({
         message: "Opened target resolved outside pinned allowed root.",
       });
@@ -385,6 +410,14 @@ function safeString(raw: unknown, maxLen: number): string | undefined {
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
+function makeUserAuthToken(id: string, from: string, msg: string, ts: string): string {
+  const digest = NodeCrypto.createHash("sha256")
+    .update(`${id}\0${from}\0${msg}\0${ts}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `${id}:${digest}`;
+}
+
 function makeDeterministicEntryId(sourceId: string, byteOffset: number, line: string): string {
   const hash = NodeCrypto.createHash("sha256")
     .update(`${sourceId}:${byteOffset}:${line}`)
@@ -421,7 +454,11 @@ function parseJsonlLine(
   // Never trust an imported JSONL record claiming authorKind user unless minted by authenticated HTTP post.
   const rawAuthorKind = normalizeAuthorKind(obj.authorKind);
   const authorKind: BoardAuthorKind | undefined =
-    rawAuthorKind === "user" ? (authenticatedUserIds.has(id) ? "user" : "agent") : rawAuthorKind;
+    rawAuthorKind === "user"
+      ? authenticatedUserIds.has(makeUserAuthToken(id, from, msg, ts))
+        ? "user"
+        : "agent"
+      : rawAuthorKind;
 
   const kind = normalizeKind(obj.kind);
   const projectSlug = safeString(obj.projectSlug ?? obj.project, 120);
@@ -501,7 +538,8 @@ function parseHandoffFd(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   const retiredAgent =
-    safeString(obj.retiredAgent ?? obj.agent ?? obj.from ?? obj.role, 120) ?? source.label;
+    safeString(obj.retiredAgent ?? obj.agent ?? obj.from ?? obj.role, 120) ??
+    source.label.slice(0, 120);
   const contextUsedK =
     typeof obj.contextUsedK === "number" &&
     Number.isFinite(obj.contextUsedK) &&
@@ -579,9 +617,11 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const sources = new Map<string, WatchedSource>();
   const records: CachedEntryRecord[] = [];
   const seenIds = new Set<string>();
+  const pinnedRoots = pinAllowedRoots(options.allowedRoots);
   const authenticatedUserIds = new Set<string>();
   const handoffs = new Map<string, BoardHandoffMeta>();
   let nextSeq = 0;
+  let lastResetSeq = 0;
 
   let gpuCache: {
     sampledAtMs: number;
@@ -593,6 +633,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     options.primaryBoardPath,
     "board",
     options.allowedRoots,
+    pinnedRoots,
   );
 
   const primarySource: WatchedSource = {
@@ -694,6 +735,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
         source.byteOffset = 0;
         source.fileIdentity = null;
         evictSourceEntries(source.id);
+        lastResetSeq = nextSeq + 1;
         if (emitEvents) {
           emitted.push({ type: "reset", cursor: nextSeq, reason: "source-missing" });
         }
@@ -701,7 +743,13 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       return { events: emitted, hasMore: false };
     }
 
-    const { fd, stat } = openValidatedFile(source.path, source.kind, options.allowedRoots, "read");
+    const { fd, stat } = openValidatedFile(
+      source.path,
+      source.kind,
+      options.allowedRoots,
+      pinnedRoots,
+      "read",
+    );
     try {
       const identity = `${stat.dev}:${stat.ino}`;
       const rotated =
@@ -712,6 +760,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
         source.byteOffset = 0;
         source.fileIdentity = identity;
         evictSourceEntries(source.id);
+        lastResetSeq = nextSeq + 1;
         if (emitEvents) {
           emitted.push({ type: "reset", cursor: nextSeq, reason: "rotated-or-truncated" });
         }
@@ -797,7 +846,13 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       }
       return [];
     }
-    const { fd, stat } = openValidatedFile(source.path, "handoff", options.allowedRoots, "read");
+    const { fd, stat } = openValidatedFile(
+      source.path,
+      "handoff",
+      options.allowedRoots,
+      pinnedRoots,
+      "read",
+    );
     try {
       const mtime = stat.mtime.toISOString();
       const identity = `${stat.dev}:${stat.ino}`;
@@ -935,7 +990,16 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       filtered = filtered.filter((entry) => entry.seq === undefined || entry.seq > minSeq);
     }
     const limit = Math.min(500, Math.max(1, query?.limit ?? 200));
-    const sliced = filtered.length > limit ? filtered.slice(-limit) : filtered;
+    const isCatchUp =
+      query?.sinceCursor !== undefined &&
+      Number.isFinite(query.sinceCursor) &&
+      query.sinceCursor > 0;
+    const sliced =
+      filtered.length > limit
+        ? isCatchUp
+          ? filtered.slice(0, limit)
+          : filtered.slice(-limit)
+        : filtered;
     const snapshotCursor =
       sliced.length > 0 ? (sliced[sliced.length - 1]?.seq ?? nextSeq) : nextSeq;
     return {
@@ -964,7 +1028,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     const authorKind: BoardAuthorKind = postOptions?.authorKind ?? "agent";
     const entryId = `srv:${NodeCrypto.randomUUID()}`;
     if (authorKind === "user") {
-      authenticatedUserIds.add(entryId);
+      authenticatedUserIds.add(makeUserAuthToken(entryId, input.from, input.msg, nowIso));
       while (authenticatedUserIds.size > MAX_CACHED_ENTRIES * 2) {
         const oldest = authenticatedUserIds.values().next().value;
         if (oldest === undefined) break;
@@ -1011,6 +1075,9 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
       });
     }
 
+    // Drain any unread backlog first so the newly appended record is confirmed cleanly in-order.
+    yield* refreshSource(targetSource, true);
+
     yield* Effect.try({
       try: () => {
         let needsLeadingNewline = false;
@@ -1019,6 +1086,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
             targetSource.path,
             targetSource.kind,
             options.allowedRoots,
+            pinnedRoots,
             "read",
           );
           try {
@@ -1038,6 +1106,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
           targetSource.path,
           targetSource.kind,
           options.allowedRoots,
+          pinnedRoots,
           "append",
         );
         try {
@@ -1077,7 +1146,7 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
     input: BoardRegisterSourceRequest,
   ) {
     const resolved = yield* Effect.try({
-      try: () => validateBoardSourcePath(input.path, input.kind, options.allowedRoots),
+      try: () => validateBoardSourcePath(input.path, input.kind, options.allowedRoots, pinnedRoots),
       catch: (cause) =>
         isBoardPathValidationError(cause)
           ? cause
@@ -1156,13 +1225,23 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
           sinceCursor > 0 &&
           oldestCachedSeq > 0 &&
           sinceCursor + 1 < oldestCachedSeq;
+        const missedRotation =
+          sinceCursor !== undefined && sinceCursor > 0 && lastResetSeq > sinceCursor;
 
         const initialEvents: BoardStreamEvent[] = [];
-        if ((sinceCursor !== undefined && sinceCursor > boundaryCursor) || missedRingWindow) {
+        if (
+          (sinceCursor !== undefined && sinceCursor > boundaryCursor) ||
+          missedRingWindow ||
+          missedRotation
+        ) {
           initialEvents.push({
             type: "reset",
             cursor: boundaryCursor,
-            reason: missedRingWindow ? "cursor-evicted" : "cursor-ahead",
+            reason: missedRotation
+              ? "rotated-while-disconnected"
+              : missedRingWindow
+                ? "cursor-evicted"
+                : "cursor-ahead",
           });
           const fullSnap = yield* buildSnapshot();
           initialEvents.push({ type: "snapshot", snapshot: fullSnap });
