@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "instructions": {
+    "all": "~/rules/all.md",
+    "seats": { "front-door": "~/rules/front-door.md" }
+  },
+  "seats": {
+    "front-door": {
+      "tagPrefix": "front-door:",
+      "write": "deny",
+      "writeAllow": ["/notes/[\\w.-]+\\.md$"],
+      "commands": {
+        "maxPerTurn": 3,
+        "allow": ["^git (status|log|diff|show)\\b", "^ls\\b"]
+      },
+      "reason": "The front door builds nothing. Hand this to an orchestrator thread."
+    }
+  },
+  "rules": [
+    {
+      "id": "force-push",
+      "verdict": "deny",
+      "reason": "Force push is never allowed.",
+      "match": { "command": "^git\\b.* push\\b.*( --force| -f\\b)" }
+    },
+    {
+      "id": "keys",
+      "verdict": "ask",
+      "reason": "This opens a key file.",
+      "match": { "path": "(^|/)[\\w.-]+\\.(key|pem)$" },
+      "unless": { "path": "/fixtures/" }
+    },
+    {
+      "id": "mcp-send",
+      "verdict": "ask",
+      "reason": "Sending needs the owner.",
+      "match": { "mcpTool": "(send_message|send_email|reply|forward)$" },
+      "unless": { "mcpTool": "draft_reply$" }
+    }
+  ]
+}

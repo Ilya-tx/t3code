@@ -10,7 +10,7 @@ export type GuardRuleVerdict = typeof GuardRuleVerdict.Type;
 export const GuardMatch = Schema.Struct({
   /** Shell text: the whole command and each of its segments. */
   command: Schema.optionalKey(TrimmedNonEmptyString),
-  /** Any path the call names. */
+  /** Files the call names. A command's words are not paths, except the files it redirects into. */
   path: Schema.optionalKey(TrimmedNonEmptyString),
   /** Paths the call writes. */
   writePath: Schema.optionalKey(TrimmedNonEmptyString),
