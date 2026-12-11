@@ -59,7 +59,8 @@ export const serveCodexGuardHook = Effect.fn("CodexGuardHook.serve")(function* <
   socketPath: string,
   refusalOf: (hook: CodexGuardHookInput) => Effect.Effect<string | undefined, E, R>,
 ) {
-  const server = yield* NodeHttpServer.make(() => NodeHttp.createServer(), { path: socketPath });
+  const listener = NodeHttp.createServer();
+  const server = yield* NodeHttpServer.make(() => listener, { path: socketPath });
   yield* server.serve(
     HttpServerRequest.schemaBodyJson(CodexGuardHookInput).pipe(
       Effect.flatMap(refusalOf),
@@ -74,6 +75,10 @@ export const serveCodexGuardHook = Effect.fn("CodexGuardHook.serve")(function* <
               },
             }),
       ),
+      // A hook Codex drops takes its question to the person with it.
+      Effect.interruptible,
     ),
   );
+  // Otherwise the listener waits for questions nobody is left to answer.
+  yield* Effect.addFinalizer(() => Effect.sync(() => listener.closeAllConnections()));
 });

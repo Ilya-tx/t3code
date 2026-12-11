@@ -14535,9 +14535,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const command = inputRecordValue(nativeToolInput, "command");
           const prompt =
             (typeof command === "string" && command.trim() !== "" ? command : undefined) ??
-            callbackOptions.title ??
-            callbackOptions.description ??
-            callbackOptions.decisionReason ??
+            // The card shows the guard's reason apart, so its prompt names the call.
+            (guardAsk === undefined
+              ? (callbackOptions.title ??
+                callbackOptions.description ??
+                callbackOptions.decisionReason)
+              : undefined) ??
             summarizeClaudeToolRequest(toolName, nativeToolInput);
           const artifacts = yield* buildApprovalRequestArtifacts({
             context,

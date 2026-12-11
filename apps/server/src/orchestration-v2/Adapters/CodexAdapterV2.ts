@@ -8704,23 +8704,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           yield* Ref.update(pendingRuntimeRequests, (current) =>
             new Map(current).set(requestId, { type: "approval", requestKind, decision: answer }),
           );
-          yield* emitProviderEvent({
-            type: "node.updated",
-            driver: CODEX_PROVIDER,
-            node: artifacts.node,
-          });
-          yield* emitProviderEvent({
-            type: "turn_item.updated",
-            driver: CODEX_PROVIDER,
-            turnItem: artifacts.turnItem,
-          });
-          yield* emitProviderEvent({
-            type: "runtime_request.updated",
-            driver: CODEX_PROVIDER,
-            threadId: artifacts.node.threadId,
-            runtimeRequest: artifacts.request,
-          });
+          const emitCard = (card: typeof artifacts) =>
+            Effect.forEach(
+              [
+                { type: "node.updated", driver: CODEX_PROVIDER, node: card.node },
+                { type: "turn_item.updated", driver: CODEX_PROVIDER, turnItem: card.turnItem },
+                {
+                  type: "runtime_request.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: card.node.threadId,
+                  runtimeRequest: card.request,
+                },
+              ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+              emitProviderEvent,
+              { discard: true },
+            );
+          yield* emitCard(artifacts);
           const answered = yield* Deferred.await(answer).pipe(
+            // Codex drops the hook when the turn is stopped, and the card with it.
+            Effect.onInterrupt(() =>
+              DateTime.now.pipe(
+                Effect.flatMap((now) =>
+                  emitCard({
+                    node: { ...artifacts.node, status: "cancelled", completedAt: now },
+                    turnItem: {
+                      ...artifacts.turnItem,
+                      status: "cancelled",
+                      completedAt: now,
+                      updatedAt: now,
+                    },
+                    request: { ...artifacts.request, status: "cancelled", resolvedAt: now },
+                  }),
+                ),
+              ),
+            ),
             Effect.ensuring(
               Ref.update(pendingRuntimeRequests, (current) => {
                 const updated = new Map(current);

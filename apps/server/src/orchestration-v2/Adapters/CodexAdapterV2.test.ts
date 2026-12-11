@@ -1269,6 +1269,7 @@ describe("CodexAdapterV2 guard", () => {
                 );
               },
             );
+            request.on("error", () => resume(Effect.succeed({ status: undefined, body: "" })));
             request.end(
               JSON.stringify({
                 session_id: nativeThreadId,
@@ -1279,6 +1280,7 @@ describe("CodexAdapterV2 guard", () => {
                 tool_use_id: `call-${command}`,
               }),
             );
+            return Effect.sync(() => request.destroy());
           },
         );
       const reasonOf = ({ body }: { readonly body: string }) =>
@@ -1303,6 +1305,16 @@ describe("CodexAdapterV2 guard", () => {
         else assert.include(reasonOf(answer), "declined");
       }
       assert.deepEqual(answers, [true, false]);
+
+      const dropped = yield* Effect.forkChild(runHook("ask"));
+      const droppedRequest = yield* Queue.take(pending);
+      yield* Fiber.interrupt(dropped);
+      const withdrawn = yield* Queue.take(pending);
+      assert.equal(withdrawn.id, droppedRequest.id);
+      assert.equal(withdrawn.status, "cancelled");
+      // Left waiting, so closing the session has to drop it.
+      yield* Effect.forkScoped(runHook("ask"));
+      yield* Queue.take(pending);
       assert.deepEqual([...new Set(turns)], [`run-${attemptId}`]);
     }).pipe(
       Effect.scoped,
