@@ -10,6 +10,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -32,6 +33,7 @@ export const layer = Layer.effect(
     );
     // Optional so hosts built without the preview layer still construct.
     const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
+    const guard = yield* Effect.serviceOption(Guard.Guard);
     // Optional like the services above; without it the bundled policy still applies.
     const manifest = yield* Effect.serviceOption(ModelManifest.ModelManifest);
     const currentManifest = Option.match(manifest, {
@@ -63,6 +65,10 @@ export const layer = Layer.effect(
       ...Option.match(portDiscovery, {
         onNone: () => ({}),
         onSome: (discovery) => ({ trackAgent: discovery.trackAgent }),
+      }),
+      ...Option.match(guard, {
+        onNone: () => ({}),
+        onSome: (service) => ({ guard: service }),
       }),
       resolveAttachmentPath: (attachment) =>
         resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment }),

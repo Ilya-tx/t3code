@@ -47,6 +47,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type { ProviderGuard } from "@t3tools/provider-core/server/guard";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -2438,6 +2439,108 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       );
       assert.equal(finished?.type === "turn_item.updated" && finished.turnItem.status, "completed");
       assert.lengthOf(offers, 1, "one wake is one run");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("lets the guard decide a full-access permission request", () =>
+    Effect.gen(function* () {
+      const seen: Array<unknown> = [];
+      const guard: ProviderGuard = {
+        active: Effect.succeed(true),
+        instructions: () => Effect.succeed(""),
+        check: ({ threadId, provider, turn, call }) =>
+          Effect.sync(() => {
+            seen.push({ threadId, provider, turn, kind: call.kind, cwd: call.cwd });
+            if (call.command === "refuse it")
+              return { verdict: "deny", ruleId: "no", reason: "Not here." };
+            if (call.command === "ask first")
+              return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
+            return { verdict: "allow" };
+          }),
+        answered: ({ approved, decision }) =>
+          Effect.sync(() => void seen.push({ approved, verdict: decision.verdict })),
+      };
+      const host = yield* ProviderHost.ProviderHost;
+      const { session, command, usage, send, startTurn, until, throughTerminal, prompts, ...rest } =
+        yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, { ...host, guard }),
+        );
+      const request = (commandLine: string) =>
+        rest.requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: `call_${commandLine}`,
+              kind: "execute",
+              title: commandLine,
+              rawInput: { CommandLine: commandLine },
+            },
+            options: [
+              { optionId: "always", name: "Always", kind: "allow_always" },
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: `request ${commandLine}`, method: "session/request_permission" },
+        );
+      const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
+      yield* startTurn(1, false);
+
+      assert.deepEqual(yield* request("run it"), selected("allow"));
+      assert.deepEqual(yield* request("refuse it"), selected("deny"));
+
+      const asked = yield* request("ask first").pipe(Effect.forkScoped({ startImmediately: true }));
+      const card = (yield* until(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+      )).at(-1);
+      if (card?.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
+        return yield* Effect.die("the guard's ask must show an approval card");
+      }
+      assert.equal(card.turnItem.reason, "Needs the owner.");
+      assert.deepEqual(
+        card.turnItem.options?.map(({ decision }) => decision),
+        ["accept", "decline"],
+      );
+      yield* session
+        .respondToRuntimeRequest({
+          requestId: card.turnItem.requestId,
+          decision: "acceptForSession",
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.deepEqual(yield* Fiber.join(asked), selected("allow"));
+
+      const call = {
+        threadId: rest.threadId,
+        provider: "antigravity",
+        turn: "run-antigravity-wake-1",
+        kind: "command",
+        cwd: process.cwd(),
+      };
+      assert.deepEqual(seen, [call, call, call, { approved: true, verdict: "ask" }]);
+
+      yield* send({ sessionUpdate: "tool_call_update", ...command, status: "completed" });
+      yield* TestClock.adjust("10 seconds");
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Done." },
+      });
+      yield* send(usage);
+      yield* TestClock.adjust("3 seconds");
+      yield* throughTerminal;
+      yield* startTurn(2, false);
+      yield* until(
+        (event) => event.type === "provider_turn.updated" && event.providerTurn.ordinal === 2,
+      );
+      assert.isTrue(
+        prompts
+          .at(-1)
+          ?.prompt.some(
+            (block) =>
+              block.type === "text" &&
+              block.text ===
+                "T3 guard refused this call (no): Not here. Do not retry it another way.",
+          ),
+      );
     }).pipe(Effect.provide(layerSession)),
   );
 
