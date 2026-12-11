@@ -59,6 +59,12 @@ const file: GuardFile = {
       seats: ["front-door"],
     },
     { id: "keys", verdict: "deny", reason: "Secret.", match: { path: "/\\.ssh/|\\.env$" } },
+    {
+      id: "contract",
+      verdict: "ask",
+      reason: "The owner reads it first.",
+      match: { writePath: "/contract\\.md$" },
+    },
     { id: "etc", verdict: "deny", reason: "System.", match: { writePath: "^/etc/" } },
     {
       id: "both",
@@ -101,6 +107,7 @@ describe("evaluateGuard", () => {
   it.each<[string, GuardCall, string]>([
     ["nothing matches", command("ls"), "allow"],
     ["ask", command("shipit now"), "ask ship-ask"],
+    ["ask about a write", write("/home/u/contract.md"), "ask contract"],
     ["deny beats an earlier ask", command("shipit now --hard"), "deny ship-hard"],
     ["case is ignored", command("SHIPIT NOW"), "ask ship-ask"],
     ["a later segment", command("cd x && sudo y"), "deny sudo"],
@@ -129,7 +136,27 @@ describe("evaluateGuard", () => {
 
   it.each<[string, GuardCall, number, string]>([
     ["a seat's rule", mcp("mail", "board"), 0, "deny board"],
-    ["a rule before the lock", command("shipit now"), 0, "ask ship-ask"],
+    ["a deny rule before the lock", command("sudo x"), 0, "deny sudo"],
+    ["the lock before an ask rule", command("shipit now"), 0, "deny seat:front-door:command"],
+    [
+      "a write an ask rule also matches",
+      write("/home/u/contract.md"),
+      0,
+      "deny seat:front-door:write",
+    ],
+    ["an ask rule the lock allows", command("git log shipit now"), 0, "ask ship-ask"],
+    [
+      "an unnamed target the lock forbids",
+      { ...command("npm test"), unresolved: true },
+      0,
+      "deny seat:front-door:command",
+    ],
+    [
+      "an unnamed target the lock allows",
+      { ...mcp("t3-code", "tool_call"), unresolved: true },
+      0,
+      "ask unknown-target",
+    ],
     ["a read", read("/home/u/a"), 0, "allow"],
     ["an MCP call", mcp("t3-code", "delegate_task"), 9, "allow"],
     ["a write", write("/home/u/a"), 0, "deny seat:front-door:write"],
@@ -262,7 +289,7 @@ describe("Guard", () => {
       for (const _ of [1, 2, 3]) assert.equal((yield* ask(command("ls"))).verdict, "allow");
       assert.equal((yield* ask(command("ls"))).verdict, "deny");
       assert.equal((yield* ask(command("ls"), "run-2")).verdict, "allow");
-      const call = command(`shipit now ${"x".repeat(400)}`);
+      const call = command(`git log shipit now ${"x".repeat(400)}`);
       const decision = yield* ask(call, "run-3");
       yield* service.answered({ threadId, provider: "test", call, decision, approved: false });
 

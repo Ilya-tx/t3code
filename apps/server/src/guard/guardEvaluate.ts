@@ -200,7 +200,10 @@ function seatLock(
     : undefined;
 }
 
-/** Any matching deny, else any matching ask, else the seat's lock, else allow. */
+/**
+ * Any matching deny, else the seat's lock, else any matching ask, else allow. The lock comes before
+ * the asks so that approving a rule's question can never carry a call past what the seat may do.
+ */
 export function evaluateGuard(input: {
   readonly guard: CompiledGuard;
   readonly call: GuardCall;
@@ -218,7 +221,20 @@ export function evaluateGuard(input: {
       !isExcused(rule, call, home),
   );
   const denied = matching.find(({ verdict }) => verdict === "deny");
-  if (denied === undefined && call.unresolved) {
+  if (denied !== undefined) {
+    return { verdict: "deny", ruleId: denied.id, reason: denied.reason, ...seatPart };
+  }
+  const seat = guard.seats.find(({ name }) => name === input.seat);
+  const lock = seat && seatLock(seat, call, input.commandsUsed, home);
+  if (seat !== undefined && lock !== undefined) {
+    return {
+      verdict: "deny",
+      ruleId: `seat:${seat.name}:${lock.what}`,
+      reason: seat.reason === undefined ? lock.detail : `${lock.detail} ${seat.reason}`,
+      seat: seat.name,
+    };
+  }
+  if (call.unresolved) {
     return {
       verdict: "ask",
       ruleId: "unknown-target",
@@ -226,17 +242,8 @@ export function evaluateGuard(input: {
       ...seatPart,
     };
   }
-  const rule = denied ?? matching[0];
-  if (rule !== undefined) {
-    return { verdict: rule.verdict, ruleId: rule.id, reason: rule.reason, ...seatPart };
-  }
-  const seat = guard.seats.find(({ name }) => name === input.seat);
-  const lock = seat && seatLock(seat, call, input.commandsUsed, home);
-  if (seat === undefined || lock === undefined) return { verdict: "allow" };
-  return {
-    verdict: "deny",
-    ruleId: `seat:${seat.name}:${lock.what}`,
-    reason: seat.reason === undefined ? lock.detail : `${lock.detail} ${seat.reason}`,
-    seat: seat.name,
-  };
+  const asked = matching[0];
+  return asked === undefined
+    ? { verdict: "allow" }
+    : { verdict: asked.verdict, ruleId: asked.id, reason: asked.reason, ...seatPart };
 }

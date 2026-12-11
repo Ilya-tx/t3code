@@ -18,8 +18,8 @@ It stops accidents, not an agent set on getting round it: a pattern cannot see w
 ## Order
 
 1. Any `deny` rule that matches.
-2. Any `ask` rule that matches. A call through a wrapper that does not name the tool it runs also asks.
-3. The seat's lock.
+2. The seat's lock. An approval never carries a call past it.
+3. Any `ask` rule that matches. A call through a wrapper that does not name the tool it runs also asks.
 4. Allow.
 
 Every refusal, question and answer is a line in `guard.log.jsonl` beside the file.
