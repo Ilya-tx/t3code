@@ -23374,11 +23374,8 @@
     " ativos"
   ],
   "5f120fa6b4899601": "Agentes",
-  "d368559162870905": "Nenhuma chave da ElevenLabs encontrada",
-  "f36f0f47a33c827d": "Verifique se o servidor está conectado e atualizado.",
-  "1ecdda3adb992b7f": "A ElevenLabs recusou a solicitação. Verifique a chave e os créditos.",
-  "fa89b1963e50f5d0": "A ElevenLabs está limitando as solicitações. Tente novamente em instantes.",
-  "08ab53d784ea04dc": "A ElevenLabs não conseguiu gerar o áudio.",
+  "594a2fd83d919366": "Escolha um provedor de voz em Configurações → Voz.",
+  "303f80791365a7e5": ["Nenhuma chave de API da ", ["company"], " encontrada"],
   "fd6f4e1ad5bdaff7": "Não foi possível ler a resposta em voz alta",
   "747c5a37471f5d29": "O comando falhou.",
   "2dca723ed7c7dff1": [["name"], " não tem uma thread para receber mensagens."],

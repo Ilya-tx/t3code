@@ -2,14 +2,25 @@ import { createSpeechTextStream } from "@t3tools/shared/readAloud";
 
 import type { ReadAloudItem } from "./replyTracker";
 
+/** What live voice hands the player: a reply as written, or prose made to be heard. */
+export interface Utterance {
+  /** The message it reads; null for sentences that were not handed over as a whole message. */
+  readonly messageId: string | null;
+  /** Markdown as written when `asWritten`, else plain prose. */
+  readonly text: string;
+  /** The message exactly as shown, so the player can follow it on screen. */
+  readonly asWritten: boolean;
+}
+
 /**
- * Hands sentences to the speech queue in reply order while whole messages are being cleaned up:
- * anything after a message waits for it. A failed cleanup reads the message as written.
+ * Hands utterances to the player in reply order while whole messages are being cleaned up:
+ * anything after a message waits for it. A failed or skipped cleanup reads the message as written.
+ * Each reply's budget caps what is spoken; a message over it is read only up to the cap.
  */
 export function createSpeakableFeed(options: {
-  /** Speakable prose for one finished message. */
-  readonly prepare: (text: string, signal: AbortSignal) => Promise<string>;
-  readonly speak: (sentences: ReadonlyArray<string>) => void;
+  /** Speakable prose for one finished message, or null to read it as written. */
+  readonly prepare: (text: string, signal: AbortSignal) => Promise<string | null>;
+  readonly speak: (utterance: Utterance) => void;
   /** Whether a message is still being cleaned up, so its reply is not over yet. */
   readonly onBusyChange?: (busy: boolean) => void;
 }) {
@@ -42,10 +53,10 @@ export function createSpeakableFeed(options: {
       let sentences: string[] = [];
       const flush = () => {
         if (sentences.length === 0) return;
-        const batch = sentences;
+        const utterance = { messageId: null, text: sentences.join(" "), asWritten: false };
         sentences = [];
-        if (pending === 0) options.speak(batch);
-        else later(signal, () => options.speak(batch));
+        if (pending === 0) options.speak(utterance);
+        else later(signal, () => options.speak(utterance));
       };
       for (const item of items) {
         if (typeof item === "string") {
@@ -53,11 +64,18 @@ export function createSpeakableFeed(options: {
           continue;
         }
         flush();
-        const spoken = options.prepare(item.reply, signal).catch(() => item.reply);
+        const spoken = options.prepare(item.reply, signal).catch(() => null);
         later(signal, async () => {
-          const text = await spoken;
-          if (!signal.aborted)
-            options.speak(item.budget.take(createSpeechTextStream().finish(text)));
+          const prose = await spoken;
+          if (signal.aborted) return;
+          const said = createSpeechTextStream().finish(prose ?? item.reply);
+          const allowed = item.budget.take(said);
+          if (allowed.length === 0) return;
+          options.speak(
+            prose === null && allowed.length === said.length
+              ? { messageId: item.messageId, text: item.reply, asWritten: true }
+              : { messageId: item.messageId, text: allowed.join(" "), asWritten: false },
+          );
         });
       }
       flush();

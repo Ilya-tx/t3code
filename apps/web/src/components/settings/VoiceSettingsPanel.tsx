@@ -21,7 +21,6 @@ import {
   CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
-  DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
   DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
   type EnvironmentId,
   type EnvironmentSpeechModel,
@@ -157,13 +156,6 @@ const SHORTCUT_MODES: Record<VoiceShortcutMode, { label: string | Msg; hint: str
     hint: msg("Tap to start, tap to stop"),
   },
 };
-// How long a hands-free turn waits after the person stops talking.
-const HANDS_FREE_PAUSES: ReadonlyArray<{ ms: number; label: string | Msg }> = [
-  { ms: 900, label: msg({ context: "pause before a spoken message is sent" })`Short` },
-  { ms: 1_400, label: msg({ context: "pause before a spoken message is sent" })`Normal` },
-  { ms: 2_200, label: msg({ context: "pause before a spoken message is sent" })`Long` },
-  { ms: 3_200, label: msg({ context: "pause before a spoken message is sent" })`Very long` },
-];
 const UNLOAD_LABELS: Record<SpeechModelUnloadTimeout, string | Msg> = {
   never: msg({ context: "unload the speech model" })`Never`,
   immediately: msg("Immediately"),
@@ -2030,130 +2022,6 @@ export function VoiceSettingsPanel() {
         </AdvancedSettings>
       </SettingsSection>
       <ReadAloudSettingsSection />
-
-      <SettingsSection id="voice-read-aloud" title={gt`Read aloud`}>
-        <SettingsRow
-          {...setting("read-aloud-cleanup")}
-          description={gt`Turns Markdown, file paths, and jargon into natural spoken English before a reply is read aloud. Sends each finished reply to the cleanup model.`}
-          control={
-            <Switch
-              aria-label={gt`Make replies speakable`}
-              checked={settings.readAloudCleanupEnabled}
-              onCheckedChange={(checked) =>
-                void updateClientSettings({ readAloudCleanupEnabled: checked })
-              }
-            />
-          }
-        />
-        {settings.readAloudCleanupEnabled ? (
-          <SettingsRow
-            title={gt`Instructions`}
-            description={
-              settings.readAloudCleanupPrompt.mode === "custom"
-                ? gt`Your own instructions for spoken replies.`
-                : gt`Keep every verdict, number, and question; drop code, paths, and links.`
-            }
-            control={
-              <Select
-                value={settings.readAloudCleanupPrompt.mode}
-                onValueChange={(value) => {
-                  if (value === "default" || value === "custom")
-                    void updateClientSettings({
-                      readAloudCleanupPrompt: {
-                        mode: value,
-                        customInstructions:
-                          value === "custom" &&
-                          !settings.readAloudCleanupPrompt.customInstructions.trim()
-                            ? DEFAULT_READ_ALOUD_CLEANUP_PROMPT
-                            : settings.readAloudCleanupPrompt.customInstructions,
-                      },
-                    });
-                }}
-              >
-                <SelectTrigger size="sm" aria-label={gt`Read-aloud cleanup instructions`}>
-                  <SelectValue>
-                    {settings.readAloudCleanupPrompt.mode === "custom" ? gt`Custom` : gt`Built-in`}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  <SelectItem value="default">
-                    <T>Built-in</T>
-                  </SelectItem>
-                  <SelectItem value="custom">
-                    <T>Custom</T>
-                  </SelectItem>
-                </SelectPopup>
-              </Select>
-            }
-          >
-            {settings.readAloudCleanupPrompt.mode === "custom" ? (
-              <div className="mt-3 pb-2">
-                <Textarea
-                  aria-label={gt`Custom read-aloud cleanup instructions`}
-                  maxLength={10_000}
-                  value={settings.readAloudCleanupPrompt.customInstructions}
-                  onChange={(event) =>
-                    void updateClientSettings({
-                      readAloudCleanupPrompt: {
-                        mode: "custom",
-                        customInstructions: event.target.value,
-                      },
-                    })
-                  }
-                />
-              </div>
-            ) : null}
-          </SettingsRow>
-        ) : null}
-        <SettingsRow
-          {...setting("read-aloud-hands-free")}
-          description={gt`With live voice on, listens for your next message and sends it when you stop talking. The microphone stays off while the agent works and while a reply is read aloud.`}
-          control={
-            <Switch
-              aria-label={gt`Hands-free conversation`}
-              checked={settings.readAloudHandsFree}
-              onCheckedChange={(checked) =>
-                void updateClientSettings({ readAloudHandsFree: checked })
-              }
-            />
-          }
-        />
-        {settings.readAloudHandsFree ? (
-          <SettingsRow
-            title={gt`Pause before sending`}
-            description={gt`How long you can stop talking before what you said is sent.`}
-            control={
-              <Select
-                value={String(settings.readAloudHandsFreeSilenceMs)}
-                onValueChange={(value) => {
-                  const silenceMs = Number(value);
-                  if (HANDS_FREE_PAUSES.some((pause) => pause.ms === silenceMs))
-                    void updateClientSettings({ readAloudHandsFreeSilenceMs: silenceMs });
-                }}
-              >
-                <SelectTrigger size="sm" aria-label={gt`Pause before sending`}>
-                  <SelectValue>
-                    {messages(
-                      (
-                        HANDS_FREE_PAUSES.find(
-                          (pause) => pause.ms === settings.readAloudHandsFreeSilenceMs,
-                        ) ?? HANDS_FREE_PAUSES[1]!
-                      ).label,
-                    )}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup align="end" alignItemWithTrigger={false}>
-                  {HANDS_FREE_PAUSES.map((pause) => (
-                    <SelectItem key={pause.ms} value={String(pause.ms)}>
-                      {messages(pause.label)}
-                    </SelectItem>
-                  ))}
-                </SelectPopup>
-              </Select>
-            }
-          />
-        ) : null}
-      </SettingsSection>
     </SettingsPageContainer>
   );
 }

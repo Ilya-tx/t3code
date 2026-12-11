@@ -23207,11 +23207,8 @@
     " aktiva"
   ],
   "5f120fa6b4899601": "Agenter",
-  "d368559162870905": "Ingen ElevenLabs-nyckel hittades",
-  "f36f0f47a33c827d": "Kontrollera att servern är ansluten och uppdaterad.",
-  "1ecdda3adb992b7f": "ElevenLabs nekade begäran. Kontrollera nyckeln och dess krediter.",
-  "fa89b1963e50f5d0": "ElevenLabs begränsar antalet begäranden. Försök igen om en stund.",
-  "08ab53d784ea04dc": "ElevenLabs kunde inte skapa ljudet.",
+  "594a2fd83d919366": "Välj en talleverantör i Inställningar → Röst.",
+  "303f80791365a7e5": ["Ingen API-nyckel för ", ["company"], " hittades"],
   "fd6f4e1ad5bdaff7": "Det gick inte att läsa upp svaret",
   "747c5a37471f5d29": "Kommandot misslyckades.",
   "2dca723ed7c7dff1": [["name"], " har ingen tråd att skicka meddelanden till."],

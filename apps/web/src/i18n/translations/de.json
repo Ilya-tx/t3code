@@ -23436,11 +23436,8 @@
     " aktiv"
   ],
   "5f120fa6b4899601": "Agenten",
-  "d368559162870905": "Kein ElevenLabs-Schlüssel gefunden",
-  "f36f0f47a33c827d": "Prüfe, ob der Server verbunden und aktuell ist.",
-  "1ecdda3adb992b7f": "ElevenLabs hat die Anfrage abgelehnt. Prüfe den Schlüssel und dessen Guthaben.",
-  "fa89b1963e50f5d0": "ElevenLabs begrenzt die Anfragen. Versuche es gleich noch einmal.",
-  "08ab53d784ea04dc": "ElevenLabs konnte das Audio nicht erzeugen.",
+  "594a2fd83d919366": "Wähle unter Einstellungen → Spracheingabe einen Sprachanbieter.",
+  "303f80791365a7e5": ["Kein API-Schlüssel für ", ["company"], " gefunden"],
   "fd6f4e1ad5bdaff7": "Antwort konnte nicht vorgelesen werden",
   "747c5a37471f5d29": "Der Befehl ist fehlgeschlagen.",
   "2dca723ed7c7dff1": [["name"], " hat keinen Thread für Nachrichten."],

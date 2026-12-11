@@ -2,16 +2,6 @@ import * as Schema from "effect/Schema";
 
 import { SpeechPostProcessingPromptSettings } from "./speech.ts";
 
-/** The most text one synthesis request carries; the provider bills per character. */
-export const READ_ALOUD_MAX_REQUEST_CHARS = 500;
-
-export const ReadAloudRequest = Schema.Struct({
-  text: Schema.String.check(
-    Schema.isMinLength(1),
-    Schema.isMaxLength(READ_ALOUD_MAX_REQUEST_CHARS),
-  ),
-});
-
 /** The most reply text one cleanup request carries; the spoken result is capped far lower. */
 export const READ_ALOUD_PREPARE_MAX_CHARS = 20_000;
 
@@ -46,24 +36,3 @@ Turn written-only material into speech:
 - Replace dense developer shorthand with plain words when the meaning stays the same, for example "all tests passed" instead of a test runner's summary line.
 
 Keep the reply's language. Prefer short sentences.`;
-
-export const ReadAloudStatus = Schema.Struct({ available: Schema.Boolean });
-
-export class ReadAloudError extends Schema.TaggedError<ReadAloudError>()(
-  "ReadAloudError",
-  { reason: Schema.Literals(["missing-key", "rejected-key", "rate-limit", "unavailable"]) },
-  { httpApiStatus: 422 },
-) {
-  override get message() {
-    switch (this.reason) {
-      case "missing-key":
-        return "No ElevenLabs key found";
-      case "rejected-key":
-        return "ElevenLabs refused the request. Check the key and its credits.";
-      case "rate-limit":
-        return "ElevenLabs is limiting requests. Try again shortly.";
-      case "unavailable":
-        return "ElevenLabs could not make the audio.";
-    }
-  }
-}

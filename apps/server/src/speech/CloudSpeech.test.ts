@@ -4,12 +4,14 @@ import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, SecretProviderId } from "@t3tools
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { expect, vi } from "vite-plus/test";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as MachineSpeechKey from "./machineSpeechKey.ts";
 
 // ElevenLabs takes its key in its own header; the others take a bearer token.
 const sentKey = (init: RequestInit | undefined) => {
@@ -279,5 +281,133 @@ it.effect("uploads to OpenRouter only for a listed exact model, as zero-retentio
     const wav = Buffer.from(body.input_audio.data, "base64");
     expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
     expect(wav.readInt16LE(46)).toBe(16384);
+  }),
+);
+
+const MACHINE_KEY = "sk_fake_machine_0123456789";
+const STORED_SECRET_MARKER = "•".repeat(6);
+const MARK = "UgBBYS2sOqTuMpoF3BR0";
+
+/** CloudSpeech whose machine key is `machine.key`, with ElevenLabs faked by `upstream`. */
+const withMachineKey = (machine: { key: string | undefined }) => {
+  const forget = vi.fn();
+  const upstream = vi.fn<typeof fetch>(async (input) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === "/v1/models")
+      return Response.json([{ model_id: "eleven_multilingual_v2", name: "Multilingual v2" }]);
+    if (pathname === "/v2/voices")
+      return Response.json({ voices: [{ voice_id: MARK, name: "Mark" }] });
+    return Response.json({ text: "hello" });
+  });
+  const service = CloudSpeech.CloudSpeech.pipe(
+    Effect.provide(
+      CloudSpeech.layer.pipe(
+        Layer.provide(NodeServices.layer),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+        Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+        Layer.provide(
+          Layer.succeed(
+            MachineSpeechKey.MachineSpeechKey,
+            MachineSpeechKey.MachineSpeechKey.of({
+              elevenlabs: Effect.sync(() =>
+                machine.key === undefined ? Option.none() : Option.some(Redacted.make(machine.key)),
+              ),
+              forgetElevenLabs: Effect.sync(forget),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+  return { service, upstream, forget };
+};
+
+it.effect("uses this machine's ElevenLabs key until a key is saved in settings", () =>
+  Effect.gen(function* () {
+    const fake = withMachineKey({ key: MACHINE_KEY });
+    const service = yield* fake.service;
+    const catalog = () =>
+      service
+        .synthesisModels("elevenlabs")
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    const lastKeys = (count: number) =>
+      fake.upstream.mock.calls.slice(-count).map(([, init]) => sentKey(init));
+
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    const ready = yield* catalog();
+    expect(ready.error).toBeUndefined();
+    expect(ready.defaultModel).toBe("eleven_multilingual_v2");
+    // An empty voice setting reads with the provider's default; Mark is offered by name.
+    expect(ready.models[0]?.voiceNames?.[MARK]).toBe("Mark");
+    expect(lastKeys(2)).toEqual([MACHINE_KEY, MACHINE_KEY]);
+
+    // A key typed in settings wins over the machine's.
+    yield* service.setKey("elevenlabs", Redacted.make("sk_fake_saved_key"));
+    yield* catalog();
+    expect(lastKeys(2)).toEqual(["sk_fake_saved_key", "sk_fake_saved_key"]);
+
+    // Removing it goes back to the machine's key.
+    yield* service.setKey("elevenlabs", null);
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    yield* catalog();
+    expect(lastKeys(2)).toEqual([MACHINE_KEY, MACHINE_KEY]);
+    // Other providers never use it.
+    expect((yield* service.configured).xai).toBe(false);
+  }),
+);
+
+it.effect("reads the machine key again after ElevenLabs refuses it", () =>
+  Effect.gen(function* () {
+    const fake = withMachineKey({ key: MACHINE_KEY });
+    const service = yield* fake.service;
+    fake.upstream.mockResolvedValue(new Response("refused", { status: 401 }));
+    const catalog = yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(catalog.models).toEqual([]);
+    expect(catalog.error).toContain("rejected the API key");
+    expect(fake.forget).toHaveBeenCalled();
+  }),
+);
+
+it.effect("never sends the stored-secret marker as a key", () =>
+  Effect.gen(function* () {
+    const machine = { key: undefined as string | undefined };
+    const fake = withMachineKey(machine);
+    const service = yield* fake.service;
+    // A settings value still holding the marker never reached the secret store.
+    yield* service.setKey("elevenlabs", Redacted.make(STORED_SECRET_MARKER));
+    expect((yield* service.configured).elevenlabs).toBe(false);
+    const catalog = yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(catalog.error).toContain("Add your ElevenLabs API key");
+    const spoken = yield* service
+      .stream("elevenlabs", { text: "Hello.", model: "", voice: "", speed: 1, language: "en" })
+      .pipe(
+        Stream.runDrain,
+        Effect.flip,
+        Effect.provideService(FetchHttpClient.Fetch, fake.upstream),
+      );
+    expect(spoken).toMatchObject({ provider: "elevenlabs", reason: "missing-key" });
+    const transcribed = yield* service
+      .transcribe(
+        "elevenlabs",
+        new Uint8Array(new Float32Array([0, 0.5]).buffer),
+        DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      )
+      .pipe(Effect.flip, Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(transcribed).toMatchObject({ provider: "elevenlabs", reason: "missing-key" });
+    expect(fake.upstream).not.toHaveBeenCalled();
+
+    // With a machine key, that key is sent instead, never the marker.
+    machine.key = MACHINE_KEY;
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    const sent = fake.upstream.mock.calls.map(([, init]) => sentKey(init));
+    expect(sent).toEqual([MACHINE_KEY, MACHINE_KEY]);
   }),
 );

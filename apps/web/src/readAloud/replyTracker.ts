@@ -14,6 +14,8 @@ const STOPPED_ITEMS = new Set(["interrupted", "cancelled"]);
 /** A finished message to rewrite as speech first; its sentences then draw on the reply's budget. */
 interface ReadAloudReply {
   readonly reply: string;
+  /** The message as the timeline shows it, so playback can follow it there. */
+  readonly messageId: string;
   readonly budget: ReturnType<typeof createSpeechBudget>;
 }
 
@@ -112,7 +114,7 @@ export function createReplyTracker(options: {
         speaking.delete(item.id);
         if (item.text.trim() === "") return;
         if (runId !== null) spokenRuns.add(runId);
-        speak.push({ reply: item.text, budget });
+        speak.push({ reply: item.text, messageId: item.messageId, budget });
         return;
       }
       const sentences = item.streaming ? stream.push(item.text) : stream.finish(item.text);

@@ -31,7 +31,6 @@ import {
 } from "../auth/http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
-import * as ReadAloud from "./ReadAloud.ts";
 import * as ReadAloudCleanup from "./readAloudCleanup.ts";
 import * as OpenRouterSignIn from "./OpenRouterSignIn.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -165,7 +164,6 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         }),
       );
     const postProcessing = yield* SpeechPostProcessing.SpeechPostProcessing;
-    const readAloud = yield* ReadAloud.ReadAloud;
     const readAloudCleanup = yield* ReadAloudCleanup.ReadAloudCleanup;
     const guard = Effect.fnUntraced(function* (
       endpoint: string,
@@ -495,20 +493,6 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
             .transcribe(decoded.value.pcm, decoded.value.options)
             .pipe(mapSpeechError);
           return { text };
-        }),
-      )
-      .handle(
-        "readAloudStatus",
-        Effect.fn("environment.voice.readAloudStatus")(function* (args) {
-          yield* guard(args.endpoint.name);
-          return { available: yield* readAloud.available };
-        }),
-      )
-      .handle(
-        "readAloud",
-        Effect.fn("environment.voice.readAloud")(function* (args) {
-          yield* guard(args.endpoint.name);
-          return yield* readAloud.synthesize(args.payload.text);
         }),
       )
       .handle(

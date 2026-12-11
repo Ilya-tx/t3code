@@ -1,11 +1,10 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { getCloudSpeechKeys, prepareReadAloud } from "@t3tools/client-runtime/voice-input";
 import {
-  getReadAloudStatus,
-  prepareReadAloud,
-  synthesizeReadAloud,
-} from "@t3tools/client-runtime/voice-input";
-import { ReadAloudError, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
+  CLOUD_SPEECH_PROVIDER_NAMES,
+  type EnvironmentId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 
@@ -13,34 +12,37 @@ import { toastManager } from "../components/ui/toast";
 import { getClientSettings, updateClientSettings } from "../hooks/useSettings";
 import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { readAloudController } from "../speech/readAloud";
 import { runEnvironmentSpeech } from "../speech/runEnvironmentSpeech";
 import { readPrimaryEnvironmentId } from "../state/environments";
 import { readPreparedConnection } from "../state/session";
 import { environmentThreadDetails } from "../state/threads";
-import { createAudioPlayer } from "./audioPlayer";
 import { cleanUpReply } from "./cleanUpReply";
 import { createReplyTracker } from "./replyTracker";
-import { createSpeakableFeed } from "./speakableFeed";
-import { createSpeechQueue } from "./speechQueue";
+import { createSpeakableFeed, type Utterance } from "./speakableFeed";
 
-const isReadAloudError = Schema.is(ReadAloudError);
+/*
+ * Live voice reads each new reply in the open thread through the one read-aloud player, the same
+ * one a reply's own play button uses: its provider, environment, voice, speed and word highlight.
+ * Live voice only decides what to say and when, and cleans a reply up first when asked to.
+ */
 
-/** Why read aloud last failed to start; the toggle shows it. */
-export const readAloudProblemAtom = Atom.make<"missing-key" | null>(null).pipe(
+/** Why live voice could not start, worded for the person; the toggle shows it. */
+export const readAloudProblemAtom = Atom.make<string | null>(null).pipe(
   Atom.keepAlive,
   Atom.withLabel("read-aloud-problem"),
 );
 
-/** True while a reply is audible; the toggle animates its icon. */
+/** True while the player is audible; the toggle animates its icon. */
 export const readAloudSpeakingAtom = Atom.make(false).pipe(
   Atom.keepAlive,
   Atom.withLabel("read-aloud-speaking"),
 );
 
 /**
- * True from the moment a reply has something to say until its last clip ends, including the gaps
- * while a message is cleaned up or the next sentence is synthesized. Hands-free keeps the
- * microphone closed while it holds.
+ * True from the moment a reply has something to say until the player has finished reading it,
+ * including while a message is cleaned up or speech is made, and while the player reads anything
+ * else. Hands-free keeps the microphone closed while it holds.
  */
 export const readAloudActiveAtom = Atom.make(false).pipe(
   Atom.keepAlive,
@@ -56,10 +58,6 @@ export const handsFreeArmedOwnerAtom = Atom.make<string | null>(null).pipe(
   Atom.withLabel("hands-free-armed-owner"),
 );
 
-let audible = false;
-const refreshActive = () =>
-  appAtomRegistry.set(readAloudActiveAtom, audible || feed.busy() || queue.busy());
-
 interface Watch {
   readonly key: string;
   readonly environmentId: EnvironmentId;
@@ -68,94 +66,136 @@ interface Watch {
   unsubscribe: (() => void) | null;
 }
 
+/** One utterance as the player knows it. */
+interface Reading {
+  /** The message's own id when read as written, so its button and highlight follow along. */
+  readonly id: string;
+  readonly text: string;
+}
+
 let watch: Watch | null = null;
+// Utterances wait here for the player; each is read to its end before the next starts.
+let waiting: Reading[] = [];
+let reading: Reading | null = null;
+// Moves on whenever live voice is silenced, so a reading that ends afterwards hands nothing on.
+let turn = 0;
+let loose = 0;
+
+const playerBusy = () => {
+  const { status } = readAloudController.getSnapshot();
+  return status === "loading" || status === "playing" || status === "paused";
+};
+
+function refresh() {
+  appAtomRegistry.set(
+    readAloudSpeakingAtom,
+    readAloudController.getSnapshot().status === "playing",
+  );
+  appAtomRegistry.set(
+    readAloudActiveAtom,
+    feed.busy() || waiting.length > 0 || reading !== null || playerBusy(),
+  );
+}
 
 /**
- * The key belongs to the machine running this app, so its own server speaks, also for threads on
- * other environments. A client without a local server asks the thread's environment.
+ * The key belongs to the machine running this app, so its own server cleans replies up, also for
+ * threads on other environments. A client without a local server asks the thread's environment.
  */
-function voiceConnection(threadEnvironmentId: EnvironmentId) {
+function cleanupConnection(threadEnvironmentId: EnvironmentId) {
   const primary = readPrimaryEnvironmentId();
   const prepared =
     (primary === null ? null : readPreparedConnection(primary)) ??
     readPreparedConnection(threadEnvironmentId);
-  if (prepared === null) throw new ReadAloudError({ reason: "unavailable" });
+  if (prepared === null) throw new Error("No environment to clean the reply up.");
   return prepared;
 }
 
-const player = createAudioPlayer((speaking) => {
-  appAtomRegistry.set(readAloudSpeakingAtom, speaking);
-  // A clip that outlives a failed queue still plays out.
-  audible = speaking;
-  refreshActive();
-});
-const queue = createSpeechQueue({
-  player,
-  synthesize: async (text, signal) => {
-    if (watch === null) throw new ReadAloudError({ reason: "unavailable" });
-    return runEnvironmentSpeech(synthesizeReadAloud(voiceConnection(watch.environmentId), text), {
-      signal,
-    });
-  },
-  onError: (error) => {
-    watch?.tracker.silence();
-    feed.stop();
-    reportProblem(error);
-  },
-  onBusyChange: refreshActive,
-});
-// One cleanup request per finished message, never per sentence; it falls back to the plain text.
+// One cleanup request per finished message; it falls back to the reply as written.
 const feed = createSpeakableFeed({
-  prepare: (reply, signal) =>
-    cleanUpReply(reply, (text) => {
-      if (watch === null) throw new ReadAloudError({ reason: "unavailable" });
-      return runEnvironmentSpeech(
-        prepareReadAloud(
-          voiceConnection(watch.environmentId),
-          text,
-          getClientSettings().readAloudCleanupPrompt,
-        ),
+  prepare: async (reply, signal) => {
+    const settings = getClientSettings();
+    if (!settings.readAloudCleanupEnabled || watch === null) return null;
+    const { environmentId } = watch;
+    return cleanUpReply(reply, (text) =>
+      runEnvironmentSpeech(
+        prepareReadAloud(cleanupConnection(environmentId), text, settings.readAloudCleanupPrompt),
         { signal },
-      );
-    }),
-  speak: (sentences) => queue.enqueue(sentences),
-  onBusyChange: refreshActive,
+      ),
+    );
+  },
+  speak: (utterance) => {
+    if (watch === null) return;
+    waiting.push({ id: readingId(watch.key, utterance), text: utterance.text });
+    void play();
+  },
+  onBusyChange: refresh,
 });
 
-function reportProblem(error: unknown) {
-  if (isReadAloudError(error) && error.reason === "missing-key") {
-    appAtomRegistry.set(readAloudProblemAtom, "missing-key");
-    appAtomRegistry.set(handsFreeArmedOwnerAtom, null);
-    feed.stop();
-    queue.stop();
-    void updateClientSettings({ readAloudEnabled: false });
-    toastManager.add({
-      id: "read-aloud",
-      type: "error",
-      title: m(msg("No ElevenLabs key found")),
-    });
-    return;
-  }
-  const description = !isReadAloudError(error)
-    ? m(msg("Check that the server is connected and up to date."))
-    : error.reason === "rejected-key"
-      ? m(msg("ElevenLabs refused the request. Check the key and its credits."))
-      : error.reason === "rate-limit"
-        ? m(msg("ElevenLabs is limiting requests. Try again shortly."))
-        : m(msg("ElevenLabs could not make the audio."));
-  toastManager.add({
-    id: "read-aloud",
-    type: "error",
-    title: m(msg("Could not read the reply aloud")),
-    description,
-  });
+function readingId(threadKey: string, utterance: Utterance) {
+  if (utterance.messageId === null) return `${threadKey}:live-voice:${++loose}`;
+  // As written, it is the message the timeline shows, so it reads like the message's own button.
+  return utterance.asWritten
+    ? `${threadKey}:${utterance.messageId}`
+    : `${threadKey}:${utterance.messageId}:live-voice`;
 }
+
+/** Waits until the player has nothing to read, such as a reply the person chose to hear. */
+const playerIdle = () =>
+  new Promise<void>((resolve) => {
+    if (!playerBusy()) return resolve();
+    const unsubscribe = readAloudController.subscribe(() => {
+      if (playerBusy()) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+
+async function play() {
+  if (reading !== null) return;
+  const next = waiting.shift();
+  if (next === undefined) return refresh();
+  reading = next;
+  const current = turn;
+  refresh();
+  try {
+    // A reading the person started is theirs; live voice speaks once it ends.
+    await playerIdle();
+    if (current !== turn) return;
+    await readAloudController.start(next.id, next.text, getClientSettings().readAloud);
+    if (current !== turn) return;
+    const after = readAloudController.getSnapshot();
+    if (after.id === next.id && after.status === "error") {
+      silence();
+      toastManager.add({
+        id: "read-aloud",
+        type: "error",
+        title: m(msg("Could not read the reply aloud")),
+        ...(after.error ? { description: after.error } : {}),
+      });
+    }
+  } finally {
+    reading = null;
+    void play();
+  }
+}
+
+/** Forgets what live voice still had to say, and stops the player if it is saying it. */
+function silence() {
+  turn++;
+  watch?.tracker.silence();
+  feed.stop();
+  waiting = [];
+  if (reading !== null && readAloudController.getSnapshot().id === reading.id)
+    readAloudController.stop();
+  refresh();
+}
+
+readAloudController.subscribe(refresh);
 
 function release() {
   watch?.unsubscribe?.();
   watch = null;
-  feed.stop();
-  queue.stop();
+  silence();
 }
 
 /**
@@ -169,10 +209,11 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
     watch = {
       key,
       environmentId: threadRef.environmentId,
+      // The player reads whole messages, so a cleanup can see each one entire.
       tracker: createReplyTracker({
         threadId: threadRef.threadId,
         startsEmpty: !isServerThread,
-        wholeMessages: () => getClientSettings().readAloudCleanupEnabled,
+        wholeMessages: () => true,
       }),
       holders: 0,
       unsubscribe: null,
@@ -185,10 +226,7 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
       environmentThreadDetails.stateAtom(threadRef),
       (state) => {
         const step = current.tracker.observe(state);
-        if (step.stop) {
-          feed.stop();
-          queue.stop();
-        }
+        if (step.stop) silence();
         feed.push(step.speak);
       },
       { immediate: true },
@@ -205,24 +243,34 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
 /** The user sent a message or interrupted the reply: stop talking about it. */
 export function silenceReadAloud() {
   if (watch === null) return;
-  watch.tracker.silence();
-  feed.stop();
-  queue.stop();
-  // Some browsers only allow sound after a gesture, such as this one.
-  player.unlock();
+  silence();
 }
 
-/** The user turned read aloud on: allow sound, then confirm there is a key to speak with. */
-export async function startReadAloud(threadEnvironmentId: EnvironmentId) {
-  player.unlock();
+function reportProblem(problem: string) {
+  appAtomRegistry.set(readAloudProblemAtom, problem);
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, null);
+  silence();
+  void updateClientSettings({ readAloudEnabled: false });
+  toastManager.add({ id: "read-aloud", type: "error", title: problem });
+}
+
+/** The user turned live voice on: confirm read aloud has a provider, and a key if it needs one. */
+export async function startReadAloud() {
   appAtomRegistry.set(readAloudProblemAtom, null);
+  const settings = getClientSettings().readAloud;
+  if (settings.provider === "off")
+    return reportProblem(m(msg("Choose a speech provider in Settings → Voice.")));
   void updateClientSettings({ readAloudEnabled: true });
+  if (settings.provider === "system" || settings.provider === "local") return;
+  const prepared =
+    settings.environmentId === null ? null : readPreparedConnection(settings.environmentId);
+  // Without a connection there is nothing to ask; the player says what is wrong when it reads.
+  if (prepared === null) return;
+  const company = CLOUD_SPEECH_PROVIDER_NAMES[settings.provider];
   try {
-    const status = await runEnvironmentSpeech(
-      getReadAloudStatus(voiceConnection(threadEnvironmentId)),
-    );
-    if (!status.available) reportProblem(new ReadAloudError({ reason: "missing-key" }));
-  } catch (error) {
-    reportProblem(error);
+    const keys = await runEnvironmentSpeech(getCloudSpeechKeys(prepared));
+    if (!keys[settings.provider]) reportProblem(m(msg`No ${{ company }} API key found`));
+  } catch {
+    // The player reports a failure to reach the environment when it reads.
   }
 }

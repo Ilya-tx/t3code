@@ -48,7 +48,14 @@ const state = (
       runs: Object.entries(runs).map(([id, runStatus]) => ({ id, status: runStatus })),
       visibleTurnItems: rows.map(({ visibility, ...row }) => ({
         visibility: visibility ?? "local",
-        item: { threadId, runId: "run-1", status: "running", streaming: false, ...row },
+        item: {
+          threadId,
+          runId: "run-1",
+          status: "running",
+          streaming: false,
+          messageId: `message-${row.id}`,
+          ...row,
+        },
       })),
     }),
   }) as unknown as EnvironmentThreadState;
@@ -229,6 +236,8 @@ describe("read aloud with cleanup", () => {
     expect(tracker.observe(state([said("a", "# Plan\n\nFirst. Second.")]))).toEqual(quiet);
     const step = tracker.observe(state([done("a", "# Plan\n\nFirst. Second.")]));
     expect(replies(step)).toEqual(["# Plan\n\nFirst. Second."]);
+    // Named as the timeline names it, so playback follows that message on screen.
+    expect(step.speak[0]).toMatchObject({ messageId: "message-a" });
     expect(tracker.observe(state([done("a", "# Plan\n\nFirst. Second.")]))).toEqual(quiet);
   });
 

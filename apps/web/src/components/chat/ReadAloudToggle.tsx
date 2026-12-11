@@ -36,10 +36,8 @@ export function ReadAloudThreadWatch({
 
 /** The live voice button beside the composer's microphone. */
 export function ReadAloudToggle({
-  environmentId,
   onTurnOn,
 }: {
-  environmentId: EnvironmentId;
   /** Hands-free listening starts here too, inside the press that turns live voice on. */
   onTurnOn?: (() => void) | undefined;
 }) {
@@ -65,7 +63,7 @@ export function ReadAloudToggle({
           onClick={() => {
             if (enabled) void updateClientSettings({ readAloudEnabled: false });
             else {
-              void startReadAloud(environmentId);
+              void startReadAloud();
               onTurnOn?.();
             }
           }}
@@ -78,8 +76,8 @@ export function ReadAloudToggle({
         </Button>
       }
       label={
-        problem === "missing-key"
-          ? gt`No ElevenLabs key found`
+        problem !== null && !enabled
+          ? problem
           : enabled
             ? label
             : onTurnOn

@@ -10,7 +10,6 @@ import * as Schema from "effect/Schema";
 import {
   CloudSpeechError,
   OpenRouterSignInError,
-  ReadAloudError,
   SPEECH_STREAM_PATH,
   SPEECH_SYNTHESIS_AUDIO_PATH,
   SpeechSynthesisError,
@@ -39,9 +38,6 @@ import { VoiceTranscriptionError } from "./transcription.ts";
 
 const INFERENCE_OR_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const isCloudSpeechError = Schema.is(CloudSpeechError);
-const isReadAloudError = Schema.is(ReadAloudError);
-// The environment may spend 30s on a Keychain prompt and 30s on synthesis.
-const READ_ALOUD_TIMEOUT_MS = 70_000;
 // The environment gives up on its cleanup model after 8s and answers with the plain text.
 const READ_ALOUD_PREPARE_TIMEOUT_MS = 15_000;
 const isSpeechSynthesisError = Schema.is(SpeechSynthesisError);
@@ -548,33 +544,6 @@ export const removeSpeechSynthesisModel = (prepared: PreparedConnection, modelId
     path: (urls) => urls.removeSynthesisModel(),
     run: ({ client, headers }) => client.removeSynthesisModel({ headers, payload: { modelId } }),
   });
-
-export const getReadAloudStatus = (prepared: PreparedConnection) =>
-  request({
-    group: "voice",
-    prepared,
-    method: "GET",
-    timeoutMs: READ_ALOUD_TIMEOUT_MS,
-    path: (urls) => urls.readAloudStatus(),
-    run: ({ client, headers }) => client.readAloudStatus({ headers }),
-  });
-
-/** MP3 audio of `text`, made by the environment with its own ElevenLabs key. */
-export const synthesizeReadAloud = (prepared: PreparedConnection, text: string) =>
-  request({
-    group: "voice",
-    prepared,
-    method: "POST",
-    timeoutMs: READ_ALOUD_TIMEOUT_MS,
-    path: (urls) => urls.readAloud(),
-    run: ({ client, headers }) => client.readAloud({ headers, payload: { text } }),
-  }).pipe(
-    Effect.mapError((error) =>
-      error._tag === "RemoteEnvironmentAuthFetchError" && isReadAloudError(error.cause)
-        ? error.cause
-        : error,
-    ),
-  );
 
 /**
  * A finished reply rewritten as speakable prose by the environment's cleanup model, or its plain

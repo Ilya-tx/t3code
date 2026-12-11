@@ -23366,11 +23366,8 @@
     " activos"
   ],
   "5f120fa6b4899601": "Agentes",
-  "d368559162870905": "No se encontró ninguna clave de ElevenLabs",
-  "f36f0f47a33c827d": "Comprueba que el servidor esté conectado y actualizado.",
-  "1ecdda3adb992b7f": "ElevenLabs rechazó la solicitud. Revisa la clave y sus créditos.",
-  "fa89b1963e50f5d0": "ElevenLabs está limitando las solicitudes. Vuelve a intentarlo en breve.",
-  "08ab53d784ea04dc": "ElevenLabs no pudo generar el audio.",
+  "594a2fd83d919366": "Elige un proveedor de voz en Ajustes → Voz.",
+  "303f80791365a7e5": ["No se encontró ninguna clave de API de ", ["company"]],
   "fd6f4e1ad5bdaff7": "No se pudo leer la respuesta en voz alta",
   "747c5a37471f5d29": "El comando falló.",
   "2dca723ed7c7dff1": [["name"], " no tiene ningún hilo al que escribir."],

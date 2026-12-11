@@ -609,6 +609,7 @@ it("makes replies speakable by default and edits its own instructions", async ()
   cleanup.defer(() => __setClientSettingsForTests(previous));
   __setClientSettingsForTests({
     ...previous,
+    readAloud: { ...previous.readAloud, provider: "system" },
     readAloudCleanupEnabled: true,
     readAloudCleanupPrompt: { mode: "default", customInstructions: "" },
   });
@@ -642,6 +643,7 @@ it("talks hands-free by default, with a pause that can be lengthened or turned o
   cleanup.defer(() => __setClientSettingsForTests(previous));
   __setClientSettingsForTests({
     ...previous,
+    readAloud: { ...previous.readAloud, provider: "system" },
     readAloudHandsFree: true,
     readAloudHandsFreeSilenceMs: 1_400,
   });
@@ -664,4 +666,61 @@ it("talks hands-free by default, with a pause that can be lengthened or turned o
   await expect.element(toggle).not.toBeChecked();
   await expect.element(pause).not.toBeInTheDocument();
   expect(getClientSettings().readAloudHandsFree).toBe(false);
+});
+
+it("keeps read aloud in one card: speakable replies hide Skip code blocks without losing it", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "system", skipCodeBlocks: false },
+    readAloudCleanupEnabled: true,
+    readAloudHandsFree: true,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await expect
+    .element(screen.getByRole("switch", { name: "Make replies speakable" }))
+    .toBeInTheDocument();
+  expect(document.querySelectorAll("#voice-read-aloud")).toHaveLength(0);
+  const cards = document.querySelectorAll("#read-aloud-section");
+  expect(cards).toHaveLength(1);
+  const rows = () =>
+    [...cards[0]!.querySelectorAll("h3")].map((title) => title.textContent?.trim() ?? "");
+  expect(rows()).toEqual([
+    "Speech provider",
+    "Voice",
+    "Speed",
+    "Make replies speakable",
+    "Instructions",
+    "Hands-free conversation",
+    "Pause before sending",
+    "Preview",
+  ]);
+
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  const speakable = screen.getByRole("switch", { name: "Make replies speakable" });
+  await act(() => (speakable.element() as HTMLElement).click());
+  const skip = screen.getByRole("switch", { name: "Skip code blocks when reading" });
+  // The stored choice comes back as it was.
+  await expect.element(skip).not.toBeChecked();
+  expect(rows()).toEqual([
+    "Speech provider",
+    "Voice",
+    "Speed",
+    "Make replies speakable",
+    "Skip code blocks",
+    "Hands-free conversation",
+    "Pause before sending",
+    "Preview",
+  ]);
+  await act(() => (skip.element() as HTMLElement).click());
+  expect(getClientSettings().readAloud.skipCodeBlocks).toBe(true);
+  await act(() => (speakable.element() as HTMLElement).click());
+  await expect.element(skip).not.toBeInTheDocument();
+  expect(getClientSettings().readAloud.skipCodeBlocks).toBe(true);
 });

@@ -25005,11 +25005,8 @@
     ["active"]
   ],
   "5f120fa6b4899601": "Agenci",
-  "d368559162870905": "Nie znaleziono klucza ElevenLabs",
-  "f36f0f47a33c827d": "Sprawdź, czy serwer jest połączony i aktualny.",
-  "1ecdda3adb992b7f": "ElevenLabs odrzucił żądanie. Sprawdź klucz i jego środki.",
-  "fa89b1963e50f5d0": "ElevenLabs ogranicza liczbę żądań. Spróbuj ponownie za chwilę.",
-  "08ab53d784ea04dc": "ElevenLabs nie mógł wygenerować dźwięku.",
+  "594a2fd83d919366": "Wybierz dostawcę mowy w Ustawienia → Głos.",
+  "303f80791365a7e5": ["Nie znaleziono klucza API ", ["company"]],
   "fd6f4e1ad5bdaff7": "Nie udało się odczytać odpowiedzi na głos",
   "747c5a37471f5d29": "Polecenie nie powiodło się.",
   "2dca723ed7c7dff1": [["name"], " nie ma wątku, do którego można napisać."],

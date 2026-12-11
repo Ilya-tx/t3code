@@ -5011,10 +5011,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     speechNotice={joinsSpeechControls ? speechNotice : null}
                     speechAction={joinsSpeechControls ? speechControls : null}
                   >
-                    <ReadAloudToggle
-                      environmentId={environmentId}
-                      onTurnOn={handsFreeAllowed ? handsFree.begin : undefined}
-                    />
+                    <ReadAloudToggle onTurnOn={handsFreeAllowed ? handsFree.begin : undefined} />
                     {joinsSpeechControls || !speechControls ? null : (
                       <span className="relative flex shrink-0 items-center">
                         <ComposerFloatingNotice>{speechNotice}</ComposerFloatingNotice>
