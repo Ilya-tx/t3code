@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import { repeatsAttachmentPrompt } from "./promptSuggestion.ts";
+import { claudeGuardCall } from "./claudeGuardCall.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
   dynamicToolTitle,
@@ -245,6 +246,7 @@ import {
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { guardRefusal, type ProviderGuard } from "@t3tools/provider-core/server/guard";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -2815,6 +2817,8 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  /** The server's guard, which answers before Claude Code's own permission checks. */
+  readonly onPreToolUse?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2983,9 +2987,15 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    browserInstructions ||
+    input.onStop !== undefined ||
+    input.onPreToolUse !== undefined
       ? {
           hooks: {
+            ...(input.onPreToolUse === undefined
+              ? {}
+              : { PreToolUse: [{ hooks: [input.onPreToolUse], onFailure: "block" as const }] }),
             ...(deviceInstructions || browserInstructions
               ? {
                   SubagentStart: [
@@ -4489,9 +4499,12 @@ export function claudeEffectiveQueryPolicyKey(
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
+  // So are hooks: undefined while there is no guard file.
+  guard?: { readonly instructions: string },
 ): string {
   return JSON.stringify({
     workspace,
+    guard,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -6655,6 +6668,7 @@ export interface ClaudeAdapterV2Options {
     ) => Effect.Effect<void>;
   };
   readonly installationGate?: ProviderInstallationGate.ProviderInstallationGate["Service"];
+  readonly guard?: ProviderGuard;
 }
 
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
@@ -14289,6 +14303,41 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* handleRoutedSdkMessage(input);
         });
 
+        const guard = adapterOptions.guard;
+        /** Calls the guard has Claude Code ask about, until the person answers. */
+        const guardAsks = new Map<
+          string,
+          Omit<Parameters<ProviderGuard["answered"]>[0], "approved">
+        >();
+
+        const guardToolUse = Effect.fnUntraced(function* (
+          threadId: ThreadId,
+          hookInput: Parameters<HookCallback>[0],
+        ) {
+          if (guard === undefined || hookInput.hook_event_name !== "PreToolUse") return {};
+          const subject = { threadId, provider: "claude", call: claudeGuardCall(hookInput) };
+          const turn = yield* Ref.get(activeTurn);
+          const decision = yield* guard.check({
+            ...subject,
+            turn: turn === null ? null : String(turn.input.runId),
+          });
+          // These two already wait for the person.
+          const asksAnyway =
+            hookInput.tool_name === "AskUserQuestion" || hookInput.tool_name === "ExitPlanMode";
+          if (decision.verdict === "allow" || (decision.verdict === "ask" && asksAnyway)) return {};
+          if (decision.verdict === "ask") {
+            guardAsks.set(hookInput.tool_use_id, { ...subject, decision });
+          }
+          return {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse" as const,
+              permissionDecision: decision.verdict,
+              permissionDecisionReason:
+                decision.verdict === "deny" ? guardRefusal(decision) : decision.reason,
+            },
+          };
+        });
+
         const canUseToolEffect = Effect.fn("ClaudeAdapterV2.canUseTool")(function* (
           toolName: Parameters<CanUseTool>[0],
           toolInput: Parameters<CanUseTool>[1],
@@ -14305,6 +14354,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           const nativeRequestId = callbackOptions.toolUseID;
+          const guardDecision = guardAsks.get(nativeRequestId)?.decision;
+          const guardAsk = guardDecision?.verdict === "ask" ? guardDecision : undefined;
+          const requiresApproval = guardAsk !== undefined || requiresClaudeApproval(context);
           const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
           const heldForEcho = context.heldRootFrames.length > 0;
           const startToolCall = toolName !== "Agent" && options?.startToolCall !== false;
@@ -14330,7 +14382,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             heldForEcho &&
             toolName !== "ExitPlanMode" &&
-            (toolName === "AskUserQuestion" || requiresClaudeApproval(context))
+            (toolName === "AskUserQuestion" || requiresApproval)
           ) {
             // The SDK blocks prompt echoes on permission answers; release held output except for ExitPlanMode.
             yield* releaseHeldRootFrames(context);
@@ -14447,7 +14499,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
-          if (!requiresClaudeApproval(context)) {
+          if (!requiresApproval) {
             return {
               behavior: "allow",
               updatedInput: toolInput,
@@ -14462,6 +14514,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ).trim();
           // The SDK omits the CLI's dangerousRemoval discriminator, so match its removal warnings.
           if (
+            guardAsk === undefined &&
             toolName === "Bash" &&
             activePermissionMode === "bypassPermissions" &&
             callbackOptions.matchedAskRule === undefined &&
@@ -14492,11 +14545,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeRequestId,
             requestKind,
             prompt,
-            presentation: claudeApprovalPresentation({
-              permissionMode: context.queryPolicy.permissionMode,
-              prompt,
-              callbackOptions,
-            }),
+            presentation:
+              guardAsk === undefined
+                ? claudeApprovalPresentation({
+                    permissionMode: context.queryPolicy.permissionMode,
+                    prompt,
+                    callbackOptions,
+                  })
+                : { reason: guardAsk.reason, options: CLAUDE_NO_STANDING_GRANT_OPTIONS },
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse, never>();
           yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -14546,6 +14602,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return permissionResultFromDecision({
             toolName,
             ...resolvedDecision,
+            ...(guardAsk !== undefined && resolvedDecision.decision === "acceptForSession"
+              ? { decision: "accept" as const }
+              : {}),
             toolInput,
             toolUseID: callbackOptions.toolUseID,
             managedCeiling: context.input.runtimePolicy.maxRuntimeMode !== undefined,
@@ -14556,7 +14615,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
 
         const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
-          runPromise(canUseToolEffect(toolName, toolInput, callbackOptions));
+          runPromise(
+            canUseToolEffect(toolName, toolInput, callbackOptions).pipe(
+              Effect.tap((result) => {
+                const asked = guardAsks.get(callbackOptions.toolUseID);
+                return guard === undefined || asked === undefined
+                  ? Effect.void
+                  : guard.answered({ ...asked, approved: result.behavior === "allow" });
+              }),
+              Effect.ensuring(Effect.sync(() => guardAsks.delete(callbackOptions.toolUseID))),
+            ),
+          );
 
         const onElicitationEffect = Effect.fn("ClaudeAdapterV2.onElicitation")(function* (
           request: ElicitationRequest,
@@ -15047,10 +15116,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
           });
+          const guardOptions =
+            guard !== undefined && (yield* guard.active) ? { instructions: "" } : undefined;
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             mcpOverrides,
             turnInput.runtimePolicy.workspace,
+            guardOptions,
           );
           const queryPolicyKeyWithoutWorkspace = claudeEffectiveQueryPolicyKey(
             queryPolicy,
@@ -15082,8 +15154,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             return existing;
           }
-          // A changed folder list alone must not end background work, including a finished task
-          // whose notification has not arrived yet; a later process picks the folders up.
+          // A changed folder list or guard alone must not end background work, including a finished
+          // task whose notification has not arrived yet; a later process picks the change up.
           const queryPolicyKey =
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
@@ -15323,6 +15395,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            ...(guardOptions === undefined
+              ? {}
+              : {
+                  onPreToolUse: (hookInput) =>
+                    runPromise(guardToolUse(turnInput.threadId, hookInput)),
+                }),
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
@@ -17345,7 +17423,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterV2Options,
-      "scopedLimitNames" | "onUsageLimits" | "onSessionInit" | "modelCatalog" | "routeModelCatalog"
+      | "scopedLimitNames"
+      | "onUsageLimits"
+      | "onSessionInit"
+      | "modelCatalog"
+      | "routeModelCatalog"
+      | "guard"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;

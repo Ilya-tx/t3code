@@ -558,6 +558,13 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+    // So is a new guard.
+    assert.notEqual(
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(queryPolicy, overrides, undefined, {
+        instructions: "",
+      }),
+      initialKey,
+    );
   });
 
   it("adds the user's servers and skill switches next to t3-code, and reopens when they change", () => {
@@ -3491,6 +3498,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
+    readonly guard?: ClaudeAdapterV2.ClaudeAdapterV2Options["guard"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3557,6 +3565,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
+        ...(options?.guard ? { guard: options.guard } : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -4821,6 +4830,141 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
           ),
         ),
+    );
+  });
+
+  describe("guard", () => {
+    const openGuardedTurn = Effect.fn("openGuardedTurn")(function* (active: boolean) {
+      const seen: Array<unknown> = [];
+      const harness = yield* makeWakeHarnessWithOptions({
+        guard: {
+          active: Effect.succeed(active),
+          instructions: () => Effect.succeed(""),
+          check: ({ turn, provider, call }) =>
+            Effect.sync(() => {
+              seen.push({ provider, turn, kind: call.kind });
+              if (call.command === "refuse it")
+                return { verdict: "deny", ruleId: "no", reason: "Not here." };
+              if (call.command === "ask first")
+                return { verdict: "ask", ruleId: "maybe", reason: "Dangerous removal." };
+              return { verdict: "allow" };
+            }),
+          answered: ({ approved }) => Effect.sync(() => void seen.push({ approved })),
+        },
+      });
+      const turnInput = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("attempt-claude-guard"),
+        text: "Work.",
+        attachments: [],
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        }),
+      });
+      yield* harness.runtime.startTurn(turnInput);
+      const options = harness.getOpenedOptions();
+      const preToolUse = (command: string) =>
+        Effect.promise(async () =>
+          options?.hooks?.PreToolUse?.[0]?.hooks[0]?.(
+            {
+              hook_event_name: "PreToolUse",
+              session_id: WAKE_NATIVE_SESSION,
+              transcript_path: "/tmp/transcript.jsonl",
+              cwd: "/workspace",
+              tool_name: "Bash",
+              tool_input: { command },
+              tool_use_id: `tool ${command}`,
+            },
+            undefined,
+            { signal: new AbortController().signal },
+          ),
+        );
+      return { harness, options, preToolUse, seen, runId: String(turnInput.runId) };
+    });
+    const layerGuard = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      NodeServices.layer,
+      NodeCrypto.layer,
+    );
+
+    it.effect("adds no hook without a guard file", () =>
+      Effect.gen(function* () {
+        const { options } = yield* openGuardedTurn(false);
+        assert.isDefined(options);
+        assert.isUndefined(options?.hooks?.PreToolUse);
+      }).pipe(Effect.scoped, Effect.provide(layerGuard)),
+    );
+
+    it.effect("answers every full-access tool call before Claude Code does", () =>
+      Effect.gen(function* () {
+        const { harness, options, preToolUse, seen, runId } = yield* openGuardedTurn(true);
+        assert.equal(options?.permissionMode, "bypassPermissions");
+        assert.equal(options?.hooks?.PreToolUse?.[0]?.onFailure, "block");
+        assert.deepEqual(yield* preToolUse("run it"), {});
+        assert.deepEqual(yield* preToolUse("refuse it"), {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason:
+              "T3 guard refused this call (no): Not here. Do not retry it another way.",
+          },
+        });
+        assert.deepEqual(yield* preToolUse("ask first"), {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "ask",
+            permissionDecisionReason: "Dangerous removal.",
+          },
+        });
+
+        const asked = yield* Effect.promise(() =>
+          options!.canUseTool!(
+            "Bash",
+            { command: "ask first" },
+            {
+              signal: new AbortController().signal,
+              toolUseID: "tool ask first",
+              requestId: "request-guard",
+              decisionReason: "Dangerous removal.",
+            },
+          ),
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        const request = yield* Queue.take(harness.runtimeRequestReceipts);
+        yield* harness.until(() =>
+          harness.events.some(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+          ),
+        );
+        const card = harness.events.findLast(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+        );
+        if (card?.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
+          return yield* Effect.die("the guard's ask must show an approval card");
+        }
+        assert.equal(card.turnItem.reason, "Dangerous removal.");
+        assert.isUndefined(card.turnItem.fullAccessOverride);
+        assert.deepEqual(
+          card.turnItem.options?.map(({ decision }) => decision),
+          ["decline", "accept"],
+        );
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: request.runtimeRequest.id,
+          decision: "acceptForSession",
+        });
+        const answer = yield* Fiber.join(asked);
+        assert.equal(answer?.behavior, "allow");
+        assert.isFalse(answer !== null && "updatedPermissions" in answer);
+
+        const call = { provider: "claude", turn: runId, kind: "command" };
+        assert.deepEqual(seen, [call, call, call, { approved: true }]);
+      }).pipe(Effect.scoped, Effect.provide(layerGuard)),
     );
   });
 
