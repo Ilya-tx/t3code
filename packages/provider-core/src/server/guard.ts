@@ -90,6 +90,86 @@ export function guardCommandSegments(command: string): ReadonlyArray<string> {
     .filter((segment) => segment !== "");
 }
 
+const SHELL_CLOSERS = new Map([
+  ["$(", ")"],
+  ["${", "}"],
+  ["$'", "$'"],
+]);
+
+/** The words of each part of a shell command, with quoted and substituted text left in its word. */
+function shellParts(command: string): ReadonlyArray<ReadonlyArray<string>> {
+  const parts: Array<Array<string>> = [[]];
+  const open: Array<string> = [];
+  let word = "";
+  let isLastLine = false;
+  const endWord = () => {
+    if (word !== "") parts.at(-1)!.push(word);
+    word = "";
+  };
+  const endPart = () => {
+    endWord();
+    parts.push([]);
+  };
+  for (let at = 0; at < command.length; at += 1) {
+    const character = command[at]!;
+    const pair = command.slice(at, at + 2);
+    const inside = open.at(-1);
+    if (character === "\\" && inside !== "'") {
+      if (pair !== "\\\n") word += pair;
+      at += 1;
+    } else if (inside === "'" || inside === "$'" || inside === "`") {
+      if (character === inside.at(-1)) open.pop();
+      word += character;
+    } else if (SHELL_CLOSERS.has(pair) && !(inside === '"' && pair === "$'")) {
+      open.push(SHELL_CLOSERS.get(pair)!);
+      word += pair;
+      at += 1;
+    } else if (character === '"' || character === "`") {
+      if (inside === character) open.pop();
+      else open.push(character);
+      word += character;
+    } else if (inside === '"') {
+      word += character;
+    } else if (character === "'" || character === "(") {
+      open.push(character === "(" ? ")" : character);
+      word += character;
+    } else if (inside !== undefined) {
+      if (character === inside) open.pop();
+      word += character;
+    } else if (character === "#" && word === "") {
+      while (at + 1 < command.length && command[at + 1] !== "\n") at += 1;
+    } else if (character === "\n" || character === "\r") {
+      endPart();
+      if (isLastLine) break;
+    } else if (
+      character === ";" ||
+      character === "|" ||
+      (character === "&" && !/[<>]$/u.test(word) && command[at + 1] !== ">")
+    ) {
+      endPart();
+    } else if (/\s/u.test(character)) {
+      endWord();
+    } else {
+      // The lines after a heredoc's are its text, not commands.
+      if (pair === "<<") isLastLine = true;
+      word += character;
+    }
+  }
+  if (open.length > 0) word = "?";
+  endWord();
+  return parts;
+}
+
+/**
+ * The program each part of a command runs, for a log that must hold none of its arguments: the
+ * first word after any `NAME=value`, or `?` for one that is not plainly a name.
+ */
+export const guardCommandPrograms = (command: string): ReadonlyArray<string> =>
+  shellParts(command).flatMap((words) => {
+    const program = words.find((word) => !/^[A-Za-z_]\w*\+?=/u.test(word));
+    return program === undefined ? [] : [/^[\w./~+-]+$/u.test(program) ? program : "?"];
+  });
+
 /**
  * Files a shell command redirects output into. The rest of its words may be a pattern, a message
  * or an excluded name as easily as a file, so only `command` rules test them.

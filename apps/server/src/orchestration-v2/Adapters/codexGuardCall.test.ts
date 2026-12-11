@@ -47,6 +47,7 @@ describe("codexGuardCall", () => {
         mcpArguments: { message: "hi" },
       },
     ],
+    ["mcp__t3_code_direct__spawn", {}, { kind: "mcp", mcpServer: "t3-code", mcpTool: "spawn" }],
     [
       "mcp__other_mail__send",
       {},

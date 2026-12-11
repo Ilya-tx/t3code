@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { type GuardFile, ThreadId } from "@t3tools/contracts";
@@ -58,7 +61,13 @@ const file: GuardFile = {
       match: { mcpTool: "^mail/board" },
       seats: ["front-door"],
     },
-    { id: "keys", verdict: "deny", reason: "Secret.", match: { path: "/\\.ssh/|\\.env$" } },
+    {
+      id: "keys",
+      verdict: "deny",
+      reason: "Secret.",
+      match: { path: "/\\.ssh/|\\.env" },
+      unless: { path: "\\.env\\.example$" },
+    },
     {
       id: "contract",
       verdict: "ask",
@@ -98,8 +107,24 @@ const mcp = (mcpServer: string, mcpTool: string): GuardCall => ({
 });
 const read = (path: string): GuardCall => ({ kind: "read", tool: "Read", paths: [path], raw: {} });
 
+const links = new Map([
+  ["/repo/link/.env.example", "/repo/.env"],
+  ["/repo/notes", "/home/u/.ssh/id"],
+  ["/home/u/system/brain/link", "/etc/hosts"],
+]);
+const realPathsOf = ({ paths, writePaths, cwd }: GuardCall) =>
+  new Map(
+    [...(paths ?? []), ...(writePaths ?? [])].flatMap((path): Array<[string, Array<string>]> => {
+      const expanded = path.replace(/^~/u, "/home/u");
+      if (!expanded.startsWith("/") && cwd === undefined) return [];
+      const absolute = NodePath.resolve(cwd ?? "/", expanded);
+      return [[path, [links.get(absolute) ?? absolute]]];
+    }),
+  );
+
 const verdict = (call: GuardCall, seat?: string, commandsUsed = 0) => {
-  const decision = evaluateGuard({ guard, call, seat, commandsUsed, home: "/home/u" });
+  const places = { home: "/home/u", realPaths: realPathsOf(call) };
+  const decision = evaluateGuard({ guard, call, seat, commandsUsed, places });
   return decision.verdict === "allow" ? "allow" : `${decision.verdict} ${decision.ruleId}`;
 };
 
@@ -121,7 +146,12 @@ describe("evaluateGuard", () => {
     ["mcp unless", mcp("mail", "draft_reply"), "allow"],
     ["a rule for another seat", mcp("mail", "board"), "allow"],
     ["a path", read("~/.ssh/id_ed25519"), "deny keys"],
+    ["a path unless", read("/repo/.env.example"), "allow"],
+    ["a link named like the excuse", read("/repo/link/.env.example"), "deny keys"],
+    ["a link to a path", read("/repo/notes"), "deny keys"],
+    ["a path in an MCP call", { ...mcp("x", "open"), paths: ["/repo/.env"] }, "deny keys"],
     ["a written path with ..", write("../../../etc/passwd"), "deny etc"],
+    ["a written link", write("~/system/brain/link"), "deny etc"],
     [
       "an unnamed target",
       { ...mcp("t3-code", "tool_call"), unresolved: true },
@@ -170,10 +200,18 @@ describe("evaluateGuard", () => {
       "deny seat:front-door:write",
     ],
     ["a write that climbs out", write("~/system/brain/../x"), 0, "deny seat:front-door:write"],
+    [
+      "a write from nowhere known",
+      { ...write("system/brain/DECISIONS.md"), cwd: undefined },
+      0,
+      "deny seat:front-door:write",
+    ],
     ["a listed command", command("git log -3"), 2, "allow"],
     ["a fourth command", command("git log -3"), 3, "deny seat:front-door:max-commands"],
     ["an unlisted command", command("npm test"), 0, "deny seat:front-door:command"],
     ["a chain of listed", command("cat a | head"), 0, "allow"],
+    ["a chain up to the cap", command("ls && cat a | head"), 0, "allow"],
+    ["a chain past the cap", command("ls && cat a | head"), 1, "deny seat:front-door:max-commands"],
     ["a chain hiding one", command("ls && rm -rf x"), 0, "deny seat:front-door:command"],
     ["a second line", command("ls\nrm x"), 0, "deny seat:front-door:command"],
     ["a background half", command("ls & rm x"), 0, "deny seat:front-door:command"],
@@ -286,10 +324,11 @@ describe("Guard", () => {
     Effect.gen(function* () {
       const service = yield* Guard.Guard;
       yield* save(JSON.stringify(file));
-      for (const _ of [1, 2, 3]) assert.equal((yield* ask(command("ls"))).verdict, "allow");
+      assert.equal((yield* ask(command("ls; ls"))).verdict, "allow");
+      assert.equal((yield* ask(command("ls"))).verdict, "allow");
       assert.equal((yield* ask(command("ls"))).verdict, "deny");
       assert.equal((yield* ask(command("ls"), "run-2")).verdict, "allow");
-      const call = command(`git log shipit now ${"x".repeat(400)}`);
+      const call = command("git log shipit now hunter2 | head");
       const decision = yield* ask(call, "run-3");
       yield* service.answered({ threadId, provider: "test", call, decision, approved: false });
 
@@ -302,24 +341,100 @@ describe("Guard", () => {
           "front-door test ship-ask declined",
         ],
       );
-      assert.equal(String(entries[1]!.command).length, 200);
+      assert.deepEqual(entries[1]!.programs, ["git", "head"]);
+      assert.notMatch(JSON.stringify(entries), /shipit|hunter2/u);
     }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
   );
 
-  it.effect("lets an MCP call that asks through only once it was approved", () =>
+  it.effect("keeps the last good rules through a broken edit", () =>
+    Effect.gen(function* () {
+      yield* save(denyAll);
+      assert.equal((yield* ask(command("ls"))).verdict, "deny");
+      yield* save("{");
+      const decision = yield* ask(command("ls"));
+      assert.equal("ruleId" in decision ? decision.ruleId : "", "all");
+      yield* save(denyAll.replace('"all"', '"mended"'));
+      const mended = yield* ask(command("ls"));
+      assert.equal("ruleId" in mended ? mended.ruleId : "", "mended");
+    }).pipe(Effect.provide(layerGuard())),
+  );
+
+  it.effect("tests a file where its links lead", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const folder = yield* inState("folder");
+      yield* fileSystem.makeDirectory(`${folder}/kept`, { recursive: true });
+      yield* fileSystem.makeDirectory(`${folder}/out/deep`, { recursive: true });
+      yield* fileSystem.symlink(`${folder}/out/deep`, `${folder}/kept/link`);
+      yield* fileSystem.symlink("../out/unborn.md", `${folder}/kept/dangling.md`);
+      yield* fileSystem.symlink("loop", `${folder}/kept/loop`);
+      yield* fileSystem.makeDirectory(`${folder}/kept/deep`);
+      yield* fileSystem.symlink("../kept/deep", `${folder}/out/back`);
+      yield* save(
+        JSON.stringify({
+          version: 1,
+          seats: {
+            "front-door": { tagPrefix: "front-door:", write: "deny", writeAllow: ["/kept/"] },
+          },
+        }),
+      );
+      for (const [path, expected] of [
+        ["kept/new/a.md", "allow"],
+        ["out/../kept/a.md", "allow"],
+        ["kept/link/a.md", "deny"],
+        ["kept/link/../a.md", "deny"],
+        ["out/back/../a.md", "deny"],
+        ["kept/dangling.md", "deny"],
+        ["kept/loop/a.md", "deny"],
+      ] as const) {
+        const decision = yield* ask({ ...write(path), cwd: folder });
+        assert.equal(decision.verdict, expected, path);
+      }
+    }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect("lets an MCP call that asks through once for each approval", () =>
     Effect.gen(function* () {
       const service = yield* Guard.Guard;
       yield* save(JSON.stringify(file));
-      const reach = (args: unknown) =>
-        service.checkMcp({ threadId, server: "mail", tool: "reply", args });
-      assert.equal((yield* reach({ a: 1, b: 2 })).verdict, "deny");
-      const call = { ...mcp("mail", "reply"), raw: { b: 2, a: 1 } };
-      const decision = yield* ask(call);
-      yield* service.answered({ threadId, provider: "test", call, decision, approved: true });
-      assert.equal((yield* reach({ a: 9 })).verdict, "deny");
-      assert.equal((yield* reach({ a: 1, b: 2 })).verdict, "allow");
+      const reach = (args: unknown, server = "my-mail") =>
+        Effect.map(
+          service.checkMcp({ threadId, server, tool: "reply", args }),
+          (decision) => decision.verdict,
+        );
+      const approve = Effect.fnUntraced(function* (call: GuardCall) {
+        const decision = yield* ask(call);
+        yield* service.answered({ threadId, provider: "test", call, decision, approved: true });
+      });
+      const call = { ...mcp("my_mail", "reply"), raw: { b: 2, a: 1 } };
+      assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
+      yield* approve(call);
+      assert.equal(yield* reach({ a: 9 }), "deny");
+      assert.equal(yield* reach({ a: 1, b: 2 }, "other"), "deny");
+      assert.equal(yield* reach({ a: 1, b: 2 }), "allow");
+      assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
+      yield* approve(call);
+      yield* approve(call);
+      assert.equal(yield* reach({ a: 1, b: 2 }), "allow");
       yield* TestClock.adjust("11 minutes");
-      assert.equal((yield* reach({ a: 1, b: 2 })).verdict, "deny");
+      assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
+      yield* approve(call);
+      yield* save(JSON.stringify(file).replace('"send"', '"other-rule"'));
+      assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
+    }).pipe(Effect.provide(layerGuard())),
+  );
+
+  it.effect("tests the files an MCP call's arguments name", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      yield* save(JSON.stringify(file));
+      const decision = yield* service.checkMcp({
+        threadId,
+        server: "t3-code",
+        tool: "html_preview",
+        args: { path: "/repo/.env" },
+      });
+      assert.equal("ruleId" in decision ? decision.ruleId : "", "keys");
     }).pipe(Effect.provide(layerGuard())),
   );
 
@@ -340,7 +455,9 @@ describe("Guard", () => {
       );
       assert.equal(yield* service.instructions(threadId), `${"é".repeat(12_000)}\n\nSeat rules.`);
       yield* fileSystem.remove(yield* inState("all.md"));
-      assert.equal(yield* service.instructions(threadId), "Seat rules.");
+      const unreadable =
+        "The house rules file could not be read. Ask the owner before any send, spend, deploy or delete.";
+      assert.equal(yield* service.instructions(threadId), `${unreadable}\n\nSeat rules.`);
     }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
   );
 });

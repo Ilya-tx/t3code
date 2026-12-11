@@ -88,8 +88,22 @@ export const guardSeatForTags = (
 ): string | undefined =>
   guard.seats.find((seat) => tags.some((tag) => tag.startsWith(seat.tagPrefix)))?.name;
 
-/** Each thing a field tests, as the forms it can be written in. */
-type Candidates = ReadonlyArray<ReadonlyArray<string>>;
+/** One thing a field tests, as the forms it can be written in. */
+interface Candidate {
+  readonly forms: ReadonlyArray<string>;
+  /** For a file, where it really is, which is all `unless` goes by; a name can be a link. */
+  readonly places?: ReadonlyArray<string>;
+}
+type Candidates = ReadonlyArray<Candidate>;
+
+const candidate = (...forms: ReadonlyArray<string>): Candidate => ({ forms });
+
+/** What the paths of a call are tested with. */
+interface Places {
+  readonly home: string;
+  /** Where each path a call names may really be, by the path as written; empty when unknown. */
+  readonly realPaths: ReadonlyMap<string, ReadonlyArray<string>>;
+}
 
 /** The path with `~` and `..` resolved; undefined for a relative path whose start is unknown. */
 const absolutePath = (path: string, cwd: string | undefined, home: string) => {
@@ -102,31 +116,40 @@ const absolutePath = (path: string, cwd: string | undefined, home: string) => {
 const pathCandidates = (
   paths: ReadonlyArray<string> | undefined,
   cwd: string | undefined,
-  home: string,
+  { home, realPaths }: Places,
 ): Candidates =>
   (paths ?? []).map((path) => {
+    const places = realPaths.get(path) ?? [];
     const absolute = absolutePath(path, cwd, home);
-    return absolute === undefined ? [path] : [path, absolute];
+    return { forms: [path, ...(absolute === undefined ? [] : [absolute]), ...places], places };
   });
 
-function candidates(field: Field, call: GuardCall, home: string): Candidates {
+function candidates(field: Field, call: GuardCall, places: Places): Candidates {
   switch (field) {
     case "command":
       return call.command === undefined
         ? []
-        : [[call.command], ...guardCommandSegments(call.command).map((segment) => [segment])];
+        : [
+            candidate(call.command),
+            ...guardCommandSegments(call.command).map((segment) => candidate(segment)),
+          ];
     case "path":
-      return pathCandidates([...(call.paths ?? []), ...(call.writePaths ?? [])], call.cwd, home);
+      return pathCandidates([...(call.paths ?? []), ...(call.writePaths ?? [])], call.cwd, places);
     case "writePath":
-      return pathCandidates(call.writePaths, call.cwd, home);
+      return pathCandidates(call.writePaths, call.cwd, places);
     case "mcpTool":
       return call.mcpTool === undefined
         ? []
-        : [[call.mcpTool, ...(call.mcpServer ? [`${call.mcpServer}/${call.mcpTool}`] : [])]];
+        : [
+            candidate(
+              call.mcpTool,
+              ...(call.mcpServer ? [`${call.mcpServer}/${call.mcpTool}`] : []),
+            ),
+          ];
     case "tool":
-      return [[call.tool]];
+      return [candidate(call.tool)];
     case "any":
-      return [[JSON.stringify(call.raw) ?? ""]];
+      return [candidate(JSON.stringify(call.raw) ?? "")];
   }
 }
 
@@ -134,27 +157,35 @@ const fieldsOf = (match: Patterns) => Object.entries(match) as ReadonlyArray<[Fi
 const hits = (forms: ReadonlyArray<string>, regex: RegExp) =>
   forms.some((form) => regex.test(form));
 
-const matches = (match: Patterns, call: GuardCall, home: string) =>
+const allHit = (places: ReadonlyArray<string>, regex: RegExp) =>
+  places.length > 0 && places.every((place) => regex.test(place));
+
+const matches = (match: Patterns, call: GuardCall, places: Places) =>
   fieldsOf(match).every(([field, regex]) =>
-    candidates(field, call, home).some((forms) => hits(forms, regex)),
+    candidates(field, call, places).some(({ forms }) => hits(forms, regex)),
   );
 
 /**
  * `unless` has to hit everything that made the rule match, so a harmless half of a chained
  * command (`rm -rf x && echo --dry-run`) or a second, harmless path does not cancel the rule.
  */
-const isExcused = (rule: CompiledRule, call: GuardCall, home: string) =>
+const isExcused = (rule: CompiledRule, call: GuardCall, places: Places) =>
   rule.unless !== undefined &&
   fieldsOf(rule.unless).every(([field, regex]) => {
-    const all = candidates(field, call, home);
+    const all = candidates(field, call, places);
     const rulePattern = rule.match[field];
     const [whole, ...segments] = all;
     const parts = field === "command" ? segments : all;
     const matched =
-      rulePattern === undefined ? parts : parts.filter((forms) => hits(forms, rulePattern));
+      rulePattern === undefined ? parts : parts.filter(({ forms }) => hits(forms, rulePattern));
     const decisive =
       matched.length > 0 || field !== "command" || whole === undefined ? matched : [whole];
-    return decisive.length > 0 && decisive.every((forms) => hits(forms, regex));
+    return (
+      decisive.length > 0 &&
+      decisive.every(({ forms, places }) =>
+        places === undefined ? hits(forms, regex) : allHit(places, regex),
+      )
+    );
   });
 
 const isCommandAllowed = (command: string, allowed: ReadonlyArray<RegExp>) => {
@@ -166,25 +197,32 @@ const isCommandAllowed = (command: string, allowed: ReadonlyArray<RegExp>) => {
   );
 };
 
-/** Tested resolved only, so `allowed/../elsewhere` is elsewhere. */
-const areWritesAllowed = (seat: CompiledSeat, call: GuardCall, home: string) => {
+/** Tested where the file really is, so neither `allowed/../elsewhere` nor a link gets out. */
+const areWritesAllowed = (seat: CompiledSeat, call: GuardCall, { realPaths }: Places) => {
   const written = call.writePaths ?? [];
   return (
     written.length > 0 &&
     written.every((path) => {
-      const absolute = absolutePath(path, call.cwd, home);
-      return absolute !== undefined && seat.allowedWrites.some((regex) => regex.test(absolute));
+      const places = realPaths.get(path) ?? [];
+      return (
+        places.length > 0 &&
+        places.every((place) => seat.allowedWrites.some((regex) => regex.test(place)))
+      );
     })
   );
 };
+
+/** What a command counts for against `maxPerTurn`: each part of a chain is one. */
+export const guardCommandCount = (command: string) =>
+  Math.max(1, guardCommandSegments(command).length);
 
 function seatLock(
   seat: CompiledSeat,
   call: GuardCall,
   commandsUsed: number,
-  home: string,
+  places: Places,
 ): { readonly what: string; readonly detail: string } | undefined {
-  if (call.kind === "write" && seat.write === "deny" && !areWritesAllowed(seat, call, home)) {
+  if (call.kind === "write" && seat.write === "deny" && !areWritesAllowed(seat, call, places)) {
     return { what: "write", detail: "This seat writes no files." };
   }
   if (call.kind !== "command") return undefined;
@@ -195,8 +233,11 @@ function seatLock(
     return { what: "command", detail: "This seat may not run that command." };
   }
   const max = seat.commands?.maxPerTurn;
-  return max !== undefined && commandsUsed >= max
-    ? { what: "max-commands", detail: `This seat runs at most ${max} commands a turn.` }
+  return max !== undefined && commandsUsed + guardCommandCount(call.command ?? "") > max
+    ? {
+        what: "max-commands",
+        detail: `This seat runs at most ${max} commands a turn, and each part of a chain is one.`,
+      }
     : undefined;
 }
 
@@ -210,22 +251,22 @@ export function evaluateGuard(input: {
   readonly seat: string | undefined;
   /** Commands the thread's turn has already been let run. */
   readonly commandsUsed: number;
-  readonly home: string;
+  readonly places: Places;
 }): GuardDecision {
-  const { guard, call, home } = input;
+  const { guard, call, places } = input;
   const seatPart = input.seat === undefined ? {} : { seat: input.seat };
   const matching = guard.rules.filter(
     (rule) =>
       (rule.seats === undefined || (input.seat !== undefined && rule.seats.includes(input.seat))) &&
-      matches(rule.match, call, home) &&
-      !isExcused(rule, call, home),
+      matches(rule.match, call, places) &&
+      !isExcused(rule, call, places),
   );
   const denied = matching.find(({ verdict }) => verdict === "deny");
   if (denied !== undefined) {
     return { verdict: "deny", ruleId: denied.id, reason: denied.reason, ...seatPart };
   }
   const seat = guard.seats.find(({ name }) => name === input.seat);
-  const lock = seat && seatLock(seat, call, input.commandsUsed, home);
+  const lock = seat && seatLock(seat, call, input.commandsUsed, places);
   if (seat !== undefined && lock !== undefined) {
     return {
       verdict: "deny",

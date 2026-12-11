@@ -11,6 +11,9 @@ const PATCHED_FILE = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (?<path>.+
 /** Codex shows `my-server` as `my_server`. */
 const codexName = (server: string) => server.replaceAll(/[^A-Za-z0-9_]/gu, "_");
 
+/** The second name T3's own server has in Codex. T3 knows a call through it by the first. */
+const T3_DIRECT_SERVER = /^t3[_-]code[_-]direct$/u;
+
 const patchedFiles = (patch: string) =>
   [...patch.matchAll(PATCHED_FILE)].flatMap(({ groups }) =>
     groups?.path === undefined ? [] : [groups.path],
@@ -27,7 +30,9 @@ export function codexGuardCall(
   if (mcp?.server !== undefined && mcp.tool !== undefined) {
     const { server } = mcp;
     const target = guardMcpCall({
-      server: mcpServers.find((name) => codexName(name) === server) ?? server,
+      server: T3_DIRECT_SERVER.test(server)
+        ? "t3-code"
+        : (mcpServers.find((name) => codexName(name) === server) ?? server),
       tool: mcp.tool,
       args: raw,
     });

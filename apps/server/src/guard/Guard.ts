@@ -1,5 +1,7 @@
 import { GuardFile, type ThreadId } from "@t3tools/contracts";
 import {
+  guardArgumentPaths,
+  guardCommandPrograms,
   guardMcpCall,
   type GuardCall,
   type GuardDecision,
@@ -23,13 +25,16 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import {
   compileGuard,
   evaluateGuard,
+  guardCommandCount,
   guardSeatForTags,
   type CompiledGuard,
 } from "./guardEvaluate.ts";
+import { guardRealPaths } from "./guardRealPath.ts";
 
 const GUARD_FILE_ENV = "T3CODE_GUARD_FILE";
 const INSTRUCTIONS_MAX_BYTES = 24_000;
-const LOGGED_COMMAND_MAX_CHARS = 200;
+const UNREADABLE_INSTRUCTIONS =
+  "The house rules file could not be read. Ask the owner before any send, spend, deploy or delete.";
 /** How long an approved MCP call may reach an MCP server T3 serves. */
 const APPROVAL_LIFETIME_MS = 10 * 60_000;
 
@@ -71,8 +76,15 @@ const canonicalJson = (value: unknown): string =>
       : nested,
   );
 
-const approvalKey = (threadId: ThreadId, tool: string, args: unknown) =>
-  `${threadId}\u0000${tool}\u0000${canonicalJson(args)}`;
+/** Providers show a server's name with its punctuation replaced. */
+const approvalKey = (threadId: ThreadId, call: GuardCall, decision: GuardDecision) =>
+  [
+    threadId,
+    call.mcpServer?.replaceAll(/[^A-Za-z0-9]/gu, "_"),
+    call.mcpTool,
+    canonicalJson(call.mcpArguments ?? call.raw),
+    decision.verdict === "allow" ? undefined : decision.ruleId,
+  ].join("\u0000");
 
 export class Guard extends Context.Service<
   Guard,
@@ -105,8 +117,10 @@ const make = Effect.gen(function* () {
   const logPath = path.join(path.dirname(guardPath), "guard.log.jsonl");
 
   let cached: { readonly version: string; readonly loaded: Loaded } | undefined;
+  let lastGood: CompiledGuard | undefined;
   const turns = new Map<ThreadId, { readonly turn: string | null; commands: number }>();
-  const approvals = new Map<string, number>();
+  /** When each approval a person gave runs out, by the call it is for. */
+  const approvals = new Map<string, ReadonlyArray<number>>();
   const missingInstructions = new Set<string>();
   const logPermit = yield* Semaphore.make(1);
 
@@ -118,33 +132,43 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const broken = Effect.fnUntraced(function* (version: string, error: string) {
+    if (cached?.version === version) return cached.loaded;
+    yield* Effect.logError(
+      lastGood === undefined
+        ? "The guard file is broken, so every tool call asks."
+        : "The guard file is broken, so its last good rules stay in force.",
+      { path: guardPath, error },
+    );
+    const loaded: Loaded =
+      lastGood === undefined ? { _tag: "Broken", error } : { _tag: "Guard", guard: lastGood };
+    cached = { version, loaded };
+    return loaded;
+  });
+
   // Untraced: it runs before every tool call.
   const load = Effect.gen(function* () {
     const { mtime, size, ino } = yield* fileSystem.stat(guardPath);
     const version = `${Option.getOrUndefined(mtime)?.getTime()}:${size}:${Option.getOrUndefined(ino)}`;
     if (cached?.version === version) return cached.loaded;
-    const loaded = yield* fileSystem.readFileString(guardPath).pipe(
+    return yield* fileSystem.readFileString(guardPath).pipe(
       Effect.flatMap(decode),
-      Effect.map((guard): Loaded => ({ _tag: "Guard", guard })),
+      Effect.map((guard): Loaded => {
+        lastGood = guard;
+        const loaded: Loaded = { _tag: "Guard", guard };
+        cached = { version, loaded };
+        return loaded;
+      }),
       Effect.catch((error) =>
-        Effect.gen(function* () {
-          const text = errorText(error._tag === "GuardFileError" ? error.cause : error);
-          yield* Effect.logError("The guard file is broken, so every tool call asks.", {
-            path: guardPath,
-            error: text,
-          });
-          return { _tag: "Broken", error: text } satisfies Loaded;
-        }),
+        broken(version, errorText(error._tag === "GuardFileError" ? error.cause : error)),
       ),
     );
-    cached = { version, loaded };
-    return loaded;
   }).pipe(
     Effect.catchTags({
       PlatformError: (error) =>
-        Effect.succeed<Loaded>(
-          error.reason._tag === "NotFound" ? NONE : { _tag: "Broken", error: error.reason._tag },
-        ),
+        error.reason._tag === "NotFound"
+          ? Effect.succeed(NONE)
+          : broken(`unreadable:${error.reason._tag}`, error.reason._tag),
     }),
   );
 
@@ -183,10 +207,19 @@ const make = Effect.gen(function* () {
           tool: call.tool,
           ruleId: decision.ruleId,
           verdict,
-          ...(call.command === undefined
-            ? {}
-            : { command: call.command.slice(0, LOGGED_COMMAND_MAX_CHARS) }),
+          ...(call.command === undefined ? {} : { programs: guardCommandPrograms(call.command) }),
         });
+
+  const realPathsOf = (call: GuardCall) =>
+    Effect.forEach(
+      new Set([...(call.paths ?? []), ...(call.writePaths ?? [])]),
+      (written) =>
+        Effect.map(
+          Effect.promise(() => guardRealPaths(written, call.cwd, home)),
+          (places) => [written, places] as const,
+        ),
+      { concurrency: 16 },
+    ).pipe(Effect.map((found) => new Map(found)));
 
   const decide = Effect.fnUntraced(
     function* (threadId: ThreadId, call: GuardCall, turn?: string | null) {
@@ -210,10 +243,10 @@ const make = Effect.gen(function* () {
         call,
         seat,
         commandsUsed: count?.commands ?? 0,
-        home,
+        places: { home, realPaths: yield* realPathsOf(call) },
       });
       if (count !== undefined && call.kind === "command" && decision.verdict !== "deny") {
-        count.commands += 1;
+        count.commands += guardCommandCount(call.command ?? "");
       }
       return decision;
     },
@@ -237,10 +270,12 @@ const make = Effect.gen(function* () {
   const answered: Guard["Service"]["answered"] = Effect.fn("Guard.answered")(function* (input) {
     const { threadId, call, approved } = input;
     if (approved && call.mcpTool !== undefined) {
-      const key = approvalKey(threadId, call.mcpTool, call.mcpArguments ?? call.raw);
+      const key = approvalKey(threadId, call, input.decision);
       const now = yield* Clock.currentTimeMillis;
-      for (const [other, expires] of approvals) if (expires <= now) approvals.delete(other);
-      approvals.set(key, now + APPROVAL_LIFETIME_MS);
+      for (const [other, ends] of approvals) {
+        if (ends.every((end) => end <= now)) approvals.delete(other);
+      }
+      approvals.set(key, [...(approvals.get(key) ?? []), now + APPROVAL_LIFETIME_MS]);
     }
     yield* logCall(
       threadId,
@@ -251,10 +286,14 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Kept until it expires: one call reaches T3 again when its client reconnects or the tool asks
-  // for more input, and the provider's hook asks anew about a second call.
-  const isApproved = (key: string) =>
-    Effect.map(Clock.currentTimeMillis, (now) => (approvals.get(key) ?? 0) > now);
+  /** An approval is good for one call. */
+  const takeApproval = (key: string) =>
+    Effect.map(Clock.currentTimeMillis, (now) => {
+      const [approval, ...rest] = (approvals.get(key) ?? []).filter((end) => end > now);
+      if (rest.length === 0) approvals.delete(key);
+      else approvals.set(key, rest);
+      return approval !== undefined;
+    });
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
     const target = guardMcpCall(input);
@@ -262,12 +301,13 @@ const make = Effect.gen(function* () {
       kind: "mcp",
       tool: target.mcpTool ?? input.tool,
       ...target,
+      paths: guardArgumentPaths(target.mcpArguments),
       raw: target.mcpArguments,
     };
     const decision = yield* decide(input.threadId, call);
     if (decision.verdict === "allow") return decision;
-    const key = approvalKey(input.threadId, call.tool, call.mcpArguments);
-    if (decision.verdict === "ask" && (yield* isApproved(key))) return { verdict: "allow" };
+    const key = approvalKey(input.threadId, call, decision);
+    if (decision.verdict === "ask" && (yield* takeApproval(key))) return { verdict: "allow" };
     const refused = {
       ...decision,
       verdict: "deny",
@@ -294,7 +334,7 @@ const make = Effect.gen(function* () {
       missingInstructions.add(resolved);
       yield* Effect.logError("A guard instructions file cannot be read.", { path: resolved });
     }
-    return "";
+    return UNREADABLE_INSTRUCTIONS;
   });
 
   const instructions: Guard["Service"]["instructions"] = Effect.fn("Guard.instructions")(
@@ -309,10 +349,12 @@ const make = Effect.gen(function* () {
         chosen.filter((file) => file !== undefined),
         readInstructions,
       );
-      return texts.filter((text) => text !== "").join("\n\n");
+      return [...new Set(texts)].filter((text) => text !== "").join("\n\n");
     },
     Effect.catchCause((cause) =>
-      Effect.logError("The guard's instructions could not be read.", { cause }).pipe(Effect.as("")),
+      Effect.logError("The guard's instructions could not be read.", { cause }).pipe(
+        Effect.as(UNREADABLE_INSTRUCTIONS),
+      ),
     ),
   );
 
