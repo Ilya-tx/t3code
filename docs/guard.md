@@ -24,7 +24,7 @@ It stops accidents, not an agent set on getting round it: a pattern cannot see w
 3. Any `ask` rule that matches. A call through a wrapper that does not name the tool it runs also asks.
 4. Allow.
 
-A call you approve is decided again by the rules of that moment. If they now deny it, it is refused with the reason.
+A call you approve is decided again by the rules of that moment. If they now deny it, it is refused with the reason. If a different rule now asks, the call goes ahead without asking again, and so does one a provider's own card asked about after the guard had allowed it.
 
 Every refusal, question and answer is a line in `guard.log.jsonl` beside the file. For a command it names the programs, never their arguments.
 
@@ -41,7 +41,7 @@ Every refusal, question and answer is a line in `guard.log.jsonl` beside the fil
 
 Other providers are guarded only at T3 Code's servers, where a call that should ask is refused unless you approved it on a card. An approval is good for one call, with the same server, tool, arguments and rule, within 10 minutes. Saving the guard file drops approvals not yet used.
 
-T3 Code's servers look for file names in a call's arguments and one level inside them, and read a relative one from the thread's folder.
+T3 Code's servers look for file names in a call's arguments and one level inside them, and read a relative one from the thread's folder, and also from the call's own `cwd` if it names one.
 
 A link swapped between the check and the moment the tool opens the file is not caught.
 
