@@ -17648,6 +17648,19 @@
     },
     ". Ten wybór dotyczy tylko tego urządzenia."
   ],
+  "c1c09613b14deb13": [
+    "Używa klucza ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " zapisanego na samym ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    ". Klucz zapisany tutaj zajmie jego miejsce."
+  ],
   "04d1b655740efd75": "Ten wybór dotyczy tylko tego urządzenia. Wybierz Wyłączone, aby przestać udostępniać.",
   "7c34683f9c12650d": "Usuń klucz…",
   "0e8b39933f68ff59": "Usuń klucz",
@@ -24706,6 +24719,28 @@
       "t": "strong"
     },
     ", stracą dostęp."
+  ],
+  "802c680102603285": [
+    "Wszyscy, którzy używają ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " do dyktowania lub czytania na głos na ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    ", będą zamiast tego używać klucza ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " zapisanego na tym komputerze."
   ],
   "6a2aa7285096e11d": [
     "Odtwarzane odpowiedzi są wysyłane do ",

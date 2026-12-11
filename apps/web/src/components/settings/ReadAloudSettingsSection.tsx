@@ -937,7 +937,12 @@ export function ReadAloudSettingsSection() {
               onChanged={refreshCatalog}
             />
           )}
-          <SpeakableRepliesRows />
+        </>
+      )}
+      {/* Live voice's own switches; with no provider picked it uses this machine's ElevenLabs. */}
+      <SpeakableRepliesRows />
+      {settings.provider === "off" ? null : (
+        <>
           {speakable ? null : (
             <SettingsRow
               title={gt`Skip code blocks`}
@@ -951,7 +956,11 @@ export function ReadAloudSettingsSection() {
               }
             />
           )}
-          <HandsFreeRows />
+        </>
+      )}
+      <HandsFreeRows />
+      {settings.provider === "off" ? null : (
+        <>
           <SettingsRow
             title={gt({ context: "noun, a sample of the voice" })`Preview`}
             description={

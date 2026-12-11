@@ -1,4 +1,5 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { SpokenWord } from "@t3tools/client-runtime/read-aloud";
 import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
@@ -10,55 +11,101 @@ import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp } from "vite-plus/test/browser";
 
-type PlayerState = { id: string | null; status: string; error?: string };
+/** Something a test settles by hand, such as a request or a formula's words still loading. */
+interface Gate<T> {
+  readonly promise: Promise<T>;
+  readonly open: (value: T) => void;
+}
 
-/** The read-aloud player, faked: each start plays until `finish`, a stop, or the next start. */
+/** Audio the shared player asked for: its text, settings and signal, and how it ended. */
+interface Play {
+  readonly text: string;
+  readonly settings: ReadAloudSettings;
+  readonly signal: AbortSignal;
+  ended: boolean;
+  /** All the earlier audio had ended when this one was made. */
+  readonly afterEarlier: boolean;
+  readonly finish: () => void;
+  readonly speakWord: (start: number, end: number) => void;
+}
+
+/**
+ * The real shared player, with fake audio: each `prepare` is recorded in `plays` and plays until
+ * the test finishes it or the player stops it. Readings the player was asked for are in `starts`.
+ */
 const fake = vi.hoisted(() => ({
   keys: { elevenlabs: true } as Record<string, boolean>,
+  /** While set, the next key check waits for it. */
+  keyGate: null as Gate<Record<string, boolean>> | null,
   cleaned: null as string | null,
+  /** While set, cleanups wait for it. */
+  cleanupGate: null as Gate<void> | null,
+  /** While set, a reply with a formula waits for its words. */
+  mathGate: null as Gate<undefined> | null,
+  /** While set, audio is made only once it opens. */
+  audioGate: null as Gate<void> | null,
+  primary: "environment" as string | null,
   threads: new Map<string, unknown>(),
   starts: [] as Array<{ id: string; text: string; settings: ReadAloudSettings }>,
-  state: { id: null, status: "idle" } as PlayerState,
-  listeners: new Set<() => void>(),
-  /** The next reading fails with this message. */
+  plays: [] as Play[],
+  /** The next audio fails with this message. */
   failure: null as string | null,
-  end: null as ((error?: string) => void) | null,
 }));
 
-vi.mock(import("../../speech/readAloud"), () => {
-  const publish = (next: PlayerState) => {
-    fake.state = next;
-    for (const listener of fake.listeners) listener();
-  };
-  const controller = {
-    getSnapshot: () => fake.state,
-    subscribe: (listener: () => void) => {
-      fake.listeners.add(listener);
-      return () => {
-        fake.listeners.delete(listener);
+vi.mock(import("../../speech/readAloud"), async () => {
+  const { createReadAloudController } = await import("@t3tools/client-runtime/read-aloud");
+  const controller = createReadAloudController(
+    async (text, settings, signal) => {
+      await fake.audioGate?.promise;
+      signal.throwIfAborted();
+      const failure = fake.failure;
+      fake.failure = null;
+      if (failure !== null) throw new Error(failure);
+      let resolve: () => void = () => {};
+      const finished = new Promise<void>((done) => {
+        resolve = done;
+      });
+      const listeners = new Set<(word: SpokenWord | null) => void>();
+      const play: Play = {
+        text,
+        settings,
+        signal,
+        ended: false,
+        afterEarlier: fake.plays.every((earlier) => earlier.ended),
+        finish: () => {
+          play.ended = true;
+          resolve();
+        },
+        speakWord: (start, end) => {
+          for (const listener of listeners) listener({ start, end });
+        },
+      };
+      fake.plays.push(play);
+      return {
+        play: async () => {},
+        pause: () => {},
+        stop: play.finish,
+        finished,
+        words: (listener) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
       };
     },
-    stop: () => fake.end?.(),
-    start: (id: string, text: string, settings: ReadAloudSettings) => {
-      fake.end?.();
-      fake.starts.push({ id, text, settings });
-      if (settings.provider === "off") return Promise.resolve();
-      return new Promise<void>((resolve) => {
-        const end = (error?: string) => {
-          if (fake.end !== end) return;
-          fake.end = null;
-          publish(error ? { id, status: "error", error } : { id: null, status: "idle" });
-          resolve();
-        };
-        fake.end = end;
-        publish({ id, status: "playing" });
-        const failure = fake.failure;
-        fake.failure = null;
-        if (failure !== null) queueMicrotask(() => end(failure));
-      });
+    undefined,
+    (markdown) => (fake.mathGate && markdown.includes("$") ? fake.mathGate.promise : undefined),
+  );
+  // Records what anyone asks the player to read, as the reply's own button or live voice does.
+  const start = controller.start;
+  const recorded = Object.assign(controller, {
+    start: (...args: Parameters<typeof start>) => {
+      fake.starts.push({ id: args[0], text: args[1], settings: args[2] });
+      return start(...args);
     },
-  };
-  return { readAloudController: controller as never, warmReadAloud: (() => () => {}) as never };
+  });
+  return { readAloudController: recorded, warmReadAloud: (() => () => {}) as never };
 });
 
 const threadAtom = (threadId: string) => {
@@ -79,21 +126,29 @@ vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
   readPreparedConnection: () => ({}) as never,
 }));
+vi.mock(import("../../state/environments"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  readPrimaryEnvironmentId: (() => fake.primary) as never,
+}));
 // The requests are faked as plain promises, so running one is just awaiting it.
 vi.mock(import("../../speech/runEnvironmentSpeech"), () => ({
   runEnvironmentSpeech: ((request: Promise<unknown>) => request) as never,
 }));
 vi.mock(import("@t3tools/client-runtime/voice-input"), async (importOriginal) => ({
   ...(await importOriginal()),
-  getCloudSpeechKeys: (() => Promise.resolve(fake.keys)) as never,
-  prepareReadAloud: ((_prepared: unknown, text: string) =>
-    Promise.resolve(
-      fake.cleaned === null ? { text, cleaned: false } : { text: fake.cleaned, cleaned: true },
-    )) as never,
+  getCloudSpeechKeys: (() => {
+    const gate = fake.keyGate;
+    fake.keyGate = null;
+    return gate ? gate.promise : Promise.resolve(fake.keys);
+  }) as never,
+  prepareReadAloud: (async (_prepared: unknown, text: string) => {
+    await fake.cleanupGate?.promise;
+    return fake.cleaned === null ? { text, cleaned: false } : { text: fake.cleaned, cleaned: true };
+  }) as never,
 }));
 
 import { render } from "../../../test/render";
-import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import stylesheet from "../../index.css?inline";
 import {
   handsFreeArmedOwnerAtom,
@@ -101,10 +156,12 @@ import {
   silenceReadAloud,
 } from "../../readAloud/readAloud";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
+import { readAloudController } from "../../speech/readAloud";
 import { toastManager } from "../ui/toast";
 import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
 
 const LABEL = "Live voice: read replies aloud";
+const HANDS_FREE_LABEL = "Live voice: talk hands-free and hear replies";
 const ENVIRONMENT = EnvironmentId.make("environment");
 const READ_ALOUD: ReadAloudSettings = {
   ...DEFAULT_CLIENT_SETTINGS.readAloud,
@@ -113,62 +170,109 @@ const READ_ALOUD: ReadAloudSettings = {
   speed: 1.25,
 };
 
+function gate<T>(): Gate<T> {
+  let open: (value: T) => void = () => {};
+  const promise = new Promise<T>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
 /** The composer's button beside the watch the chat view keeps on its thread. */
-const toggle = (threadId: string, isServerThread = true) => (
+const toggle = (threadId: string, isServerThread = true, onTurnOn?: () => void) => (
   <AppAtomRegistryProvider>
     <ReadAloudThreadWatch
       environmentId={ENVIRONMENT}
       threadId={ThreadId.make(threadId)}
       isServerThread={isServerThread}
     />
-    <ReadAloudToggle />
+    <ReadAloudToggle onTurnOn={onTurnOn} />
   </AppAtomRegistryProvider>
 );
 
-/** The id a reply's own read-aloud button uses for that message. */
-const messageReading = (threadId: string) =>
-  `${scopedThreadKey(scopeThreadRef(ENVIRONMENT, ThreadId.make(threadId)))}:${threadId}-message`;
+/** The id a reply's own read-aloud button uses for a message. */
+const messageReading = (threadId: string, message = `${threadId}-message`) =>
+  `${scopedThreadKey(scopeThreadRef(ENVIRONMENT, ThreadId.make(threadId)))}:${message}`;
 
-function receive(threadId: string, text: string, streaming = false) {
+type Row = {
+  readonly id: string;
+  readonly text?: string;
+  readonly streaming?: boolean;
+  readonly runId?: string;
+  readonly user?: boolean;
+};
+
+/** The thread now holds these rows, its runs still going. */
+function project(threadId: string, rows: ReadonlyArray<Row>) {
+  const runs = [...new Set(rows.map((row) => row.runId ?? "run"))];
   appAtomRegistry.set(threadAtom(threadId), {
     status: "live",
     data: Option.some({
-      runs: [{ id: "run", status: "running" }],
-      visibleTurnItems: [
-        {
-          visibility: "local",
-          item: {
-            id: `${threadId}-reply`,
-            messageId: `${threadId}-message`,
-            type: "assistant_message",
-            threadId,
-            runId: "run",
-            status: streaming ? "running" : "completed",
-            streaming,
-            text,
-          },
-        },
-      ],
+      runs: runs.map((id) => ({ id, status: "running" })),
+      visibleTurnItems: rows.map((row) => ({
+        visibility: "local",
+        item: row.user
+          ? {
+              id: row.id,
+              type: "user_message",
+              createdBy: "user",
+              threadId,
+              runId: row.runId ?? "run",
+              status: "completed",
+              text: row.text ?? "",
+            }
+          : {
+              id: `${row.id}-reply`,
+              messageId: row.id,
+              type: "assistant_message",
+              threadId,
+              runId: row.runId ?? "run",
+              status: row.streaming ? "running" : "completed",
+              streaming: row.streaming ?? false,
+              text: row.text ?? "",
+            },
+      })),
     }),
   });
 }
 
-const emptyThread = (threadId: string) =>
-  appAtomRegistry.set(threadAtom(threadId), {
-    status: "live",
-    data: Option.some({ runs: [], visibleTurnItems: [] }),
-  });
+/** One reply in the thread, finished or still being written. */
+const receive = (threadId: string, text: string, streaming = false) =>
+  project(threadId, [{ id: `${threadId}-message`, text, streaming }]);
 
-function reset(options: { readAloud?: Partial<ReadAloudSettings>; cleanup?: boolean } = {}) {
-  fake.end?.();
+const emptyThread = (threadId: string) => project(threadId, []);
+
+const spoken = () => fake.plays.map((play) => play.text);
+const playing = () => fake.plays.find((play) => !play.ended);
+/** Lets every pending promise run on; the fakes and live voice settle through nothing else. */
+const settle = async () => {
+  for (let turn = 0; turn < 200; turn++) await Promise.resolve();
+};
+
+function reset(
+  options: {
+    readAloud?: Partial<ReadAloudSettings>;
+    cleanup?: boolean;
+    enabled?: boolean;
+  } = {},
+) {
+  readAloudController.stop();
   fake.keys = { elevenlabs: true };
+  fake.keyGate = null;
   fake.cleaned = null;
+  fake.cleanupGate = null;
+  fake.mathGate = null;
+  fake.audioGate = null;
+  fake.primary = ENVIRONMENT;
   fake.failure = null;
   fake.starts.length = 0;
+  fake.plays.length = 0;
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, null);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     readAloud: { ...READ_ALOUD, ...options.readAloud },
     readAloudCleanupEnabled: options.cleanup ?? false,
+    readAloudEnabled: options.enabled ?? false,
   });
 }
 
@@ -181,40 +285,75 @@ it("is off until clicked, then reads each finished reply as written through the 
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "true");
 
-  receive("first", "Hello there. Seco", true);
-  // The player reads whole messages, so nothing starts while one is still being written.
-  expect(fake.starts).toEqual([]);
-  receive("first", "Hello there. Second one. Run `x` now");
+  receive("first", "Hello there. Second one. Run `x` now.");
   await expect.poll(() => fake.starts.length).toBe(1);
   // The message's own id and text, so its button and word highlight follow along, with the
   // provider, environment and speed chosen in Settings.
   expect(fake.starts[0]).toEqual({
     id: messageReading("first"),
-    text: "Hello there. Second one. Run `x` now",
+    text: "Hello there. Second one. Run `x` now.",
     settings: READ_ALOUD,
   });
+  await expect.poll(spoken).toEqual(["Hello there. Second one. Run x now."]);
   // Busy until the player has finished, so hands-free keeps the microphone shut.
   expect(appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
-  fake.end?.();
+  playing()?.finish();
   await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
 
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
 });
 
-it("cleans a reply up first and reads the spoken words in its place", async () => {
+it("speaks a reply as it is written, sentence by sentence, when cleanup is off", async () => {
+  reset();
+  emptyThread("streaming");
+  await using screen = await render(toggle("streaming"));
+  await screen.getByRole("button", { name: LABEL }).click();
+
+  receive("streaming", "Hello there. Seco", true);
+  // The first sentence is read while the rest is still being written.
+  await expect.poll(spoken).toEqual(["Hello there."]);
+  expect(readAloudController.getSnapshot().id).toBe(messageReading("streaming"));
+  receive("streaming", "Hello there. Second one. Thi", true);
+  await settle();
+  // One reading at a time: the next waits for the first to end.
+  expect(spoken()).toEqual(["Hello there."]);
+  playing()?.finish();
+  await expect.poll(spoken).toEqual(["Hello there.", "Second one."]);
+  receive("streaming", "Hello there. Second one. Third and last.");
+  playing()?.finish();
+  await expect.poll(spoken).toEqual(["Hello there.", "Second one.", "Third and last."]);
+  // Each reading is the message's own, so its highlight follows along in the thread.
+  expect(new Set(fake.starts.map((start) => start.id))).toEqual(
+    new Set([messageReading("streaming")]),
+  );
+  expect(fake.plays.every((play) => play.afterEarlier)).toBe(true);
+});
+
+it("cleans a reply up first and follows its words in the message as shown", async () => {
   reset({ cleanup: true });
-  fake.cleaned = "I fixed the speech file.";
+  const shown = "## Done\n\nI fixed `speech.ts` today.";
+  fake.cleaned = "I fixed the speech file today.";
   emptyThread("cleaned");
   await using screen = await render(toggle("cleaned"));
   await screen.getByRole("button", { name: LABEL }).click();
-  receive("cleaned", "## Done\n\nFixed `apps/web/src/speech.ts`.");
-  await expect.poll(() => fake.starts.length).toBe(1);
-  expect(fake.starts[0]).toMatchObject({
-    // Not the message as shown, so the highlight leaves the message alone.
-    id: `${messageReading("cleaned")}:live-voice`,
-    text: "I fixed the speech file.",
+  receive("cleaned", shown);
+  await expect.poll(spoken).toEqual(["I fixed the speech file today."]);
+  const id = messageReading("cleaned");
+  expect(readAloudController.getSnapshot().id).toBe(id);
+  // The words heard are the rewrite; the words lit are the message's.
+  expect(readAloudController.getReadingMarkdown(id)).toBe(shown);
+  playing()?.speakWord(2, 7);
+  expect(readAloudController.getHighlight()).toMatchObject({
+    id,
+    word: {
+      start: shown.indexOf("fixed"),
+      end: shown.indexOf("fixed") + "fixed".length,
+      cue: { text: "fixed" },
+    },
   });
+  playing()?.speakWord(24, 30);
+  expect(readAloudController.getHighlight()?.word.cue?.text).toBe("today.");
 });
 
 it("starts hands-free listening inside the press that turns live voice on", async () => {
@@ -226,11 +365,10 @@ it("starts hands-free listening inside the press that turns live voice on", asyn
       <ReadAloudToggle onTurnOn={onTurnOn} />
     </AppAtomRegistryProvider>,
   );
-  const button = screen.getByRole("button", {
-    name: "Live voice: talk hands-free and hear replies",
-  });
+  const button = screen.getByRole("button", { name: HANDS_FREE_LABEL });
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => onTurnOn.mock.calls.length).toBe(1);
   await button.click();
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
   expect(onTurnOn).toHaveBeenCalledOnce();
@@ -239,32 +377,123 @@ it("starts hands-free listening inside the press that turns live voice on", asyn
 it.each([
   {
     why: "no key",
-    setup: () => reset(),
-    keys: { elevenlabs: false },
+    readAloud: {},
     title: "No ElevenLabs API key found",
   },
   {
-    why: "no speech provider",
-    setup: () => reset({ readAloud: { provider: "off", environmentId: null } }),
-    keys: { elevenlabs: true },
+    why: "no speech provider and no key to fall back on",
+    readAloud: { provider: "off", environmentId: null },
     title: "Choose a speech provider in Settings → Voice.",
   },
-])("stays off and says why when there is $why", async ({ why, setup, keys, title }) => {
-  setup();
-  fake.keys = keys;
-  const threadId = `stays-off-${why.replaceAll(" ", "-")}`;
+] as const)("stays off, says why and keeps the microphone shut with $why", async (input) => {
+  reset({ readAloud: input.readAloud });
+  fake.keys = { elevenlabs: false };
+  const threadId = `stays-off-${input.why.replaceAll(" ", "-")}`;
   appAtomRegistry.set(handsFreeArmedOwnerAtom, threadId);
+  const onTurnOn = vi.fn();
   using add = vi.spyOn(toastManager, "add");
   emptyThread(threadId);
-  await using screen = await render(toggle(threadId));
-  const button = screen.getByRole("button", { name: LABEL });
+  await using screen = await render(toggle(threadId, true, onTurnOn));
+  const button = screen.getByRole("button", { name: HANDS_FREE_LABEL });
   await button.click();
-  await expect.poll(() => add.mock.calls.map(([toast]) => toast.title)).toContain(title);
+  await expect.poll(() => add.mock.calls.map(([toast]) => toast.title)).toContain(input.title);
   await expect.element(button).toHaveAttribute("aria-pressed", "false");
   // Live voice failed to start, so no composer may go on to open its microphone.
+  expect(onTurnOn).not.toHaveBeenCalled();
   expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
   receive(threadId, "Nobody hears this.");
+  await settle();
   expect(fake.starts).toEqual([]);
+});
+
+it("keeps live voice from before the upgrade working with no provider picked", async () => {
+  reset({ readAloud: { provider: "off", environmentId: null }, enabled: true });
+  emptyThread("upgraded");
+  await using screen = await render(toggle("upgraded"));
+  await expect
+    .element(screen.getByRole("button", { name: LABEL }))
+    .toHaveAttribute("aria-pressed", "true");
+  receive("upgraded", "Still talking.");
+  // As before the upgrade: ElevenLabs on this machine's own environment, with its default voice.
+  await expect.poll(spoken).toEqual(["Still talking."]);
+  expect(fake.plays[0]?.settings).toMatchObject({
+    provider: "elevenlabs",
+    environmentId: ENVIRONMENT,
+    voice: "",
+  });
+  // Saved, so Settings and each reply's own button show the same choice.
+  expect(getClientSettings().readAloud).toMatchObject({
+    provider: "elevenlabs",
+    environmentId: ENVIRONMENT,
+  });
+});
+
+it("turns live voice on with no provider picked when this machine has an ElevenLabs key", async () => {
+  reset({ readAloud: { provider: "off", environmentId: null } });
+  const onTurnOn = vi.fn();
+  emptyThread("first-press");
+  await using screen = await render(toggle("first-press", true, onTurnOn));
+  const button = screen.getByRole("button", { name: HANDS_FREE_LABEL });
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => onTurnOn.mock.calls.length).toBe(1);
+  expect(getClientSettings().readAloud).toMatchObject({
+    provider: "elevenlabs",
+    environmentId: ENVIRONMENT,
+  });
+});
+
+it("stops for good when the person presses Stop", async () => {
+  reset();
+  emptyThread("stop");
+  await using screen = await render(toggle("stop"));
+  await screen.getByRole("button", { name: LABEL }).click();
+  project("stop", [
+    { id: "a", text: "First reply." },
+    { id: "b", text: "Second reply." },
+  ]);
+  await expect.poll(spoken).toEqual(["First reply."]);
+  // The player bar's Stop.
+  readAloudController.stop();
+  await settle();
+  expect(spoken()).toEqual(["First reply."]);
+  expect(readAloudController.getSnapshot().status).toBe("idle");
+  await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
+  // The rest of that reply stays quiet too.
+  project("stop", [
+    { id: "a", text: "First reply." },
+    { id: "b", text: "Second reply." },
+    { id: "c", text: "More of the same reply." },
+  ]);
+  await settle();
+  expect(spoken()).toEqual(["First reply."]);
+  // The answer to the next message is read.
+  project("stop", [
+    { id: "a", text: "First reply." },
+    { id: "b", text: "Second reply." },
+    { id: "c", text: "More of the same reply." },
+    { id: "d", text: "A new answer.", runId: "run-2" },
+  ]);
+  await expect.poll(spoken).toEqual(["First reply.", "A new answer."]);
+});
+
+it("drops speech still being made when the person presses Stop", async () => {
+  reset();
+  fake.audioGate = gate();
+  emptyThread("stop-early");
+  await using screen = await render(toggle("stop-early"));
+  await screen.getByRole("button", { name: LABEL }).click();
+  project("stop-early", [
+    { id: "a", text: "First reply." },
+    { id: "b", text: "Second reply." },
+  ]);
+  await expect.poll(() => readAloudController.getSnapshot().status).toBe("loading");
+  readAloudController.stop();
+  fake.audioGate.open();
+  await settle();
+  expect(spoken()).toEqual([]);
+  expect(fake.starts.map((start) => start.id)).toEqual([messageReading("stop-early", "a")]);
+  expect(readAloudController.getSnapshot().status).toBe("idle");
 });
 
 it("cuts the reading on a thread switch and when the user interrupts", async () => {
@@ -275,15 +504,15 @@ it("cuts the reading on a thread switch and when the user interrupts", async () 
   await screen.getByRole("button", { name: LABEL }).click();
 
   receive("left", "From the left.");
-  await expect.poll(() => fake.state.id).toBe(messageReading("left"));
+  await expect.poll(() => readAloudController.getSnapshot().id).toBe(messageReading("left"));
   await screen.rerender(toggle("right"));
-  await expect.poll(() => fake.state.status).toBe("idle");
+  await expect.poll(() => readAloudController.getSnapshot().status).toBe("idle");
   receive("right", "From the right.");
-  await expect.poll(() => fake.state.id).toBe(messageReading("right"));
-  expect(fake.starts.map((start) => start.text)).toEqual(["From the left.", "From the right."]);
+  await expect.poll(() => readAloudController.getSnapshot().id).toBe(messageReading("right"));
+  expect(spoken()).toEqual(["From the left.", "From the right."]);
 
   silenceReadAloud();
-  expect(fake.state.status).toBe("idle");
+  expect(readAloudController.getSnapshot().status).toBe("idle");
   await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
 });
 
@@ -292,16 +521,121 @@ it("lets a reply the person chose to hear finish before speaking the next", asyn
   emptyThread("manual");
   await using screen = await render(toggle("manual"));
   await screen.getByRole("button", { name: LABEL }).click();
-  const { readAloudController } = await import("../../speech/readAloud");
   void readAloudController.start("chosen", "An older reply.", READ_ALOUD);
   receive("manual", "A new reply.");
   // Waiting for the player counts as busy, so hands-free stays shut.
   await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
-  expect(fake.starts.map((start) => start.id)).toEqual(["chosen"]);
-  fake.end?.();
+  await expect.poll(spoken).toEqual(["An older reply."]);
+  playing()?.finish();
+  await expect.poll(spoken).toEqual(["An older reply.", "A new reply."]);
+  expect(fake.starts.map((start) => start.id)).toEqual(["chosen", messageReading("manual")]);
+});
+
+it("does not read a reply again that the person already played", async () => {
+  reset({ cleanup: true });
+  fake.cleaned = "The same reply, cleaned up.";
+  fake.cleanupGate = gate();
+  emptyThread("heard");
+  await using screen = await render(toggle("heard"));
+  await screen.getByRole("button", { name: LABEL }).click();
+  receive("heard", "The same reply.");
+  await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
+  // The person plays it from its own button while live voice is still cleaning it up.
+  void readAloudController.start(messageReading("heard"), "The same reply.", READ_ALOUD);
+  await expect.poll(spoken).toEqual(["The same reply."]);
+  playing()?.finish();
+  fake.cleanupGate.open();
+  await settle();
+  expect(spoken()).toEqual(["The same reply."]);
+  await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
+});
+
+it("keeps a reply's budget when cleanup changes nothing and code blocks are read", async () => {
+  reset({ cleanup: true, readAloud: { skipCodeBlocks: false } });
+  emptyThread("budget");
+  await using screen = await render(toggle("budget"));
+  await screen.getByRole("button", { name: LABEL }).click();
+  receive("budget", `Lead.\n\n~~~text\n${"code ".repeat(800)}\n~~~`);
+  await expect.poll(() => fake.plays.length).toBeGreaterThan(0);
+  await settle();
+  expect(spoken().join("").length).toBeLessThanOrEqual(3_000);
+});
+
+it("speaks a reply that arrives in the same update as the message it answers", async () => {
+  reset();
+  emptyThread("batched");
+  await using screen = await render(toggle("batched"));
+  await screen.getByRole("button", { name: LABEL }).click();
+  project("batched", [
+    { id: "asked", user: true, text: "Question?" },
+    { id: "answer", text: "The answer is", streaming: true },
+  ]);
+  project("batched", [
+    { id: "asked", user: true, text: "Question?" },
+    { id: "answer", text: "The answer is yes." },
+  ]);
+  await expect.poll(spoken).toEqual(["The answer is yes."]);
+});
+
+it("says nothing when turned off while a formula's words are still loading", async () => {
+  reset();
+  fake.mathGate = gate();
+  emptyThread("math");
+  await using screen = await render(toggle("math"));
+  const button = screen.getByRole("button", { name: LABEL });
+  await button.click();
+  receive("math", "The area is $x^2$.");
+  await expect.poll(() => fake.starts.length).toBe(1);
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "false");
+  fake.mathGate.open(undefined);
+  await settle();
+  expect(spoken()).toEqual([]);
+  expect(readAloudController.getSnapshot().status).toBe("idle");
+});
+
+it("turns live voice off when its key is gone", async () => {
+  reset();
+  using add = vi.spyOn(toastManager, "add");
+  emptyThread("key-gone");
+  await using screen = await render(toggle("key-gone"));
+  const button = screen.getByRole("button", { name: LABEL });
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, "key-gone");
+  // The key was removed in Settings while live voice was on.
+  fake.keys = { elevenlabs: false };
+  fake.failure = "Add your ElevenLabs API key in Settings → Voice.";
+  receive("key-gone", "Nobody hears this.");
   await expect
-    .poll(() => fake.starts.map((start) => start.id))
-    .toEqual(["chosen", messageReading("manual")]);
+    .poll(() => add.mock.calls.map(([toast]) => toast.title))
+    .toContain("No ElevenLabs API key found");
+  await expect.element(button).toHaveAttribute("aria-pressed", "false");
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+});
+
+it("ignores a late key check for a provider the person has since changed", async () => {
+  reset();
+  using add = vi.spyOn(toastManager, "add");
+  const late = gate<Record<string, boolean>>();
+  fake.keyGate = late;
+  emptyThread("late-check");
+  await using screen = await render(toggle("late-check"));
+  const button = screen.getByRole("button", { name: LABEL });
+  await button.click();
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "false");
+  // The person switches to the system voice and turns live voice on again.
+  const { updateClientSettings } = await import("../../hooks/useSettings");
+  await updateClientSettings({ readAloud: { ...READ_ALOUD, provider: "system" } });
+  await button.click();
+  await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  appAtomRegistry.set(handsFreeArmedOwnerAtom, "late-check");
+  late.open({ elevenlabs: false });
+  await settle();
+  await expect.element(button).toHaveAttribute("aria-pressed", "true");
+  expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("late-check");
+  expect(add.mock.calls.map(([toast]) => toast.title)).not.toContain("No ElevenLabs API key found");
 });
 
 it("says why a reading failed and goes quiet until the next reply", async () => {
@@ -332,7 +666,7 @@ it("speaks a new thread's first reply while the draft turns into a saved thread"
   await screen.getByRole("button", { name: LABEL }).click();
   receive("draft", "First words.");
   await screen.rerender(toggle("draft"));
-  await expect.poll(() => fake.starts.map((start) => start.text)).toEqual(["First words."]);
+  await expect.poll(spoken).toEqual(["First words."]);
 });
 
 it("pulses the bars only while a reply is audible, and not with reduced motion", async () => {

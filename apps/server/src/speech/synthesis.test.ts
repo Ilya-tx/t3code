@@ -264,7 +264,7 @@ it.effect("lists ElevenLabs voices by name and sends its key only in its own hea
       }
       const [defaultUrl, defaultInit] = upstream.mock.calls.at(-2)!;
       expect(String(defaultUrl)).toBe(
-        "https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb/stream/with-timestamps?output_format=mp3_44100_64",
+        "https://api.elevenlabs.io/v1/text-to-speech/UgBBYS2sOqTuMpoF3BR0/stream/with-timestamps?output_format=mp3_44100_64",
       );
       expect(JSON.parse(String(defaultInit?.body))).toEqual({
         text: "Read this reply.",

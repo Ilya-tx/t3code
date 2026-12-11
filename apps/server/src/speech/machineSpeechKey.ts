@@ -29,7 +29,7 @@ const usableKey = (value: string) => {
 export class MachineSpeechKey extends Context.Service<
   MachineSpeechKey,
   {
-    /** The Keychain item on macOS, else `ELEVENLABS_API_KEY`. A miss is looked for again next time. */
+    /** The Keychain item on macOS, else `ELEVENLABS_API_KEY`. Only a Keychain key is remembered. */
     readonly elevenlabs: Effect.Effect<Option.Option<Redacted.Redacted<string>>>;
     /** Drops a key ElevenLabs refused, so the next request reads the replacement. */
     readonly forgetElevenLabs: Effect.Effect<void>;
@@ -66,14 +66,18 @@ export const layer = Layer.effect(
       return usableKey(yield* Config.String(ELEVENLABS_KEY_VARIABLE));
     }).pipe(Effect.orElseSucceed(() => Option.none()));
 
+    // Only a Keychain key is kept. The environment key is read again each time, after the
+    // Keychain, so a Keychain item added or unlocked later takes over without a restart.
     const elevenlabs = lookup.withPermits(1)(
       Effect.gen(function* () {
         const known = yield* Ref.get(cached);
         if (Option.isSome(known)) return known;
         const keychain = yield* fromKeychain;
-        const found = Option.isSome(keychain) ? keychain : yield* fromEnvironment;
-        yield* Ref.set(cached, found);
-        return found;
+        if (Option.isSome(keychain)) {
+          yield* Ref.set(cached, keychain);
+          return keychain;
+        }
+        return yield* fromEnvironment;
       }),
     );
 

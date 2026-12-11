@@ -36,6 +36,7 @@ import {
   FetchHttpClient,
   Headers,
   HttpClient,
+  HttpClientError,
   HttpClientRequest,
   HttpClientResponse,
 } from "effect/http";
@@ -52,6 +53,21 @@ import { alignedWords, mp3Duration, type CharacterAlignment } from "./synthesisT
 
 const isSynthesisError = Schema.is(SpeechSynthesisError);
 
+/** A request that never got an answer; the platform's words about it may quote its headers. */
+const isTransportFailure = (cause: unknown) =>
+  HttpClientError.isHttpClientError(cause) && cause.reason._tag === "TransportError";
+
+/**
+ * A failed reading. A transport failure is left out of the cause, which reaches traces, logs and
+ * the client, because its message can carry the key that was sent.
+ */
+const synthesisUnavailable = (provider: SpeechSynthesisProvider, cause?: unknown) =>
+  isSynthesisError(cause)
+    ? cause
+    : cause === undefined || isTransportFailure(cause)
+      ? new SpeechSynthesisError({ provider, reason: "unavailable" })
+      : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
+
 const readSynthesisBody = Effect.fn("CloudSpeech.readSynthesisBody")(function* (
   response: HttpClientResponse.HttpClientResponse,
   provider: SpeechSynthesisProvider,
@@ -59,10 +75,7 @@ const readSynthesisBody = Effect.fn("CloudSpeech.readSynthesisBody")(function* (
 ) {
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const unavailable = (cause?: unknown) =>
-    isSynthesisError(cause)
-      ? cause
-      : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
+  const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
   yield* response.stream.pipe(
     Stream.runForEach((chunk) => {
       size += chunk.byteLength;
@@ -147,8 +160,8 @@ const endpoints = {
 };
 const ELEVENLABS_API = "https://api.elevenlabs.io";
 const ELEVENLABS_DEFAULT_MODEL = "eleven_multilingual_v2";
-// George, a premade voice every account has, as in ElevenLabs' own examples.
-const ELEVENLABS_DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb";
+// Mark, the voice read-aloud has always used when none is picked.
+const ELEVENLABS_DEFAULT_VOICE = "UgBBYS2sOqTuMpoF3BR0";
 // ElevenLabs authenticates with its own header rather than a bearer token.
 const authorize = (provider: CloudSpeechProvider, key: string) =>
   provider === "elevenlabs"
@@ -161,6 +174,8 @@ const isModelId = Schema.is(CloudSpeechModelId);
 const sameCredential = Schema.toEquivalence(SettingsSecretValue);
 // Headers that carry a provider key; never rendered, even inside an error's request.
 const REDACTED_HEADERS = ["authorization", "cookie", "set-cookie", "x-api-key", "xi-api-key"];
+const carriesKey = (request: HttpClientRequest.HttpClientRequest) =>
+  REDACTED_HEADERS.some((name) => request.headers[name] !== undefined);
 
 /**
  * Where a provider's key comes from: the one saved in settings, or, for ElevenLabs with none
@@ -397,29 +412,34 @@ export const layer = Layer.effect(
       source !== undefined && "machine" in source && (status === 401 || status === 403)
         ? machineKey.forgetElevenLabs
         : Effect.void;
+    // Both ElevenLabs sources are reported, so removing a saved key can say what takes over.
     const configured = credentials.pipe(
       Effect.flatMap(({ openai, xai, openrouter, elevenlabs }) =>
-        (savedCredential(elevenlabs) !== undefined
-          ? Effect.succeed(true)
-          : machineKey.elevenlabs.pipe(Effect.map(Option.isSome))
-        ).pipe(
-          Effect.map((elevenlabsReady) => ({
-            openai: Boolean(openai),
-            xai: Boolean(xai),
-            openrouter: Boolean(openrouter),
-            elevenlabs: elevenlabsReady,
-          })),
+        machineKey.elevenlabs.pipe(
+          Effect.map((machine) => {
+            const elevenlabsKey = {
+              saved: savedCredential(elevenlabs) !== undefined,
+              machine: Option.isSome(machine),
+            };
+            return {
+              openai: Boolean(openai),
+              xai: Boolean(xai),
+              openrouter: Boolean(openrouter),
+              elevenlabs: elevenlabsKey.saved || elevenlabsKey.machine,
+              elevenlabsKey,
+            };
+          }),
         ),
       ),
     );
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
-      http
-        .execute(request)
-        .pipe(
-          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
-          Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-          Effect.provideService(Headers.CurrentRedactedNames, REDACTED_HEADERS),
-        );
+      http.execute(request).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+        Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+        // A request's own span would record a transport failure's words, which can quote its key.
+        Effect.provideService(HttpClient.TracerDisabledWhen, carriesKey),
+        Effect.provideService(Headers.CurrentRedactedNames, REDACTED_HEADERS),
+      );
     const fetchCatalog = Effect.fn("CloudSpeech.catalog")(function* () {
       const unavailable = () =>
         new CloudSpeechError({ provider: "openrouter", reason: "unavailable" });
@@ -445,84 +465,81 @@ export const layer = Layer.effect(
       ),
       (exit) => (Exit.isSuccess(exit) ? "10 minutes" : 0),
     );
-    const loadSynthesisModels = Effect.fn("CloudSpeech.synthesisModels")(
-      function* (provider: CloudSpeechSynthesisProvider) {
-        if (provider === "xai" || provider === "elevenlabs") {
-          const source = yield* keySource(provider);
-          const key = yield* resolveKey(
-            source,
-            (reason, cause) => new SpeechSynthesisError({ provider, reason, cause }),
-          );
-          if (!sameSource(source, yield* keySource(provider)))
-            return yield* new SpeechSynthesisError({ provider, reason: "key-changed" });
-          const unavailable = (cause?: unknown) =>
-            isSynthesisError(cause)
-              ? cause
-              : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
-          const get = Effect.fn("CloudSpeech.catalogRequest")(function* (url: string) {
-            const response = yield* execute(
-              HttpClientRequest.get(url).pipe(authorize(provider, key)),
-            ).pipe(Effect.mapError(unavailable));
-            if (response.status !== 200) {
-              yield* forgetRejectedKey(source, response.status);
-              return yield* new SpeechSynthesisError({
-                provider,
-                reason: synthesisErrorReason(response.status),
-              });
-            }
-            return new TextDecoder().decode(
-              yield* readSynthesisBody(response, provider, 1024 * 1024),
-            );
+    const withCatalogDeadline = <A, E, R>(
+      provider: CloudSpeechSynthesisProvider,
+      effect: Effect.Effect<A, E, R>,
+    ) =>
+      effect.pipe(
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () => Effect.fail(new SpeechSynthesisError({ provider, reason: "unavailable" })),
+        }),
+      );
+    const fetchKeyedCatalog = Effect.fn("CloudSpeech.keyedSynthesisCatalog")(function* (
+      provider: "xai" | "elevenlabs",
+      source: KeySource | undefined,
+      key: string,
+    ) {
+      const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
+      const get = Effect.fn("CloudSpeech.catalogRequest")(function* (url: string) {
+        const response = yield* execute(
+          HttpClientRequest.get(url).pipe(authorize(provider, key)),
+        ).pipe(Effect.mapError(unavailable));
+        if (response.status !== 200) {
+          yield* forgetRejectedKey(source, response.status);
+          return yield* new SpeechSynthesisError({
+            provider,
+            reason: synthesisErrorReason(response.status),
           });
-          if (provider === "elevenlabs") {
-            const [models, { voices }] = yield* Effect.all([
-              get(`${ELEVENLABS_API}/v1/models`).pipe(
-                Effect.flatMap(decodeElevenLabsModels),
-                Effect.mapError(unavailable),
-              ),
-              get(`${ELEVENLABS_API}/v2/voices?page_size=100`).pipe(
-                Effect.flatMap(decodeElevenLabsVoices),
-                Effect.mapError(unavailable),
-              ),
-            ]);
-            const voiceIds = voices.map((voice) => voice.voice_id);
-            const voiceNames = Object.fromEntries(
-              voices.map((voice) => [voice.voice_id, voice.name]),
-            );
-            return {
-              models: models
-                .filter((model) => model.can_do_text_to_speech !== false)
-                .map((model) => ({
-                  id: model.model_id,
-                  name: model.name || model.model_id,
-                  voices: voiceIds,
-                  voiceNames,
-                })),
-            };
-          }
-          const response = yield* execute(
-            HttpClientRequest.get("https://api.x.ai/v1/tts/voices").pipe(
-              HttpClientRequest.bearerToken(Redacted.make(key)),
-            ),
-          ).pipe(Effect.mapError(unavailable));
-          if (response.status !== 200) return yield* unavailable();
-          const catalog = yield* decodeXaiSynthesisCatalog(
-            new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024)),
-          ).pipe(Effect.mapError(unavailable));
-          return {
-            models: [
-              {
-                id: "grok-tts",
-                name: "Grok TTS",
-                voices: catalog.voices.map((voice) => voice.voice_id),
-              },
-            ],
-          };
         }
-        const unavailable = (cause?: unknown) =>
-          isSynthesisError(cause)
-            ? cause
-            : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
+        return new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024));
+      });
+      if (provider === "elevenlabs") {
+        const [models, { voices }] = yield* Effect.all([
+          get(`${ELEVENLABS_API}/v1/models`).pipe(
+            Effect.flatMap(decodeElevenLabsModels),
+            Effect.mapError(unavailable),
+          ),
+          get(`${ELEVENLABS_API}/v2/voices?page_size=100`).pipe(
+            Effect.flatMap(decodeElevenLabsVoices),
+            Effect.mapError(unavailable),
+          ),
+        ]);
+        const voiceIds = voices.map((voice) => voice.voice_id);
+        const voiceNames = Object.fromEntries(voices.map((voice) => [voice.voice_id, voice.name]));
+        return {
+          models: models
+            .filter((model) => model.can_do_text_to_speech !== false)
+            .map((model) => ({
+              id: model.model_id,
+              name: model.name || model.model_id,
+              voices: voiceIds,
+              voiceNames,
+            })),
+        };
+      }
+      const response = yield* execute(
+        HttpClientRequest.get("https://api.x.ai/v1/tts/voices").pipe(
+          HttpClientRequest.bearerToken(Redacted.make(key)),
+        ),
+      ).pipe(Effect.mapError(unavailable));
+      if (response.status !== 200) return yield* unavailable();
+      const catalog = yield* decodeXaiSynthesisCatalog(
+        new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024)),
+      ).pipe(Effect.mapError(unavailable));
+      return {
+        models: [
+          {
+            id: "grok-tts",
+            name: "Grok TTS",
+            voices: catalog.voices.map((voice) => voice.voice_id),
+          },
+        ],
+      };
+    });
+    const fetchOpenRouterSpeechCatalog = Effect.fn("CloudSpeech.openRouterSynthesisCatalog")(
+      function* (provider: "openrouter") {
+        const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
         const response = yield* execute(
           HttpClientRequest.get("https://openrouter.ai/api/v1/models?output_modalities=speech"),
         ).pipe(Effect.mapError(unavailable));
@@ -538,14 +555,25 @@ export const layer = Layer.effect(
           })),
         };
       },
-      (effect, provider) =>
+    );
+    const loadSynthesisModels = Effect.fn("CloudSpeech.synthesisModels")(
+      function* (provider: CloudSpeechSynthesisProvider) {
+        if (provider === "xai" || provider === "elevenlabs") {
+          const source = yield* keySource(provider);
+          const key = yield* resolveKey(
+            source,
+            (reason, cause) => new SpeechSynthesisError({ provider, reason, cause }),
+          );
+          if (!sameSource(source, yield* keySource(provider)))
+            return yield* new SpeechSynthesisError({ provider, reason: "key-changed" });
+          // The deadline starts once the key is in hand: a Keychain prompt waits for the person.
+          return yield* withCatalogDeadline(provider, fetchKeyedCatalog(provider, source, key));
+        }
+        return yield* withCatalogDeadline(provider, fetchOpenRouterSpeechCatalog(provider));
+      },
+      (effect) =>
         effect.pipe(
           Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(1024 * 1024)),
-          Effect.timeoutOrElse({
-            duration: "10 seconds",
-            orElse: () =>
-              Effect.fail(new SpeechSynthesisError({ provider, reason: "unavailable" })),
-          }),
         ),
     );
     const openRouterSpeechModels = yield* Effect.cachedWithTTL(
@@ -683,10 +711,7 @@ export const layer = Layer.effect(
     });
     const synthesizePiece = Effect.fn("CloudSpeech.synthesizePiece")(
       function* (provider: CloudSpeechSynthesisProvider, input: SpeechSynthesisRequest) {
-        const unavailable = (cause?: unknown) =>
-          isSynthesisError(cause)
-            ? cause
-            : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
+        const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
         const source = yield* keySource(provider);
         const backend: SynthesisBackend = synthesisBackends[provider];
         const synthesisRequest = yield* backend.request(input);

@@ -21,6 +21,7 @@ import {
   READ_ALOUD_LEVEL_INTERVAL_MS,
   readAloudBlockFrom,
   readAloudPosition,
+  readAloudRewriteMap,
   readAloudSentenceStart,
   readAloudSpeech,
   smoothReadAloudLevel,
@@ -342,6 +343,50 @@ function spokenWordStart(speech: ReadAloudSpeech, from: number) {
   return at === -1 ? undefined : spokenWordAt(speech.text, at).start;
 }
 
+/** Where the speech for markdown from offset `until` on begins: reading stops there. */
+function spokenEnd(speech: ReadAloudSpeech, until: number) {
+  const at = speech.sources.findIndex((source) => source >= until);
+  return at === -1 ? speech.text.length : at;
+}
+
+/** Part of a reply to read, for readers that pace or rewrite what a reply says. */
+export type ReadAloudPart = {
+  /**
+   * Reads only the speech for the markdown before this offset, such as the sentences of a reply
+   * that are finished while the rest is still being written.
+   */
+  readonly until?: number;
+  /**
+   * The reply as shown, when the markdown read is a rewrite of it, such as prose made to be
+   * heard: words are followed in it, and offsets to read from are offsets in it.
+   */
+  readonly shown?: string;
+};
+
+/** A rewrite's reply as shown, and which of its words each word of the rewrite is. */
+type ReadAloudRewrite = {
+  readonly speech: ReadAloudSpeech;
+  readonly map: ReturnType<typeof readAloudRewriteMap>;
+};
+
+/**
+ * Where in `speech` reading from markdown offset `from` starts: its word with `fromWord`, else
+ * its block. For a rewrite, `from` is an offset in the reply as shown.
+ */
+function spokenPlace(
+  speech: ReadAloudSpeech,
+  rewrite: ReadAloudRewrite | null,
+  from: number | undefined,
+  fromWord: boolean,
+) {
+  if (from === undefined) return 0;
+  const within = rewrite?.speech ?? speech;
+  const at = fromWord
+    ? spokenWordStart(within, from)
+    : readAloudBlockFrom(within, from)?.spokenStart;
+  return rewrite && at !== undefined ? rewrite.map.rewriteAt(at) : at;
+}
+
 /** Whether a reading is idle, making speech, playing, paused, or failed, and for which message. */
 export type ReadAloudState = {
   readonly id: string | null;
@@ -441,7 +486,20 @@ export function createReadAloudController(
     readonly markdown: string;
     readonly settings: ReadAloudSettings;
     readonly words: ReadAloudWords;
+    readonly part: ReadAloudPart | undefined;
+    readonly rewrite: ReadAloudRewrite | null;
   } | null = null;
+  // Only replies with formulas or emoji wait for their words, so others start in the same turn.
+  const wordsFor = (markdown: string): ReadAloudWords | Promise<ReadAloudWords> => {
+    const pendingMath = prepareMath(markdown);
+    const pendingEmoji = prepareReadAloudEmoji(markdown);
+    if (!(pendingMath instanceof Promise) && !pendingEmoji) return { math: pendingMath };
+    return (async () => ({
+      math: pendingMath instanceof Promise ? await pendingMath.catch(() => undefined) : pendingMath,
+      emoji: pendingEmoji && (await pendingEmoji.catch(() => undefined)),
+    }))();
+  };
+  const stopListeners = new Set<() => void>();
   // Counts starts and user stops, so a start still waiting for its words knows it was superseded.
   let requests = 0;
   const release = () => {
@@ -460,12 +518,12 @@ export function createReadAloudController(
   const stop = () => {
     requests++;
     release();
+    for (const listener of stopListeners) listener();
   };
   /**
    * Reads `markdown` aloud from the top, or from the first block that ends after markdown offset
-   * `from`, such as the paragraph a user picks.
-   * Speech is made only from that block on, so a jump does not wait for what comes before it.
-   * With `keepPaused`, a reading paused when the new speech is ready stays paused.
+   * `from`; speech is made only from there on. With `keepPaused`, a reading paused when the new
+   * speech is ready stays paused. `part` reads part of the reply, or a rewrite of it.
    */
   const start = async (
     id: string,
@@ -474,30 +532,32 @@ export function createReadAloudController(
     from?: number,
     fromWord = false,
     keepPaused = false,
+    part?: ReadAloudPart,
   ) => {
     const request = ++requests;
-    // Only replies with formulas or emoji wait for their words, so others start in the same turn.
-    const pendingMath = prepareMath(markdown);
-    const pendingEmoji = prepareReadAloudEmoji(markdown);
-    const words: ReadAloudWords = {
-      math: pendingMath instanceof Promise ? await pendingMath.catch(() => undefined) : pendingMath,
-      emoji: pendingEmoji && (await pendingEmoji.catch(() => undefined)),
-    };
+    const pendingWords = wordsFor(markdown);
+    const pendingShown = part?.shown === undefined ? undefined : wordsFor(part.shown);
+    const words = pendingWords instanceof Promise ? await pendingWords : pendingWords;
+    const shownWords = pendingShown instanceof Promise ? await pendingShown : pendingShown;
     if (request !== requests) return;
     const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
-    const offset =
-      from === undefined
-        ? 0
-        : fromWord
-          ? spokenWordStart(speech, from)
-          : readAloudBlockFrom(speech, from)?.spokenStart;
+    const shownSpeech =
+      part?.shown === undefined
+        ? null
+        : readAloudSpeech(part.shown, settings.skipCodeBlocks, shownWords);
+    const rewrite = shownSpeech && {
+      speech: shownSpeech,
+      map: readAloudRewriteMap(speech, shownSpeech),
+    };
+    const offset = spokenPlace(speech, rewrite, from, fromWord);
     // Nothing is read after `from`, such as in a skipped closing code block: keep reading.
     if (offset === undefined) return;
+    const end = part?.until === undefined ? speech.text.length : spokenEnd(speech, part.until);
     // Read after the wait, so a pause or resume made meanwhile is kept.
     const startPaused = keepPaused && paused;
     release();
     if (settings.provider === "off") return;
-    reading = { id, markdown, settings, words };
+    reading = { id, markdown, settings, words, part, rewrite };
     // Environments make speech picked up mid-sentence from the sentence's start, for context.
     // Platform engines cannot start partway into their audio, so they start at the word.
     const leadIn =
@@ -506,7 +566,7 @@ export function createReadAloudController(
         : offset;
     // Platform speech engines cap utterance length; environments stream a whole reply.
     const chunks = splitReadAloudSpans(
-      speech.text.slice(leadIn),
+      speech.text.slice(leadIn, Math.max(leadIn, end)),
       settings.provider === "system" ? undefined : SPEECH_SYNTHESIS_MAX_TEXT,
     ).map((chunk) => ({ ...chunk, start: leadIn + chunk.start }));
     if (!chunks.length) return;
@@ -535,9 +595,16 @@ export function createReadAloudController(
         spokenAt = chunkFrom;
         if (next.words)
           unfollow = next.words((word) => {
-            if (word) spokenAt = chunk.start + word.start;
-            const position =
-              word && readAloudPosition(speech, chunk.start + word.start, chunk.start + word.end);
+            if (!word) return publishHighlight(null);
+            spokenAt = chunk.start + word.start;
+            if (rewrite) {
+              // The rewrite's words light up as the reply's; one the reply lacks keeps the last.
+              const shown = rewrite.map.shownWord(spokenAt);
+              const position = shown && readAloudPosition(rewrite.speech, shown.start, shown.end);
+              if (position) publishHighlight({ id, ...position });
+              return;
+            }
+            const position = readAloudPosition(speech, spokenAt, chunk.start + word.end);
             publishHighlight(position ? { id, ...position } : null);
           });
         if (levelListeners.size) followLevels();
@@ -586,7 +653,9 @@ export function createReadAloudController(
       };
     },
     getHighlight: () => highlight,
-    getReadingMarkdown: (id: string) => (reading?.id === id ? reading.markdown : undefined),
+    /** The markdown message `id` shows while it is read: for a rewrite, the reply it rewrites. */
+    getReadingMarkdown: (id: string) =>
+      reading?.id === id ? (reading.part?.shown ?? reading.markdown) : undefined,
     subscribeHighlight: (listener: () => void) => {
       highlightListeners.add(listener);
       return () => {
@@ -594,6 +663,13 @@ export function createReadAloudController(
       };
     },
     stop,
+    /** Reports each `stop`, such as the person's Stop; returns the unsubscribe. */
+    subscribeStop(listener: () => void) {
+      stopListeners.add(listener);
+      return () => {
+        stopListeners.delete(listener);
+      };
+    },
     pause() {
       if (disposing || !active || (state.status !== "playing" && state.status !== "loading"))
         return;
@@ -648,7 +724,9 @@ export function createReadAloudController(
      * settings; null when it is not being read.
      */
     jump(id: string, from: number) {
-      return reading && isReading(id) ? start(id, reading.markdown, reading.settings, from) : null;
+      return reading && isReading(id)
+        ? start(id, reading.markdown, reading.settings, from, false, false, reading.part)
+        : null;
     },
     /**
      * While message `id` is being read, moves to the word at markdown offset `from`: within the
@@ -662,11 +740,11 @@ export function createReadAloudController(
         reading.settings.skipCodeBlocks,
         reading.words,
       );
-      const at = spokenWordStart(speech, from);
+      const at = spokenPlace(speech, reading.rewrite, from, true);
       if (at === undefined) return null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
         return Promise.resolve();
-      return start(id, reading.markdown, reading.settings, from, true);
+      return start(id, reading.markdown, reading.settings, from, true, false, reading.part);
     },
     /** Reads on at `speed`; players that cannot change rate read again from the current word. */
     setSpeed(speed: number) {
@@ -682,10 +760,14 @@ export function createReadAloudController(
         current.settings.skipCodeBlocks,
         current.words,
       );
-      const from = speech.sources.slice(spokenAt).find((source) => source >= 0);
-      return from === undefined
+      // A rewrite reads again from the reply's word, as offsets to read from are in the reply.
+      const shownWord = current.rewrite?.map.shownFrom(spokenAt);
+      const from = current.rewrite
+        ? shownWord && current.rewrite.speech.sources.slice(shownWord.start).find((at) => at >= 0)
+        : speech.sources.slice(spokenAt).find((source) => source >= 0);
+      return from === undefined || from === null
         ? null
-        : start(current.id, current.markdown, reading.settings, from, true, true);
+        : start(current.id, current.markdown, reading.settings, from, true, true, current.part);
     },
     /** How loud the reply being read is, from 0 to 1, while it plays. */
     subscribeLevel(listener: (level: number) => void) {

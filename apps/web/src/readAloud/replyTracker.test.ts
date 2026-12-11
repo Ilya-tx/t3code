@@ -3,7 +3,7 @@ import { ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createReplyTracker } from "./replyTracker";
+import { createReplyTracker, type ReadAloudStep } from "./replyTracker";
 
 const threadId = ThreadId.make("thread-1");
 
@@ -63,6 +63,15 @@ const state = (
 const empty = { data: Option.none(), status: "empty" } as unknown as EnvironmentThreadState;
 const quiet = { stop: false, speak: [] };
 
+/**
+ * What a step hands on: each message's text so far, marked "(done)" once it is finished. The feed
+ * says it sentence by sentence; see speakableFeed.test.ts.
+ */
+const handed = (step: ReadAloudStep) => ({
+  stop: step.stop,
+  speak: step.speak.map((item) => (item.done ? `${item.text} (done)` : item.text)),
+});
+
 const opened = (rows: ReadonlyArray<Row> = [], runs?: Record<string, string>) => {
   const tracker = createReplyTracker({ threadId, startsEmpty: false });
   tracker.observe(state(rows, runs));
@@ -88,30 +97,37 @@ describe("what read aloud says", () => {
     const tracker = opened([said("a", "Half a")]);
     expect(tracker.observe(state([said("a", "Half a sentence. More. ")]))).toEqual(quiet);
     expect(
-      tracker.observe(state([done("a", "Half a sentence. More."), said("b", "Fresh one. And")])),
-    ).toEqual({ stop: false, speak: ["Fresh one."] });
+      handed(
+        tracker.observe(state([done("a", "Half a sentence. More."), said("b", "Fresh one. And")])),
+      ),
+    ).toEqual({ stop: false, speak: ["Fresh one. And"] });
   });
 
-  it("speaks a streaming reply sentence by sentence", () => {
+  it("hands a streaming reply on as it grows, and once more when it is done", () => {
     const tracker = opened();
-    expect(tracker.observe(state([asked("q"), said("a", "I loo")])).speak).toEqual([]);
-    expect(tracker.observe(state([asked("q"), said("a", "I looked. It is")])).speak).toEqual([
-      "I looked.",
-    ]);
-    expect(tracker.observe(state([asked("q"), done("a", "I looked. It is fine")])).speak).toEqual([
-      "It is fine",
+    const step = (rows: ReadonlyArray<Row>) => handed(tracker.observe(state(rows))).speak;
+    expect(step([asked("q"), said("a", "I loo")])).toEqual(["I loo"]);
+    expect(step([asked("q"), said("a", "I looked. It is")])).toEqual(["I looked. It is"]);
+    // Nothing new, nothing handed on.
+    expect(tracker.observe(state([asked("q"), said("a", "I looked. It is")]))).toEqual(quiet);
+    expect(step([asked("q"), done("a", "I looked. It is fine")])).toEqual([
+      "I looked. It is fine (done)",
     ]);
     expect(tracker.observe(state([asked("q"), done("a", "I looked. It is fine")]))).toEqual(quiet);
   });
 
   it("speaks a reply that arrives whole while its run is, or just was, going", () => {
     const tracker = opened();
-    expect(tracker.observe(state([done("a", "All at once.")])).speak).toEqual(["All at once."]);
+    expect(handed(tracker.observe(state([done("a", "All at once.")]))).speak).toEqual([
+      "All at once. (done)",
+    ]);
     expect(
-      tracker.observe(
-        state([done("a", "All at once."), done("b", "And the end.")], { "run-1": "completed" }),
+      handed(
+        tracker.observe(
+          state([done("a", "All at once."), done("b", "And the end.")], { "run-1": "completed" }),
+        ),
       ).speak,
-    ).toEqual(["And the end."]);
+    ).toEqual(["And the end. (done)"]);
   });
 
   it("ignores thinking, tools, other threads' rows and older pages", () => {
@@ -132,19 +148,21 @@ describe("what read aloud says", () => {
   it("starts speaking at once in a thread that did not exist yet", () => {
     const tracker = createReplyTracker({ threadId, startsEmpty: true });
     expect(
-      tracker.observe(
-        state([asked("q"), said("a", "Hello. ")], { "run-1": "running" }, "synchronizing"),
+      handed(
+        tracker.observe(
+          state([asked("q"), said("a", "Hello. ")], { "run-1": "running" }, "synchronizing"),
+        ),
       ).speak,
-    ).toEqual(["Hello."]);
+    ).toEqual(["Hello. "]);
   });
 
   it("does not read what was missed while reconnecting", () => {
     const tracker = opened();
-    expect(tracker.observe(state([said("a", "One. ")])).speak).toEqual(["One."]);
+    expect(handed(tracker.observe(state([said("a", "One. ")]))).speak).toEqual(["One. "]);
     tracker.observe(state([said("a", "One. ")], undefined, "synchronizing"));
-    expect(tracker.observe(state([done("a", "One. Two."), said("missed", "Gap. ")])).speak).toEqual(
-      ["Two."],
-    );
+    expect(
+      handed(tracker.observe(state([done("a", "One. Two."), said("missed", "Gap. ")]))).speak,
+    ).toEqual(["One. Two. (done)"]);
   });
 
   it("stops when the user sends a message, and speaks only what answers it", () => {
@@ -155,16 +173,20 @@ describe("what read aloud says", () => {
       speak: [],
     });
     expect(
-      tracker.observe(state([said("a", "One. Two. Three. "), asked("steer"), said("b", "Okay. ")])),
-    ).toEqual({ stop: false, speak: ["Okay."] });
+      handed(
+        tracker.observe(
+          state([said("a", "One. Two. Three. "), asked("steer"), said("b", "Okay. ")]),
+        ),
+      ),
+    ).toEqual({ stop: false, speak: ["Okay. "] });
   });
 
   it("keeps talking when another agent sends the message", () => {
     const tracker = opened();
     tracker.observe(state([said("a", "One. ")]));
     expect(
-      tracker.observe(state([said("a", "One. Two. "), asked("n", { createdBy: "agent" })])),
-    ).toEqual({ stop: false, speak: ["Two."] });
+      handed(tracker.observe(state([said("a", "One. Two. "), asked("n", { createdBy: "agent" })]))),
+    ).toEqual({ stop: false, speak: ["One. Two. "] });
   });
 
   it.each(["interrupted", "cancelled", "rolled_back"])(
@@ -195,25 +217,37 @@ describe("what read aloud says", () => {
     expect(tracker.observe(state([said("a", "One. Two. ")]))).toEqual(quiet);
   });
 
-  it("caps one reply at 3,000 characters across its messages", () => {
-    const sentence = `${"a".repeat(399)}.`; // 400 characters
-    const five = Array.from({ length: 5 }, () => sentence).join(" ");
+  // The 3,000-character cap itself is measured where sentences are said: speakableFeed.test.ts.
+  it("gives a reply one budget for all its messages, and a new reply its own", () => {
     const tracker = opened();
-    expect(tracker.observe(state([done("a", five)])).speak).toHaveLength(5); // 2,000
-    // Two more sentences fit (2,800); a third would make 3,200.
-    expect(tracker.observe(state([done("a", five), done("b", five)])).speak).toHaveLength(2);
+    const [a] = tracker.observe(state([done("a", "One.")])).speak;
+    const [b] = tracker.observe(state([done("a", "One."), done("b", "Two.")])).speak;
+    const [d] = tracker.observe(
+      state([done("a", "One."), done("b", "Two."), done("d", "New reply.", { runId: "run-2" })], {
+        "run-1": "completed",
+        "run-2": "running",
+      }),
+    ).speak;
+    expect(a?.budget).toBe(b?.budget);
+    expect(d?.budget).not.toBe(a?.budget);
+  });
+
+  it("says nothing more of a run the person stopped, and speaks the next one", () => {
+    const tracker = opened();
+    tracker.observe(state([said("a", "One. ")]));
+    tracker.mute();
+    expect(tracker.observe(state([said("a", "One. Two. ")]))).toEqual(quiet);
+    expect(tracker.observe(state([done("a", "One. Two."), said("b", "More. ")]))).toEqual(quiet);
     expect(
-      tracker.observe(state([done("a", five), done("b", five), done("c", "Short.")])).speak,
-    ).toEqual([]);
-    // A new reply has its own allowance.
-    expect(
-      tracker.observe(
-        state([done("a", five), done("b", five), done("d", "New reply.", { runId: "run-2" })], {
-          "run-1": "completed",
-          "run-2": "running",
-        }),
+      handed(
+        tracker.observe(
+          state(
+            [done("a", "One. Two."), done("b", "More."), said("c", "Next. ", { runId: "run-2" })],
+            { "run-1": "completed", "run-2": "running" },
+          ),
+        ),
       ).speak,
-    ).toEqual(["New reply."]);
+    ).toEqual(["Next. "]);
   });
 });
 
@@ -227,8 +261,8 @@ describe("read aloud with cleanup", () => {
     tracker.observe(state([]));
     return tracker;
   };
-  const replies = (step: { speak: ReadonlyArray<unknown> }) =>
-    step.speak.map((item) => (typeof item === "string" ? item : (item as { reply: string }).reply));
+  const replies = (step: ReadAloudStep) =>
+    step.speak.map((item) => (item.whole ? item.text : `${item.text} (as written)`));
 
   it("waits for a message to finish and hands it over whole", () => {
     const tracker = whole({ value: true });
@@ -241,17 +275,23 @@ describe("read aloud with cleanup", () => {
     expect(tracker.observe(state([done("a", "# Plan\n\nFirst. Second.")]))).toEqual(quiet);
   });
 
-  it("streams sentences as before when cleanup is off", () => {
+  it("streams the message as it is written when cleanup is off", () => {
     const tracker = whole({ value: false });
-    expect(tracker.observe(state([said("a", "First. Sec")])).speak).toEqual(["First."]);
+    expect(replies(tracker.observe(state([said("a", "First. Sec")])))).toEqual([
+      "First. Sec (as written)",
+    ]);
   });
 
   it("decides per message, so a toggle applies from the next message", () => {
     const enabled = { value: false };
     const tracker = whole(enabled);
-    expect(tracker.observe(state([said("a", "One. Tw")])).speak).toEqual(["One."]);
+    expect(replies(tracker.observe(state([said("a", "One. Tw")])))).toEqual([
+      "One. Tw (as written)",
+    ]);
     enabled.value = true;
-    expect(tracker.observe(state([done("a", "One. Two.")])).speak).toEqual(["Two."]);
+    expect(replies(tracker.observe(state([done("a", "One. Two.")])))).toEqual([
+      "One. Two. (as written)",
+    ]);
     const step = tracker.observe(state([done("a", "One. Two."), done("b", "Three.")]));
     expect(replies(step)).toEqual(["Three."]);
   });

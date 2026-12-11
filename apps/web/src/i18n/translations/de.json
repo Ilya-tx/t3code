@@ -16341,6 +16341,19 @@
     },
     " gespeicherten API-Schlüssel. Diese Auswahl gilt nur für dieses Gerät."
   ],
+  "c1c09613b14deb13": [
+    "Verwendet den auf ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " selbst gespeicherten ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "-Schlüssel. Ein hier gespeicherter Schlüssel tritt an seine Stelle."
+  ],
   "04d1b655740efd75": "Diese Auswahl gilt nur für dieses Gerät. Wähle „Aus“, um die Freigabe zu beenden.",
   "7c34683f9c12650d": "Schlüssel entfernen…",
   "0e8b39933f68ff59": "Schlüssel entfernen",
@@ -23142,6 +23155,28 @@
       "t": "strong"
     },
     " zum Diktieren oder Vorlesen nutzen, verlieren den Zugriff."
+  ],
+  "802c680102603285": [
+    "Alle, die ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " auf ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " zum Diktieren oder Vorlesen nutzen, verwenden stattdessen den auf diesem Rechner gespeicherten ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    "-Schlüssel."
   ],
   "6a2aa7285096e11d": [
     "Antworten, die Sie abspielen, werden über ",

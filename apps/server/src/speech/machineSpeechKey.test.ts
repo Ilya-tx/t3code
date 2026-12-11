@@ -124,3 +124,23 @@ it.effect("finds a key added after a first miss", () => {
     }),
   );
 });
+
+it.effect("prefers a Keychain key that appears while the environment key is in use", () => {
+  let stored = "";
+  const fake = setup({
+    keychain: () => keychainResult(stored ? 0 : 44, stored),
+    environment: { ELEVENLABS_API_KEY: ENVIRONMENT_KEY },
+  });
+  return fake.isolated(
+    Effect.gen(function* () {
+      const machine = yield* fake.service;
+      expect(value(yield* machine.elevenlabs)).toBe(ENVIRONMENT_KEY);
+      // The environment key still works, but the Keychain now holds the one to use.
+      stored = KEYCHAIN_KEY;
+      expect(value(yield* machine.elevenlabs)).toBe(KEYCHAIN_KEY);
+      // A Keychain key is kept in memory once found.
+      yield* machine.elevenlabs;
+      expect(fake.keychain).toHaveBeenCalledTimes(2);
+    }),
+  );
+});

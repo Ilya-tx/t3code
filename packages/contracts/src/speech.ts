@@ -29,6 +29,13 @@ export const CloudSpeechKeys = Schema.Struct({
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
   elevenlabs: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Where a usable ElevenLabs key is: saved in settings, and this machine's own (the macOS
+   * Keychain or `ELEVENLABS_API_KEY`). Removing the saved key leaves the machine's in use.
+   */
+  elevenlabsKey: Schema.optionalKey(
+    Schema.Struct({ saved: Schema.Boolean, machine: Schema.Boolean }),
+  ),
 });
 export type CloudSpeechKeys = typeof CloudSpeechKeys.Type;
 

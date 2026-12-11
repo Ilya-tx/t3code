@@ -1,6 +1,7 @@
 import { expect, it } from "vite-plus/test";
 import {
   readAloudPosition,
+  readAloudRewriteMap,
   readAloudShownText,
   readAloudSourceAtShown,
   readAloudTapAtShown,
@@ -452,4 +453,23 @@ it("picks speech up from the start of a word's sentence, unless that runs too lo
     expect(readAloudSentenceStart(spoken, spoken.indexOf(word))).toBe(spoken.indexOf(sentence));
   const long = `${"word ".repeat(100)}end`;
   expect(readAloudSentenceStart(long, long.indexOf("end"))).toBe(long.indexOf("end"));
+});
+
+it("matches a rewrite's words to the reply's, leaving the words only the rewrite says", () => {
+  const shown = readAloudSpeech("## Done\n\nI fixed `speech.ts` today.", true);
+  const prose = "I fixed the speech file today.";
+  const map = readAloudRewriteMap(readAloudSpeech(prose, true), shown);
+  const shownWord = (word: string) => {
+    const range = map.shownWord(prose.indexOf(word));
+    return range && shown.text.slice(range.start, range.end);
+  };
+  expect(shownWord("fixed")).toBe("fixed");
+  expect(shownWord("today")).toBe("today.");
+  expect(shownWord("the")).toBeNull();
+  // From a word only the rewrite says, the next matched word.
+  const next = map.shownFrom(prose.indexOf("the"));
+  expect(next && shown.text.slice(next.start, next.end)).toBe("today.");
+  // From a word shown that the rewrite does not say, the next it does.
+  expect(map.rewriteAt(shown.text.indexOf("speech.ts"))).toBe(prose.indexOf("today"));
+  expect(map.rewriteAt(shown.text.length)).toBeUndefined();
 });

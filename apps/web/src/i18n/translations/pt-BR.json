@@ -16301,6 +16301,19 @@
     },
     ". Esta escolha vale só para este dispositivo."
   ],
+  "c1c09613b14deb13": [
+    "Usa a chave da ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " armazenada no próprio ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    ". Uma chave salva aqui a substitui."
+  ],
   "04d1b655740efd75": "Esta escolha vale só para este dispositivo. Escolha Desativado para parar de compartilhar.",
   "7c34683f9c12650d": "Remover chave…",
   "0e8b39933f68ff59": "Remover chave",
@@ -23079,6 +23092,28 @@
       "t": "strong"
     },
     " perderão o acesso."
+  ],
+  "802c680102603285": [
+    "Todos que usam ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " para ditado ou leitura em voz alta em ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " passarão a usar a chave da ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " armazenada nessa máquina."
   ],
   "6a2aa7285096e11d": [
     "As respostas que você reproduz são enviadas à ",

@@ -88,11 +88,18 @@ export const getEnvironmentSpeechStatus = (prepared: PreparedConnection) =>
     run: ({ client, headers }) => client.status({ headers }),
   });
 
+/**
+ * Room for a Mac's Keychain prompt: the server waits up to 30 seconds for the person to answer it
+ * before it reads ElevenLabs' catalog, which has 10 seconds of its own.
+ */
+const MACHINE_KEY_TIMEOUT_MS = 45_000;
+
 export const getCloudSpeechKeys = (prepared: PreparedConnection) =>
   request({
     group: "voice",
     prepared,
     method: "GET",
+    timeoutMs: MACHINE_KEY_TIMEOUT_MS,
     path: (urls) => urls.cloudKeys(),
     run: ({ client, headers }) => client.cloudKeys({ headers }),
   });
@@ -422,6 +429,7 @@ export const getSpeechSynthesisModels = (
     group: "voice",
     prepared,
     method: "GET",
+    timeoutMs: MACHINE_KEY_TIMEOUT_MS,
     path: (urls) => urls.synthesisModels({ params: { provider } }),
     run: ({ client, headers }) => client.synthesisModels({ headers, params: { provider } }),
   });

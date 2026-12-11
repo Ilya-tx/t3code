@@ -28,8 +28,11 @@ async function speakWith(outcome: "cleaned" | "skipped" | "failed") {
           : { text: prepareReadAloudText(text), cleaned: false };
       }),
     speak: (utterance) => spoken.push(utterance),
+    skipCodeBlocks: () => true,
   });
-  feed.push([{ reply: REPLY, messageId: "message", budget: createSpeechBudget() }]);
+  feed.push([
+    { messageId: "message", text: REPLY, done: true, whole: true, budget: createSpeechBudget() },
+  ]);
   await settle();
   return { sent, spoken };
 }
@@ -41,19 +44,29 @@ describe("cleanUpReply", () => {
     expect(sent).toEqual(["[code snippet omitted]\nAll checks passed."]);
     expect(sent[0]!.length).toBeLessThan(READ_ALOUD_PREPARE_MAX_CHARS);
     expect(spoken).toEqual([
-      { messageId: "message", text: "All checks passed.", asWritten: false },
+      {
+        messageId: "message",
+        markdown: "All checks passed.",
+        from: 0,
+        until: "All checks passed.".length,
+        shown: REPLY,
+      },
     ]);
   });
 
   // The player then reads the message itself, with the reader's own code-block choice.
   it("reads the whole reply as written when cleanup is skipped", async () => {
     const { spoken } = await speakWith("skipped");
-    expect(spoken).toEqual([{ messageId: "message", text: REPLY, asWritten: true }]);
+    expect(spoken).toEqual([
+      { messageId: "message", markdown: REPLY, from: 0, until: REPLY.length },
+    ]);
   });
 
   it("reads the whole reply as written when cleanup fails", async () => {
     const { spoken } = await speakWith("failed");
-    expect(spoken).toEqual([{ messageId: "message", text: REPLY, asWritten: true }]);
+    expect(spoken).toEqual([
+      { messageId: "message", markdown: REPLY, from: 0, until: REPLY.length },
+    ]);
   });
 
   it("skips the request when nothing but code is left", async () => {

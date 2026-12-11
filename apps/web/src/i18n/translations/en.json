@@ -16072,6 +16072,19 @@
     },
     ". This choice applies only to this device."
   ],
+  "c1c09613b14deb13": [
+    "Uses the ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " key stored on ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " itself. A key saved here takes its place."
+  ],
   "04d1b655740efd75": "This choice applies only to this device. Choose Off to stop sharing.",
   "7c34683f9c12650d": "Remove key…",
   "0e8b39933f68ff59": "Remove key",
@@ -22776,6 +22789,30 @@
     },
     " ",
     "will lose access."
+  ],
+  "802c680102603285": [
+    "Everyone using ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " for dictation or read aloud on",
+    " ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " ",
+    "will use the ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " key stored on that machine instead."
   ],
   "6a2aa7285096e11d": [
     "Replies you play are sent to ",

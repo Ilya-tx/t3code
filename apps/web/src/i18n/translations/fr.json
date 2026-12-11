@@ -16346,6 +16346,19 @@
     },
     ". Ce choix ne s’applique qu’à cet appareil."
   ],
+  "c1c09613b14deb13": [
+    "Utilise la clé ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " enregistrée sur ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " même. Une clé enregistrée ici la remplace."
+  ],
   "04d1b655740efd75": "Ce choix ne s’applique qu’à cet appareil. Choisissez Désactivé pour arrêter le partage.",
   "7c34683f9c12650d": "Supprimer la clé…",
   "0e8b39933f68ff59": "Supprimer la clé",
@@ -23178,6 +23191,28 @@
       "t": "strong"
     },
     " perdront l’accès."
+  ],
+  "802c680102603285": [
+    "Toutes les personnes qui utilisent ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " pour la dictée ou la lecture à voix haute sur ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " utiliseront à la place la clé ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " enregistrée sur cette machine."
   ],
   "6a2aa7285096e11d": [
     "Les réponses que vous lisez sont envoyées à ",

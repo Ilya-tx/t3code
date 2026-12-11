@@ -724,3 +724,35 @@ it("keeps read aloud in one card: speakable replies hide Skip code blocks withou
   await expect.element(skip).not.toBeInTheDocument();
   expect(getClientSettings().readAloud.skipCodeBlocks).toBe(true);
 });
+
+it("shows live voice's own switches before a speech provider is picked", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "off" },
+    readAloudCleanupEnabled: true,
+    readAloudHandsFree: true,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  // Live voice reads with this machine's ElevenLabs key when no provider is picked.
+  await expect
+    .element(screen.getByRole("switch", { name: "Make replies speakable" }))
+    .toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("switch", { name: "Hands-free conversation" }))
+    .toBeInTheDocument();
+  const card = document.querySelector("#read-aloud-section")!;
+  expect([...card.querySelectorAll("h3")].map((title) => title.textContent?.trim())).toEqual([
+    "Speech provider",
+    "Make replies speakable",
+    "Instructions",
+    "Hands-free conversation",
+    "Pause before sending",
+  ]);
+});

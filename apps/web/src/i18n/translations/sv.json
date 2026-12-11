@@ -16187,6 +16187,19 @@
     },
     ". Det här valet gäller bara den här enheten."
   ],
+  "c1c09613b14deb13": [
+    "Använder ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "-nyckeln som finns lagrad på ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    ". En nyckel som sparas här ersätter den."
+  ],
   "04d1b655740efd75": "Det här valet gäller bara den här enheten. Välj Av för att sluta dela.",
   "7c34683f9c12650d": "Ta bort nyckel…",
   "0e8b39933f68ff59": "Ta bort nyckel",
@@ -22912,6 +22925,28 @@
       "t": "strong"
     },
     " förlorar åtkomsten."
+  ],
+  "802c680102603285": [
+    "Alla som använder ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " för diktering eller uppläsning på ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " använder i stället ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    "-nyckeln som finns lagrad på den datorn."
   ],
   "6a2aa7285096e11d": [
     "Svar som du spelar upp skickas till ",
