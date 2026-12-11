@@ -6,6 +6,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
@@ -268,7 +269,7 @@ describe("Guard", () => {
     }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
   );
 
-  it.effect("lets an MCP call that asks through only after its own approval", () =>
+  it.effect("lets an MCP call that asks through only once it was approved", () =>
     Effect.gen(function* () {
       const service = yield* Guard.Guard;
       yield* save(JSON.stringify(file));
@@ -280,6 +281,7 @@ describe("Guard", () => {
       yield* service.answered({ threadId, provider: "test", call, decision, approved: true });
       assert.equal((yield* reach({ a: 9 })).verdict, "deny");
       assert.equal((yield* reach({ a: 1, b: 2 })).verdict, "allow");
+      yield* TestClock.adjust("11 minutes");
       assert.equal((yield* reach({ a: 1, b: 2 })).verdict, "deny");
     }).pipe(Effect.provide(layerGuard())),
   );

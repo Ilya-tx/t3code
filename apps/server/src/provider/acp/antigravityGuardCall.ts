@@ -48,19 +48,20 @@ const strings = (record: Record<string, unknown> | undefined, keys: ReadonlyArra
 
 type McpCall = Pick<GuardCall, "mcpServer" | "mcpTool" | "mcpArguments">;
 
+/** agy adds a `toolSummary` the MCP server never gets. */
+const withoutSummary = (args: unknown) => {
+  const record = unknownRecord(args);
+  if (record === undefined) return args;
+  const { toolSummary: _, ...rest } = record;
+  return rest;
+};
+
 /** T3's own server runs an optional tool through its `tool_call` tool. */
 const unproxied = (call: McpCall): McpCall => {
   const args = unknownRecord(call.mcpArguments);
   return call.mcpTool === "tool_call" && typeof args?.name === "string"
-    ? { ...call, mcpTool: args.name.trim(), mcpArguments: args.arguments }
-    : call;
-};
-
-/** agy adds a `toolSummary` the MCP server never gets. */
-const withoutSummary = (args: Record<string, unknown> | undefined) => {
-  if (args === undefined) return undefined;
-  const { toolSummary: _, ...rest } = args;
-  return rest;
+    ? { ...call, mcpTool: args.name.trim(), mcpArguments: withoutSummary(args.arguments) }
+    : { ...call, mcpArguments: withoutSummary(call.mcpArguments) };
 };
 
 function mcpCall(
@@ -81,13 +82,13 @@ function mcpCall(
     return unproxied({
       mcpServer: named.server,
       mcpTool: named.tool,
-      mcpArguments: withoutSummary(rawInput),
+      mcpArguments: rawInput,
     });
   }
   const bare = BARE_TITLE.exec(title)?.groups?.tool;
   return bare === undefined || FILE_KINDS.has(kind) || WRITE_TOOLS.has(bare)
     ? undefined
-    : unproxied({ mcpTool: bare, mcpArguments: withoutSummary(rawInput) });
+    : unproxied({ mcpTool: bare, mcpArguments: rawInput });
 }
 
 /** The tool call an Antigravity permission request is about. */

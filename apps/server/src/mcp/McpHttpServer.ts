@@ -37,6 +37,7 @@ import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -69,6 +70,7 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
 } from "@t3tools/shared/toolOutput";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { guardRefusal } from "@t3tools/provider-core/server/guard";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   CODEX_DIRECT_ONLY_T3_TOOL_SET,
@@ -1442,6 +1444,43 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, tracingServer));
 });
 
+/** Holds the guard's MCP rules for every provider, including one whose own hook missed the call. */
+const withGuard = Effect.fn("McpHttpServer.withGuard")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const guard = Option.getOrUndefined(yield* Effect.serviceOption(Guard.Guard));
+  if (guard === undefined) return yield* registration;
+  const guardedServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      return server.addTool({
+        ...options,
+        handle: Effect.fnUntraced(function* (payload) {
+          const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+          const threadId = Option.getOrUndefined(invocation)?.thread?.threadId;
+          const decision =
+            threadId === undefined
+              ? undefined
+              : yield* guard.checkMcp({
+                  threadId,
+                  server: "t3-code",
+                  tool: options.tool.name,
+                  args: payload,
+                });
+          return decision === undefined || decision.verdict === "allow"
+            ? yield* options.handle(payload)
+            : new McpSchema.CallToolResult({
+                isError: true,
+                content: [{ type: "text", text: guardRefusal(decision) }],
+              });
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, guardedServer));
+});
+
 /**
  * A toolkit handler returns its tool's result type, so it cannot answer with a request for the
  * client's input. It leaves one in `McpClientInput` and ends, and that request is the answer.
@@ -1527,9 +1566,14 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   Layer.effectDiscard(
     withToolAnalytics(
       withToolResultCapture(
-        withToolSpans(
-          withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+        withGuard(
+          withToolSpans(
+            withClientInput(
+              withAdvertisedSchemas(
+                toolkit,
+                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              ),
+            ),
           ),
         ),
       ),
@@ -1548,9 +1592,9 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   register: Effect.Effect<A, E, R>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX>,
 ) =>
-  Layer.effectDiscard(withToolAnalytics(withToolResultCapture(withToolSpans(register)))).pipe(
-    Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
-  );
+  Layer.effectDiscard(
+    withToolAnalytics(withToolResultCapture(withGuard(withToolSpans(register)))),
+  ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)));
 
 export const layerHtmlToolkit = Layer.mergeAll(
   toolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender),

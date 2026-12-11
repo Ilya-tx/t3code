@@ -25,7 +25,7 @@ import {
 const GUARD_FILE_ENV = "T3CODE_GUARD_FILE";
 const INSTRUCTIONS_MAX_BYTES = 24_000;
 const LOGGED_COMMAND_MAX_CHARS = 200;
-/** How long an approved MCP call has to reach T3's own MCP server. */
+/** How long an approved MCP call may reach an MCP server T3 serves. */
 const APPROVAL_LIFETIME_MS = 10 * 60_000;
 
 const decodeGuardFile = Schema.decodeUnknownEffect(Schema.fromJsonString(GuardFile), {
@@ -101,7 +101,7 @@ const make = Effect.gen(function* () {
 
   let cached: { readonly version: string; readonly loaded: Loaded } | undefined;
   const turns = new Map<ThreadId, { readonly turn: string | null; commands: number }>();
-  const approvals = new Map<string, Array<number>>();
+  const approvals = new Map<string, number>();
   const missingInstructions = new Set<string>();
   const logPermit = yield* Semaphore.make(1);
 
@@ -234,7 +234,8 @@ const make = Effect.gen(function* () {
     if (approved && call.mcpTool !== undefined) {
       const key = approvalKey(threadId, call.mcpTool, call.mcpArguments ?? call.raw);
       const now = yield* Clock.currentTimeMillis;
-      approvals.set(key, [...(approvals.get(key) ?? []), now + APPROVAL_LIFETIME_MS]);
+      for (const [other, expires] of approvals) if (expires <= now) approvals.delete(other);
+      approvals.set(key, now + APPROVAL_LIFETIME_MS);
     }
     yield* logCall(
       threadId,
@@ -245,13 +246,10 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const takeApproval = Effect.fnUntraced(function* (key: string) {
-    const now = yield* Clock.currentTimeMillis;
-    const [taken, ...rest] = (approvals.get(key) ?? []).filter((expires) => expires > now);
-    if (rest.length === 0) approvals.delete(key);
-    else approvals.set(key, rest);
-    return taken !== undefined;
-  });
+  // Kept until it expires: one call reaches T3 again when its client reconnects or the tool asks
+  // for more input, and the provider's hook asks anew about a second call.
+  const isApproved = (key: string) =>
+    Effect.map(Clock.currentTimeMillis, (now) => (approvals.get(key) ?? 0) > now);
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
     const call: GuardCall = {
@@ -264,7 +262,7 @@ const make = Effect.gen(function* () {
     const decision = yield* decide(input.threadId, call);
     if (decision.verdict === "allow") return decision;
     const key = approvalKey(input.threadId, input.tool, input.args);
-    if (decision.verdict === "ask" && (yield* takeApproval(key))) return { verdict: "allow" };
+    if (decision.verdict === "ask" && (yield* isApproved(key))) return { verdict: "allow" };
     const refused = {
       ...decision,
       verdict: "deny",

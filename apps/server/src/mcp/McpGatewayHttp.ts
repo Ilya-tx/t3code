@@ -3,6 +3,7 @@
 // as the upstream sent them. The session's T3 bearer stops here; the upstream's own token is
 // added here and goes nowhere else.
 import { mcpServerVariableRecord, type ThreadId } from "@t3tools/contracts";
+import { guardRefusal } from "@t3tools/provider-core/server/guard";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,6 +19,7 @@ import {
 } from "effect/http";
 
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -87,6 +89,21 @@ const isHandshake = (body: Uint8Array) => {
   return Option.isSome(message) && ["initialize", "server/discover"].includes(message.value.method);
 };
 
+const decodeMessages = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const McpToolCall = Schema.Struct({
+  id: Schema.optional(Schema.Unknown),
+  method: Schema.Literal("tools/call"),
+  params: Schema.Struct({ name: Schema.String, arguments: Schema.optional(Schema.Unknown) }),
+});
+const decodeToolCall = Schema.decodeUnknownOption(McpToolCall);
+/** The tool calls in a request, which older protocols may send several of at once. */
+const toolCalls = (body: Uint8Array) => {
+  const message = Option.getOrUndefined(decodeMessages(new TextDecoder().decode(body)));
+  const batch = Array.isArray(message);
+  const messages: ReadonlyArray<unknown> = batch ? message : [message];
+  return { batch, calls: messages.flatMap((entry) => Option.toArray(decodeToolCall(entry))) };
+};
+
 const makeHandler = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -111,6 +128,35 @@ const makeHandler = Effect.gen(function* () {
   );
 
   const notices = yield* McpSignInNotices.McpSignInNotices;
+  const guard = Option.getOrUndefined(yield* Effect.serviceOption(Guard.Guard));
+
+  /** The guard's answer to a request it refuses any tool call of; undefined to pass it on. */
+  const guardAnswer = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    server: string,
+    body: Uint8Array,
+  ) {
+    if (guard === undefined || !(yield* guard.active)) return undefined;
+    const { batch, calls } = toolCalls(body);
+    const decisions = yield* Effect.forEach(calls, (call) =>
+      guard.checkMcp({
+        threadId,
+        server,
+        tool: call.params.name,
+        args: call.params.arguments,
+      }),
+    );
+    const refused = decisions.find((decision) => decision.verdict !== "allow");
+    if (refused === undefined) return undefined;
+    const answers = calls.map(({ id }) => ({
+      jsonrpc: "2.0",
+      id: id ?? null,
+      result: { isError: true, content: [{ type: "text", text: guardRefusal(refused) }] },
+    }));
+    return HttpServerResponse.jsonUnsafe(batch ? answers : answers[0], {
+      headers: { "cache-control": "no-store" },
+    });
+  });
 
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -175,6 +221,8 @@ const makeHandler = Effect.gen(function* () {
       );
       if (Option.isNone(read)) return HttpServerResponse.empty({ status: 413 });
       body = read.value;
+      const answer = yield* guardAnswer(scope.thread.threadId, name, body);
+      if (answer !== undefined) return answer;
     }
 
     const forwarded: Record<string, string> = {};

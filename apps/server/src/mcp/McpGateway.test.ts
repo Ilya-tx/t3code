@@ -24,6 +24,7 @@ import { HttpRouter } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -284,13 +285,18 @@ const shared = McpGateway.layer.pipe(
 /** The relay as settings currently configure it: these servers, and the Labs switch. */
 const handlerFor = (
   services: Context.Context<McpGateway.McpGateway | McpClientOAuth.McpClientOAuth>,
-  options: { readonly enabled: boolean; readonly servers: ReadonlyArray<ResolvedMcpServer> },
+  options: {
+    readonly enabled: boolean;
+    readonly servers: ReadonlyArray<ResolvedMcpServer>;
+    readonly guard?: Layer.Layer<Guard.Guard>;
+  },
 ) =>
   Effect.acquireRelease(
     Effect.sync(() =>
       HttpRouter.toWebHandler(
         McpGatewayHttp.layer.pipe(
           Layer.provide(Layer.succeedContext(services)),
+          Layer.provide(options.guard ?? Layer.empty),
           Layer.provide(registry),
           Layer.provide(projections),
           Layer.provide(
@@ -707,6 +713,54 @@ it.live("ends routes and dispatches already waiting when the thread's route goes
     yield* gateway.revokeCredential("credential-a");
     assert.strictEqual((yield* Fiber.join(waiting)).status, 404);
     yield* Effect.promise(() => upstream.heldClosed);
+  }).pipe(Effect.scoped),
+);
+
+it.live("sends no tool call upstream that the guard refuses the thread", () =>
+  Effect.gen(function* () {
+    const { upstream, services, route, servers } = yield* setup;
+    yield* route();
+    const seen: Array<unknown> = [];
+    const { handler } = yield* handlerFor(services, {
+      enabled: true,
+      servers,
+      guard: Layer.mock(Guard.Guard)({
+        active: Effect.succeed(true),
+        checkMcp: (input) =>
+          Effect.sync(() => {
+            seen.push(input);
+            return { verdict: "deny", ruleId: "no", reason: "Not here." };
+          }),
+      }),
+    });
+    yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
+    const before = upstream.hits.length;
+    const refusal = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "T3 guard refused this call (no): Not here. Do not retry it another way.",
+          },
+        ],
+      },
+    });
+    const send = (body: string) =>
+      call(handler, "/mcp/up/logs", {
+        bearer: "session-a",
+        body,
+        headers: { "mcp-session-id": "upstream-session" },
+      }).pipe(Effect.flatMap((response) => Effect.promise(() => response.json())));
+    const toolCall = rpc("tools/call", 7, { name: "send", arguments: { to: "a" } });
+
+    assert.deepStrictEqual(yield* send(toolCall), refusal(7));
+    assert.deepStrictEqual(yield* send(`[${toolCall}]`), [refusal(7)]);
+    assert.strictEqual(upstream.hits.length, before);
+    const input = { threadId: threadA, server: "logs", tool: "send", args: { to: "a" } };
+    assert.deepStrictEqual(seen, [input, input]);
   }).pipe(Effect.scoped),
 );
 
