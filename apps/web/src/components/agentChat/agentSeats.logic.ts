@@ -1,4 +1,8 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
+import { deriveLogicalProjectKeyFromSettings } from "@t3tools/client-runtime/state/project-grouping";
 import {
   delegateRoleTag,
   type EnvironmentId,
@@ -74,6 +78,37 @@ type TaggedShell = Pick<EnvironmentThreadShell, "id" | "source">;
 export const isFrontDoor = (shell: TaggedShell): boolean =>
   shell.source.tags?.includes(frontDoorTag(shell.id)) === true;
 
+/** The thread at the front door; of several marked ones, the one used last. */
+export const frontDoorOf = (threads: ReadonlyArray<SeatThread>): SeatThread | null =>
+  threads
+    .filter((thread) => thread.frontDoor)
+    .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ?? null;
+
+/**
+ * Unmarks every marked thread, then marks `next`, so two are never marked at once. `mark` gives
+ * its failure, or null; the first one ends the move and is returned.
+ */
+export async function moveFrontDoor<Thread, Failure>(
+  marked: ReadonlyArray<Thread>,
+  next: Thread | null,
+  mark: (thread: Thread, tagged: boolean) => Promise<Failure | null>,
+): Promise<Failure | null> {
+  const failures = await Promise.all(marked.map((thread) => mark(thread, false)));
+  const failed = failures.find((failure) => failure !== null) ?? null;
+  return failed !== null || next === null ? failed : mark(next, true);
+}
+
+/** One repository open on two machines is one job; two folders that share a name are two. */
+export const projectJob = (
+  project: Pick<
+    EnvironmentProject,
+    "environmentId" | "id" | "workspaceRoot" | "repositoryIdentity" | "isScratch" | "title"
+  >,
+): SeatJob => ({
+  key: `project:${deriveLogicalProjectKeyFromSettings(project, { sidebarProjectGroupingMode: "repository", sidebarProjectGroupingOverrides: {} })}`,
+  label: project.title,
+});
+
 const delegateRole = (shell: TaggedShell): OrchestratorMcpTaskRole | null =>
   OrchestratorMcpTaskRole.literals.find((role) =>
     shell.source.tags?.includes(delegateRoleTag(role, shell.id)),
@@ -139,10 +174,7 @@ const byCreated = (left: SeatThread, right: SeatThread) =>
  */
 export function assignSeats(threads: ReadonlyArray<SeatThread>, nowMs: number): SeatMap {
   const byKey = new Map(threads.map((thread) => [seatKey(thread), thread]));
-  const frontDoor =
-    threads
-      .filter((thread) => thread.frontDoor)
-      .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ?? null;
+  const frontDoor = frontDoorOf(threads);
   const doorKey = frontDoor === null ? null : seatKey(frontDoor);
   // The front door answers only to the owner, so one marked below another thread is cut loose.
   const forest = buildAgentForest(

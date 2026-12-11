@@ -1,4 +1,4 @@
-import { delegateRoleTag, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { delegateRoleTag, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
@@ -7,6 +7,8 @@ import {
   assignSeats,
   frontDoorTag,
   isFallbackModel,
+  moveFrontDoor,
+  projectJob,
   type SeatMap,
   seatThread,
   type SeatThread,
@@ -219,6 +221,53 @@ describe("thread tags", () => {
   it("reads a delegate's own role past the one it inherits", () => {
     const tags = [delegateRoleTag("implementation", parent), delegateRoleTag("review", child)];
     expect(read(child, tags)?.role).toBe("review");
+  });
+});
+
+describe("moveFrontDoor", () => {
+  it.each([
+    ["clears every mark before it sets the new one", "new", "", ["-a", "-b", "+new"], false],
+    ["only clears", null, "", ["-a", "-b"], false],
+    ["sets nothing when a clear fails", "new", "-b", ["-a", "-b"], true],
+    ["reports a mark that fails", "new", "+new", ["-a", "-b", "+new"], true],
+  ])("%s", async (_name, next, failing, expected, fails) => {
+    const calls: Array<string> = [];
+    const failed = await moveFrontDoor(["a", "b"], next, async (thread, tagged) => {
+      const call = `${tagged ? "+" : "-"}${thread}`;
+      await Promise.resolve();
+      calls.push(call);
+      return call === failing ? call : null;
+    });
+    expect(calls).toEqual(expected);
+    expect(failed).toBe(fails ? failing : null);
+  });
+});
+
+describe("projectJob", () => {
+  const key = (environmentId: EnvironmentId, workspaceRoot: string, repository?: string) =>
+    projectJob({
+      environmentId,
+      id: ProjectId.make("project"),
+      workspaceRoot,
+      title: "App",
+      repositoryIdentity: repository
+        ? {
+            canonicalKey: repository,
+            locator: { source: "git-remote", remoteName: "origin", remoteUrl: repository },
+          }
+        : null,
+    }).key;
+
+  it("tells unrelated folders of one name apart and joins one repository's", () => {
+    const keys = [
+      key(DESKTOP, "/work/app"),
+      key(DESKTOP, "/home/app"),
+      key(BUILD_BOX, "/work/app"),
+      key(DESKTOP, "/one/app", "git.test/one/app"),
+      key(DESKTOP, "/two/app", "git.test/two/app"),
+    ];
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(key(BUILD_BOX, "/srv/app", "git.test/one/app")).toBe(keys[3]);
   });
 });
 

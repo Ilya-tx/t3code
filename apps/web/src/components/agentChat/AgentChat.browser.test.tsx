@@ -8,6 +8,8 @@ import { render } from "../../../test/render";
 import { SidebarProvider } from "../ui/sidebar";
 import { buildAgentChatSnapshot } from "./agentChat.logic";
 import { AgentChatPage } from "./AgentChatPage";
+import { AgentSeatMap, FrontDoorMenu } from "./AgentSeatMap";
+import type { SeatThread } from "./agentSeats.logic";
 import type {
   AgentChatActions,
   AgentChatMember,
@@ -420,6 +422,47 @@ describe("AgentChatPage", () => {
     ]);
     expect(screen.container.querySelectorAll("[data-seat][data-empty]")).toHaveLength(6);
     await expect.element(map.getByRole("button", { name: "Choose front door" })).toBeDisabled();
+  });
+
+  it("says when two chats are marked as the front door, and shows the one used last", async () => {
+    const door = (id: string, updatedAt: string): SeatThread => ({
+      environmentId: ENV_A,
+      threadId: ThreadId.make(id),
+      title: id,
+      model: "Model",
+      modelSlug: "model",
+      effort: null,
+      status: "done",
+      parentThreadId: null,
+      delegatedFrom: null,
+      role: null,
+      frontDoor: true,
+      settled: false,
+      job: { key: "project:app", label: "app" },
+      createdAt: "2026-03-01T08:00:00.000Z",
+      updatedAt,
+    });
+    const threads = [
+      door("Older door", "2026-03-01T09:00:00.000Z"),
+      door("Newer door", "2026-03-01T10:00:00.000Z"),
+    ];
+    await using screen = await render(
+      <>
+        <FrontDoorMenu threads={threads} />
+        <AgentSeatMap threads={threads} />
+      </>,
+      { router: "/agents" },
+    );
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent(
+        "More than one chat is marked as the front door. The one used last is shown here.",
+      );
+    await expect
+      .poll(() => screen.container.querySelector("[data-seat='front-door']")?.textContent)
+      .toContain("Newer door");
+    await userEvent.click(screen.getByRole("button", { name: "Change front door" }));
+    await expect.element(page.getByRole("menuitem", { name: "Newer door Unmark" })).toBeVisible();
   });
 
   it("fits a phone: rooms open as a drawer and nothing scrolls sideways", async () => {

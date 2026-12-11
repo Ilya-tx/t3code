@@ -20,6 +20,7 @@ import { SEAT_MODELS } from "./agentSeatModels";
 import { layoutSeats, type SeatBox } from "./agentSeats.layout";
 import {
   assignSeats,
+  frontDoorOf,
   isFallbackModel,
   type SeatKind,
   seatKey,
@@ -217,13 +218,12 @@ export function FrontDoorMenu({ threads }: { readonly threads: ReadonlyArray<Sea
   const allowed = useFrontDoorEnvironments();
   const { environments } = useEnvironments();
   const setFrontDoor = useSetFrontDoor();
-  const current = threads.find((thread) => thread.frontDoor);
-  const currentKey = current === undefined ? null : seatKey(current);
+  const current = frontDoorOf(threads);
   const choices = threads
     .filter((thread) => thread !== current && allowed.has(thread.environmentId))
     .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-    .slice(0, current === undefined ? MENU_LIMIT : MENU_LIMIT - 1);
-  const label = current === undefined ? gt`Choose front door` : gt`Change front door`;
+    .slice(0, current === null ? MENU_LIMIT : MENU_LIMIT - 1);
+  const label = current === null ? gt`Choose front door` : gt`Change front door`;
   const item = (thread: SeatThread) => (
     <MenuItem key={seatKey(thread)} onClick={() => void setFrontDoor(thread)}>
       <MenuItemLabel>{thread.title || gt`Untitled thread`}</MenuItemLabel>
@@ -236,18 +236,14 @@ export function FrontDoorMenu({ threads }: { readonly threads: ReadonlyArray<Sea
     <Menu>
       <MenuTrigger
         render={
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={choices.length === 0 && currentKey === null}
-          />
+          <Button size="xs" variant="outline" disabled={choices.length === 0 && current === null} />
         }
       >
         <DoorOpenIcon />
         {label}
       </MenuTrigger>
       <MenuPopup align="end" className="w-80">
-        {current === undefined ? null : (
+        {current === null ? null : (
           <MenuItem
             disabled={!allowed.has(current.environmentId)}
             onClick={() => void setFrontDoor(null)}
@@ -289,6 +285,11 @@ export function AgentSeatMap({ threads }: { readonly threads: ReadonlyArray<Seat
     });
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
+      {threads.filter((thread) => thread.frontDoor).length > 1 ? (
+        <p role="status" className="px-4 pt-3 text-center text-xs text-warning-foreground">
+          {gt`More than one chat is marked as the front door. The one used last is shown here.`}
+        </p>
+      ) : null}
       <div
         ref={setPanel}
         data-testid="agent-seat-map"
