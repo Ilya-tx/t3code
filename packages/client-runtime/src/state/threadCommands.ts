@@ -55,6 +55,7 @@ import {
   setThreadInteractionMode,
   setThreadRuntimeMode,
   setThreadGroup,
+  setThreadTag,
   setThreadToolOverrides,
   pinThread,
   reorderPinnedThread,
@@ -433,6 +434,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     setGroup: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-group",
       execute: setThreadGroup,
+      scheduler,
+      concurrency,
+    }),
+    setTag: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-tag",
+      execute: setThreadTag,
       scheduler,
       concurrency,
     }),

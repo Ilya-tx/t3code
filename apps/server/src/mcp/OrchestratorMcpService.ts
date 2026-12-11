@@ -2,6 +2,7 @@ import {
   CommandId,
   ProviderDriverKind,
   type RunId,
+  delegateRoleTag,
   idleCompactionOf,
   isProviderAvailable,
   MessageId,
@@ -3318,6 +3319,18 @@ const make = Effect.gen(function* () {
           }
           const taskId = taskEvent.event.payload.id;
           const childThreadId = taskEvent.event.payload.childThreadId;
+          // The prompt alone carries the role; the tag lets clients see it. It never fails the task.
+          if (childThreadId !== null && input.role !== undefined && input.role !== "general") {
+            yield* threadManagement
+              .dispatch({
+                type: "thread.tag.set",
+                commandId: CommandId.make(`${commandId}:role`),
+                threadId: childThreadId,
+                tag: delegateRoleTag(input.role, childThreadId),
+                tagged: true,
+              })
+              .pipe(Effect.ignore);
+          }
           const childRunEvent = result.storedEvents.find(
             (stored) =>
               stored.event.type === "run.created" && stored.event.threadId === childThreadId,

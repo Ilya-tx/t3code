@@ -400,19 +400,26 @@ describe("AgentChatPage", () => {
     await expect.element(screen.getByTestId("visual-proof-empty")).toBeVisible();
   });
 
-  it("groups the org into tiers and opens a profile without leaving the page", async () => {
-    await using screen = await renderChat();
+  it.each([1280, 390])("draws every seat of an empty org at %i px", async (width) => {
+    await using screen = await renderChat({ width });
     await userEvent.click(screen.getByRole("button", { name: "Org", exact: true }));
-    const groups = [...screen.container.querySelectorAll("[data-org-group]")].map((section) =>
-      section.getAttribute("data-org-group"),
+    const map = screen.getByTestId("agent-seat-map");
+    await expect.element(map.getByText("Front door", { exact: true })).toBeVisible();
+    const seats = [...screen.container.querySelectorAll("[data-seat]")].map((element) =>
+      element.getAttribute("data-seat"),
     );
-    expect(groups).toEqual(["orchestrators", "leads", "helpers", "contractors", "solo"]);
-    expect(screen.container.querySelectorAll("[data-testid=org-card]")).toHaveLength(6);
-    const contractors = screen.getByRole("region", { name: "External blind contractors" });
-    await userEvent.click(contractors.getByRole("button", { name: /^Blind Auditor,/ }));
-    await expect.element(drawer()).toBeVisible();
-    await expect.element(drawer().getByText("Contractor · Blind")).toBeVisible();
-    expect(screen.router?.state.location.pathname).toBe("/agents");
+    expect(seats).toEqual([
+      "you",
+      "front-door",
+      "runner",
+      "gate",
+      "orchestrator",
+      "worker",
+      "helper",
+      "board",
+    ]);
+    expect(screen.container.querySelectorAll("[data-seat][data-empty]")).toHaveLength(6);
+    await expect.element(map.getByRole("button", { name: "Choose front door" })).toBeDisabled();
   });
 
   it("fits a phone: rooms open as a drawer and nothing scrolls sideways", async () => {
