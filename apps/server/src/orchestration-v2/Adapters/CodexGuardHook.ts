@@ -47,6 +47,8 @@ export function codexGuardThreadConfig(
     ? undefined
     : {
         "features.hooks": true,
+        // No hook is told of a search of Codex's own. T3's search tools are guarded.
+        web_search: "disabled",
         hooks: {
           PreToolUse: [{ hooks: [{ type: "command", timeout: HOOK_TIMEOUT_SECONDS, command }] }],
           state: { [hook.key]: { trusted_hash: hook.currentHash } },

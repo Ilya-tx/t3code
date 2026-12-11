@@ -1227,6 +1227,7 @@ describe("CodexAdapterV2 guard", () => {
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
       });
       assert.deepInclude(threadConfigs[0], {
+        web_search: "disabled",
         hooks: {
           PreToolUse: [{ hooks: [{ type: "command", timeout: 86_400, command: commandOf() }] }],
           state: { "session:pre_tool_use:0:0": { trusted_hash: "sha256:hook" } },
