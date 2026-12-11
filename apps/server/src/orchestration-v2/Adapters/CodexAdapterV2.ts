@@ -8747,10 +8747,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           );
           const approved = answered !== "decline" && answered !== "cancel";
-          yield* activeGuard.answered({ ...subject, decision, approved });
-          return approved
-            ? undefined
-            : guardRefusal({ ...decision, reason: `${decision.reason} The person declined it.` });
+          const outcome = yield* activeGuard.answered({ ...subject, decision, approved });
+          return outcome.verdict === "deny" ? guardRefusal(outcome) : undefined;
         });
         if (guard !== undefined && guardSocket !== undefined) {
           yield* serveCodexGuardHook(guardSocket, (hook) => guardToolUse(guard, hook));

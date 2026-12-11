@@ -44,10 +44,13 @@ export interface ProviderGuard {
   readonly check: (
     subject: GuardSubject & { readonly turn: string | null },
   ) => Effect.Effect<GuardDecision>;
-  /** Records the person's answer to an `ask`. */
+  /**
+   * Records the person's answer to an `ask` and gives what it comes to. An approved call is
+   * decided again, so rules changed while the card was up still refuse it.
+   */
   readonly answered: (
     subject: GuardSubject & { readonly decision: GuardDecision; readonly approved: boolean },
-  ) => Effect.Effect<void>;
+  ) => Effect.Effect<GuardDecision>;
   /** Text the thread's agent is given besides T3's own instructions; empty when there is none. */
   readonly instructions: (threadId: ThreadId) => Effect.Effect<string>;
 }
@@ -233,12 +236,18 @@ export function guardMcpCall(
   return guardMcpCall({ ...target, tool: target.tool.trim() });
 }
 
-/** Top-level arguments of an MCP tool that name files. */
+const isObject = (value: unknown): value is object => typeof value === "object" && value !== null;
+
+/** Arguments of an MCP tool that name files, its own and one level in. */
 export function guardArgumentPaths(input: unknown): ReadonlyArray<string> {
-  if (typeof input !== "object" || input === null) return [];
-  return Object.entries(input).flatMap(([key, value]) => {
-    if (!/path|file|dir|cwd/iu.test(key)) return [];
-    const values: ReadonlyArray<unknown> = Array.isArray(value) ? value : [value];
-    return values.filter((item): item is string => typeof item === "string" && item !== "");
-  });
+  if (!isObject(input)) return [];
+  const nested = Object.values(input).flat().filter(isObject);
+  const paths = [input, ...nested].flatMap((record) =>
+    Object.entries(record).flatMap(([key, value]) => {
+      if (!/path|file|dir|cwd/iu.test(key)) return [];
+      const values: ReadonlyArray<unknown> = Array.isArray(value) ? value : [value];
+      return values.filter((item): item is string => typeof item === "string" && item !== "");
+    }),
+  );
+  return [...new Set(paths)];
 }

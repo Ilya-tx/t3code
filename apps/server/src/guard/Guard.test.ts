@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as Guard from "./Guard.ts";
 import { compileGuard, evaluateGuard, guardSeatForTags } from "./guardEvaluate.ts";
 
@@ -242,11 +243,16 @@ describe("evaluateGuard", () => {
 const threadId = ThreadId.make("thread-1");
 
 /** A guard over its own state directory, with `tags` on the thread it asks about. */
-const layerGuard = (tags: ReadonlyArray<string> = []) =>
+const layerGuard = (tags: ReadonlyArray<string> = [], worktreePath: string | null = null) =>
   Guard.layer.pipe(
     Layer.provide(
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
-        findThread: () => Effect.succeed({ tags } as never),
+        findThread: () => Effect.succeed({ tags, worktreePath, projectId: "project-1" } as never),
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () => Effect.succeedSome({ workspaceRoot: "/home/u/project" } as never),
       }),
     ),
     Layer.provide(Layer.succeed(HostProcess.Environment, {})),
@@ -346,6 +352,78 @@ describe("Guard", () => {
     }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
   );
 
+  it.effect("gives a turn that follows calls between turns its own count", () =>
+    Effect.gen(function* () {
+      yield* save(JSON.stringify(file));
+      const run = (turn: string | null, text = "ls; ls; ls") =>
+        Effect.flatMap(Guard.Guard, (service) =>
+          Effect.map(
+            service.check({ threadId, provider: "test", call: command(text), turn }),
+            (decision) => decision.verdict,
+          ),
+        );
+      for (const turn of ["run-1", null, "run-2", null]) {
+        assert.equal(yield* run(turn), "allow");
+        assert.equal(yield* run(turn, "ls"), "deny");
+      }
+    }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect("counts a command that asks once it is approved", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      yield* save(JSON.stringify(file));
+      const call = command("git log shipit now");
+      const answer = Effect.fnUntraced(function* (approved: boolean) {
+        const decision = yield* ask(call);
+        assert.equal(decision.verdict, "ask");
+        return (yield* service.answered({ threadId, provider: "test", call, decision, approved }))
+          .verdict;
+      });
+      for (let times = 0; times < 4; times += 1) assert.equal(yield* answer(false), "deny");
+      assert.equal((yield* ask(command("ls; ls"))).verdict, "allow");
+      const early = yield* ask(call);
+      assert.equal(yield* answer(true), "allow");
+      assert.equal((yield* ask(command("ls"))).verdict, "deny");
+      const late = yield* service.answered({
+        threadId,
+        provider: "test",
+        call,
+        decision: early,
+        approved: true,
+      });
+      assert.equal(late.verdict === "deny" && late.ruleId, "seat:front-door:max-commands");
+    }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect("decides an approved call again by the rules of the moment", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      yield* save(JSON.stringify(file));
+      const call = { ...mcp("mail", "reply"), raw: {} };
+      const subject = { threadId, provider: "test", call };
+      const reach = Effect.map(
+        service.checkMcp({ threadId, server: "mail", tool: "reply", args: {} }),
+        (decision) => decision.verdict,
+      );
+      const decision = yield* ask(call);
+      yield* save(denyAll);
+      const outcome = yield* service.answered({ ...subject, decision, approved: true });
+      assert.deepInclude(outcome, { verdict: "deny", ruleId: "all", reason: "No." });
+
+      yield* save(JSON.stringify(file));
+      yield* service.answered({ ...subject, decision, approved: true });
+      yield* save(`${JSON.stringify(file)} `);
+      assert.equal(yield* reach, "deny");
+      yield* service.answered({ ...subject, decision, approved: true });
+      assert.equal(yield* reach, "allow");
+      assert.deepEqual(
+        (yield* readLog).map((entry) => `${entry.ruleId} ${entry.verdict}`),
+        ["send ask", "send approved", "all deny", "send approved", "send deny", "send approved"],
+      );
+    }).pipe(Effect.provide(layerGuard())),
+  );
+
   it.effect("keeps the last good rules through a broken edit", () =>
     Effect.gen(function* () {
       yield* save(denyAll);
@@ -424,18 +502,33 @@ describe("Guard", () => {
     }).pipe(Effect.provide(layerGuard())),
   );
 
-  it.effect("tests the files an MCP call's arguments name", () =>
+  it.effect.each([
+    { args: { path: "/repo/.env" }, worktreePath: null },
+    { args: { page: { path: "/repo/.env" } }, worktreePath: null },
+    { args: { pages: [{ title: "a" }, { path: "/repo/.env" }] }, worktreePath: null },
+    { args: { path: "secret" }, worktreePath: null },
+    { args: { path: "../secret" }, worktreePath: "/home/u/project/tree" },
+  ])("tests the files an MCP call's arguments name: $args", ({ args, worktreePath }) =>
     Effect.gen(function* () {
       const service = yield* Guard.Guard;
-      yield* save(JSON.stringify(file));
+      yield* save(
+        JSON.stringify({
+          ...file,
+          rules: file.rules!.map((rule) =>
+            rule.id === "keys"
+              ? { ...rule, match: { path: "\\.env$|^/home/u/project/secret$" } }
+              : rule,
+          ),
+        }),
+      );
       const decision = yield* service.checkMcp({
         threadId,
         server: "t3-code",
         tool: "html_preview",
-        args: { path: "/repo/.env" },
+        args,
       });
       assert.equal("ruleId" in decision ? decision.ruleId : "", "keys");
-    }).pipe(Effect.provide(layerGuard())),
+    }).pipe(Effect.provide(layerGuard([], worktreePath))),
   );
 
   it.effect("hands out the shared instructions, then the seat's", () =>

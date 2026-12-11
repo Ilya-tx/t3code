@@ -8362,7 +8362,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const guard = host.guard;
           if (guard === undefined || flavor.guardCall === undefined) {
             const decision: GuardDecision = { verdict: "allow" };
-            return { decision, answered: (_approved: boolean) => Effect.void };
+            return { decision, answered: (_approved: boolean) => Effect.succeed(decision) };
           }
           const turn = yield* Ref.get(activeTurn);
           const tracked =
@@ -9294,14 +9294,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ),
             );
             const approved = answer === "accept" || answer === "acceptForSession";
-            yield* guarded.answered(approved);
+            const outcome = yield* guarded.answered(approved);
             yield* acknowledgeNativeResponse(generation, transportRequestId);
-            if (!approved) {
-              return yield* refuse({
-                ...decision,
-                reason: `${decision.reason} The person declined it.`,
-              });
-            }
+            if (outcome.verdict === "deny") return yield* refuse(outcome);
           },
           (effect, _kind, _request, generation) => holdingAgentRequest(generation)(effect),
         );
@@ -9649,15 +9644,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               // allow_always saves a workspace rule) cannot be answered with
               // it by a stale client or a hand-made respond call.
               const offeredOptions = approvalOptionsFor(params, guardDecision);
-              const decision =
+              const chosen =
                 answered === "acceptForSession" &&
                 offeredOptions !== undefined &&
                 !offeredOptions.some((option) => option.decision === "acceptForSession")
                   ? "accept"
                   : answered;
-              if (guardDecision.verdict === "ask") {
-                yield* guarded.answered(decision === "accept");
+              const approved = chosen === "accept" || chosen === "acceptForSession";
+              const outcome =
+                guardDecision.verdict === "ask" ? yield* guarded.answered(approved) : guardDecision;
+              const refused = approved && outcome.verdict === "deny";
+              if (refused) {
+                yield* Ref.update(guardRefusals, (refusals) => [
+                  ...refusals,
+                  guardRefusal(outcome),
+                ]);
               }
+              const decision = refused ? "decline" : chosen;
               if (decision === "accept" || decision === "acceptForSession") {
                 clientPolicyGrants.recordApproval({
                   toolKind: parsedPermission.kind,

@@ -4845,11 +4845,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               seen.push({ provider, turn, kind: call.kind });
               if (call.command === "refuse it")
                 return { verdict: "deny", ruleId: "no", reason: "Not here." };
-              if (call.command === "ask first")
+              if (call.command?.startsWith("ask"))
                 return { verdict: "ask", ruleId: "maybe", reason: "Dangerous removal." };
               return { verdict: "allow" };
             }),
-          answered: ({ approved }) => Effect.sync(() => void seen.push({ approved })),
+          answered: ({ approved, call }) =>
+            Effect.sync(() => {
+              seen.push({ approved });
+              return call.command === "ask first"
+                ? { verdict: "allow" }
+                : { verdict: "deny", ruleId: "new", reason: "Not any more." };
+            }),
         },
       });
       const turnInput = makeClaudeTestTurnInput({
@@ -4925,18 +4931,20 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           },
         });
 
-        const asked = yield* Effect.promise(() =>
-          options!.canUseTool!(
-            "Bash",
-            { command: "ask first" },
-            {
-              signal: new AbortController().signal,
-              toolUseID: "tool ask first",
-              requestId: "request-guard",
-              decisionReason: "Dangerous removal.",
-            },
-          ),
-        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        const use = (command: string) =>
+          Effect.promise(() =>
+            options!.canUseTool!(
+              "Bash",
+              { command },
+              {
+                signal: new AbortController().signal,
+                toolUseID: `tool ${command}`,
+                requestId: `request ${command}`,
+                decisionReason: "Dangerous removal.",
+              },
+            ),
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+        const asked = yield* use("ask first");
         const request = yield* Queue.take(harness.runtimeRequestReceipts);
         yield* harness.until(() =>
           harness.events.some(
@@ -4965,8 +4973,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.equal(answer?.behavior, "allow");
         assert.isFalse(answer !== null && "updatedPermissions" in answer);
 
+        yield* preToolUse("ask too late");
+        const late = yield* use("ask too late");
+        const lateRequest = yield* Queue.take(harness.runtimeRequestReceipts);
+        yield* harness.runtime.respondToRuntimeRequest({
+          requestId: lateRequest.runtimeRequest.id,
+          decision: "accept",
+        });
+        assert.deepInclude(yield* Fiber.join(late), {
+          behavior: "deny",
+          message: "T3 guard refused this call (new): Not any more. Do not retry it another way.",
+        });
+
         const call = { provider: "claude", turn: runId, kind: "command" };
-        assert.deepEqual(seen, [call, call, call, { approved: true }]);
+        const approved = { approved: true };
+        assert.deepEqual(seen, [call, call, call, approved, call, approved]);
       }).pipe(Effect.scoped, Effect.provide(layerGuard)),
     );
   });

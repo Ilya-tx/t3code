@@ -855,7 +855,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.mergeAll(
       ProviderInstallationGate.layer,
       Guard.layer.pipe(
-        Layer.provide(ProjectionStoreV2.layer),
+        Layer.provide(Layer.merge(ProjectionStoreV2.layer, ProjectStore.layer)),
         Layer.provide(SqlitePersistence.layerConfig),
       ),
     ),

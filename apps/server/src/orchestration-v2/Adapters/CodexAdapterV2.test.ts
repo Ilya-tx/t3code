@@ -1168,14 +1168,21 @@ describe("CodexAdapterV2 guard", () => {
       const guard: ProviderGuard = {
         active: Effect.succeed(true),
         instructions: () => Effect.succeed("House rules."),
-        answered: ({ approved }) => Effect.sync(() => answers.push(approved)),
+        answered: ({ approved, call }) =>
+          Effect.sync((): GuardDecision => {
+            answers.push(approved);
+            if (!approved) return { verdict: "deny", ruleId: "maybe", reason: "It was declined." };
+            return call.command === "ask"
+              ? { verdict: "allow" }
+              : { verdict: "deny", ruleId: "new", reason: "Not any more." };
+          }),
         check: ({ call, turn }) =>
           Effect.sync((): GuardDecision => {
             turns.push(turn);
             if (call.command === "refuse") {
               return { verdict: "deny", ruleId: "no", reason: "Not that." };
             }
-            return call.command === "ask"
+            return call.command?.startsWith("ask")
               ? { verdict: "ask", ruleId: "maybe", reason: "Needs a person." }
               : { verdict: "allow" };
           }),
@@ -1293,19 +1300,23 @@ describe("CodexAdapterV2 guard", () => {
 
       assert.deepEqual(yield* runHook("ls"), { status: 204, body: "" });
       assert.include(reasonOf(yield* runHook("refuse")), "Not that.");
-      for (const decision of ["accept", "decline"] as const) {
-        const asked = yield* Effect.forkChild(runHook("ask"));
+      for (const [command, decision, refusal] of [
+        ["ask", "accept", undefined],
+        ["ask", "decline", "declined"],
+        ["ask too late", "accept", "Not any more."],
+      ] as const) {
+        const asked = yield* Effect.forkChild(runHook(command));
         const request = yield* Queue.take(pending);
         assert.deepInclude(
           cards.findLast(({ type }) => type === "approval_request"),
-          { prompt: "ask", reason: "Needs a person.", requestId: request.id },
+          { prompt: command, reason: "Needs a person.", requestId: request.id },
         );
         yield* runtime.respondToRuntimeRequest({ requestId: request.id, decision });
         const answer = yield* Fiber.join(asked);
-        if (decision === "accept") assert.deepEqual(answer, { status: 204, body: "" });
-        else assert.include(reasonOf(answer), "declined");
+        if (refusal === undefined) assert.deepEqual(answer, { status: 204, body: "" });
+        else assert.include(reasonOf(answer), refusal);
       }
-      assert.deepEqual(answers, [true, false]);
+      assert.deepEqual(answers, [true, false, true]);
 
       const dropped = yield* Effect.forkChild(runHook("ask"));
       const droppedRequest = yield* Queue.take(pending);

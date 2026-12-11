@@ -14620,11 +14620,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const canUseTool: CanUseTool = (toolName, toolInput, callbackOptions) =>
           runPromise(
             canUseToolEffect(toolName, toolInput, callbackOptions).pipe(
-              Effect.tap((result) => {
+              Effect.flatMap((result) => {
                 const asked = guardAsks.get(callbackOptions.toolUseID);
-                return guard === undefined || asked === undefined
-                  ? Effect.void
-                  : guard.answered({ ...asked, approved: result.behavior === "allow" });
+                if (guard === undefined || asked === undefined) return Effect.succeed(result);
+                const approved = result.behavior === "allow";
+                return guard.answered({ ...asked, approved }).pipe(
+                  Effect.map((outcome): PermissionResult =>
+                    approved && outcome.verdict === "deny"
+                      ? {
+                          behavior: "deny",
+                          message: guardRefusal(outcome),
+                          toolUseID: callbackOptions.toolUseID,
+                        }
+                      : result,
+                  ),
+                );
               }),
               Effect.ensuring(Effect.sync(() => guardAsks.delete(callbackOptions.toolUseID))),
             ),

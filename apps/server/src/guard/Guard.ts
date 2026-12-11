@@ -22,6 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import {
   compileGuard,
   evaluateGuard,
@@ -106,6 +107,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const projects = yield* ProjectStore.ProjectStoreV2;
   const config = yield* ServerConfig.ServerConfig;
   const environment = yield* HostProcess.Environment;
   const home = yield* HostProcess.HomeDirectory;
@@ -151,6 +153,7 @@ const make = Effect.gen(function* () {
     const { mtime, size, ino } = yield* fileSystem.stat(guardPath);
     const version = `${Option.getOrUndefined(mtime)?.getTime()}:${size}:${Option.getOrUndefined(ino)}`;
     if (cached?.version === version) return cached.loaded;
+    approvals.clear();
     return yield* fileSystem.readFileString(guardPath).pipe(
       Effect.flatMap(decode),
       Effect.map((guard): Loaded => {
@@ -221,6 +224,12 @@ const make = Effect.gen(function* () {
       { concurrency: 16 },
     ).pipe(Effect.map((found) => new Map(found)));
 
+  const countCommand = (threadId: ThreadId, call: GuardCall) => {
+    const count = turns.get(threadId);
+    if (count === undefined || call.kind !== "command") return;
+    count.commands += guardCommandCount(call.command ?? "");
+  };
+
   const decide = Effect.fnUntraced(
     function* (threadId: ThreadId, call: GuardCall, turn?: string | null) {
       const loaded = yield* load;
@@ -234,20 +243,20 @@ const make = Effect.gen(function* () {
       }
       const seat = yield* seatOf(loaded.guard, threadId);
       let count = turns.get(threadId);
-      if (turn !== undefined && (count === undefined || (turn !== null && count.turn !== turn))) {
+      // Calls between turns, such as a background agent's, count as a turn of their own.
+      if (turn !== undefined && (count === undefined || count.turn !== turn)) {
         count = { turn, commands: 0 };
         turns.set(threadId, count);
       }
+      const realPaths = yield* realPathsOf(call);
       const decision = evaluateGuard({
         guard: loaded.guard,
         call,
         seat,
         commandsUsed: count?.commands ?? 0,
-        places: { home, realPaths: yield* realPathsOf(call) },
+        places: { home, realPaths },
       });
-      if (count !== undefined && call.kind === "command" && decision.verdict !== "deny") {
-        count.commands += guardCommandCount(call.command ?? "");
-      }
+      if (turn !== undefined && decision.verdict === "allow") countCommand(threadId, call);
       return decision;
     },
     Effect.catchCause((cause) =>
@@ -268,23 +277,48 @@ const make = Effect.gen(function* () {
   });
 
   const answered: Guard["Service"]["answered"] = Effect.fn("Guard.answered")(function* (input) {
-    const { threadId, call, approved } = input;
-    if (approved && call.mcpTool !== undefined) {
-      const key = approvalKey(threadId, call, input.decision);
-      const now = yield* Clock.currentTimeMillis;
-      for (const [other, ends] of approvals) {
-        if (ends.every((end) => end <= now)) approvals.delete(other);
-      }
-      approvals.set(key, [...(approvals.get(key) ?? []), now + APPROVAL_LIFETIME_MS]);
+    const { threadId, provider, call, decision, approved } = input;
+    yield* logCall(threadId, provider, call, decision, approved ? "approved" : "declined");
+    if (decision.verdict === "allow") return decision;
+    if (!approved) {
+      return {
+        ...decision,
+        verdict: "deny",
+        reason: `${decision.reason} The person declined it.`,
+      };
     }
-    yield* logCall(
-      threadId,
-      input.provider,
-      call,
-      input.decision,
-      approved ? "approved" : "declined",
-    );
+    const now = yield* decide(threadId, call);
+    if (now.verdict === "deny") {
+      yield* logCall(threadId, provider, call, now, "deny");
+      return now;
+    }
+    countCommand(threadId, call);
+    if (call.mcpTool !== undefined) {
+      const key = approvalKey(threadId, call, decision);
+      const time = yield* Clock.currentTimeMillis;
+      for (const [other, ends] of approvals) {
+        if (ends.every((end) => end <= time)) approvals.delete(other);
+      }
+      approvals.set(key, [...(approvals.get(key) ?? []), time + APPROVAL_LIFETIME_MS]);
+    }
+    return { verdict: "allow" };
   });
+
+  /** Where a thread works, which its call to an MCP server does not say. */
+  const folderOf = Effect.fnUntraced(
+    function* (threadId: ThreadId) {
+      const thread = yield* projections.findThread(threadId);
+      if (thread === null) return undefined;
+      if (thread.worktreePath !== null) return thread.worktreePath;
+      const project = yield* projects.get(thread.projectId);
+      return Option.getOrUndefined(project)?.workspaceRoot;
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("The guard could not find a thread's folder.", { cause }).pipe(
+        Effect.as(undefined),
+      ),
+    ),
+  );
 
   /** An approval is good for one call. */
   const takeApproval = (key: string) =>
@@ -297,11 +331,13 @@ const make = Effect.gen(function* () {
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
     const target = guardMcpCall(input);
+    const paths = guardArgumentPaths(target.mcpArguments);
     const call: GuardCall = {
       kind: "mcp",
       tool: target.mcpTool ?? input.tool,
       ...target,
-      paths: guardArgumentPaths(target.mcpArguments),
+      cwd: paths.length === 0 ? undefined : yield* folderOf(input.threadId),
+      paths,
       raw: target.mcpArguments,
     };
     const decision = yield* decide(input.threadId, call);

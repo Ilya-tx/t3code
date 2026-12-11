@@ -2451,115 +2451,148 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect("lets the guard decide a full-access permission request", () =>
-    Effect.gen(function* () {
-      const seen: Array<unknown> = [];
-      const guard: ProviderGuard = {
-        active: Effect.succeed(true),
-        instructions: () => Effect.succeed("House rules."),
-        check: ({ threadId, provider, turn, call }) =>
-          Effect.sync(() => {
-            seen.push({ threadId, provider, turn, kind: call.kind, cwd: call.cwd });
-            if (call.command === "refuse it")
-              return { verdict: "deny", ruleId: "no", reason: "Not here." };
-            if (call.command === "ask first")
-              return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
-            return { verdict: "allow" };
-          }),
-        answered: ({ approved, decision }) =>
-          Effect.sync(() => void seen.push({ approved, verdict: decision.verdict })),
-      };
-      const host = yield* ProviderHost.ProviderHost;
-      const { session, command, usage, send, startTurn, until, throughTerminal, prompts, ...rest } =
-        yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
+  it.effect.each([
+    ["ask first", "allow"],
+    ["ask too late", "deny"],
+  ] as const)(
+    "lets the guard decide a full-access permission request: %s",
+    ([commandLine, expected]) =>
+      Effect.gen(function* () {
+        const seen: Array<unknown> = [];
+        const guard: ProviderGuard = {
+          active: Effect.succeed(true),
+          instructions: () => Effect.succeed("House rules."),
+          check: ({ threadId, provider, turn, call }) =>
+            Effect.sync(() => {
+              seen.push({ threadId, provider, turn, kind: call.kind, cwd: call.cwd });
+              if (call.command === "refuse it")
+                return { verdict: "deny", ruleId: "no", reason: "Not here." };
+              if (call.command?.startsWith("ask"))
+                return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
+              return { verdict: "allow" };
+            }),
+          answered: ({ approved, decision, call }) =>
+            Effect.sync(() => {
+              seen.push({ approved, verdict: decision.verdict });
+              return call.command === "ask first"
+                ? { verdict: "allow" }
+                : { verdict: "deny", ruleId: "new", reason: "Not any more." };
+            }),
+        };
+        const host = yield* ProviderHost.ProviderHost;
+        const {
+          session,
+          command,
+          usage,
+          send,
+          startTurn,
+          until,
+          throughTerminal,
+          prompts,
+          ...rest
+        } = yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
           Effect.provideService(ProviderHost.ProviderHost, { ...host, guard }),
         );
-      const request = (commandLine: string) =>
-        rest.requestPermission(
-          {
-            sessionId: "mock-session-1",
-            toolCall: {
-              toolCallId: `call_${commandLine}`,
-              kind: "execute",
-              title: commandLine,
-              rawInput: { CommandLine: commandLine },
+        const request = (commandLine: string) =>
+          rest.requestPermission(
+            {
+              sessionId: "mock-session-1",
+              toolCall: {
+                toolCallId: `call_${commandLine}`,
+                kind: "execute",
+                title: commandLine,
+                rawInput: { CommandLine: commandLine },
+              },
+              options: [
+                { optionId: "always", name: "Always", kind: "allow_always" },
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
             },
-            options: [
-              { optionId: "always", name: "Always", kind: "allow_always" },
-              { optionId: "allow", name: "Allow", kind: "allow_once" },
-              { optionId: "deny", name: "Deny", kind: "reject_once" },
-            ],
-          },
-          { requestId: `request ${commandLine}`, method: "session/request_permission" },
+            { requestId: `request ${commandLine}`, method: "session/request_permission" },
+          );
+        const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
+        yield* startTurn(1, false);
+        assert.deepEqual(yield* request("run it"), selected("allow"));
+        assert.deepEqual(yield* request("refuse it"), selected("deny"));
+
+        const asked = yield* request(commandLine).pipe(
+          Effect.forkScoped({ startImmediately: true }),
         );
-      const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
-      yield* startTurn(1, false);
-      assert.deepEqual(yield* request("run it"), selected("allow"));
-      assert.deepEqual(yield* request("refuse it"), selected("deny"));
+        const card = (yield* until(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+        )).at(-1);
+        if (card?.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
+          return yield* Effect.die("the guard's ask must show an approval card");
+        }
+        assert.equal(card.turnItem.reason, "Needs the owner.");
+        assert.deepEqual(
+          card.turnItem.options?.map(({ decision }) => decision),
+          ["accept", "decline"],
+        );
+        yield* session
+          .respondToRuntimeRequest({
+            requestId: card.turnItem.requestId,
+            decision: "acceptForSession",
+          })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        assert.deepEqual(yield* Fiber.join(asked), selected(expected));
 
-      const asked = yield* request("ask first").pipe(Effect.forkScoped({ startImmediately: true }));
-      const card = (yield* until(
-        (event) => event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
-      )).at(-1);
-      if (card?.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
-        return yield* Effect.die("the guard's ask must show an approval card");
-      }
-      assert.equal(card.turnItem.reason, "Needs the owner.");
-      assert.deepEqual(
-        card.turnItem.options?.map(({ decision }) => decision),
-        ["accept", "decline"],
-      );
-      yield* session
-        .respondToRuntimeRequest({
-          requestId: card.turnItem.requestId,
-          decision: "acceptForSession",
-        })
-        .pipe(Effect.forkScoped({ startImmediately: true }));
-      assert.deepEqual(yield* Fiber.join(asked), selected("allow"));
+        const call = {
+          threadId: rest.threadId,
+          provider: "antigravity",
+          turn: "run-antigravity-wake-1",
+          kind: "command",
+          cwd: process.cwd(),
+        };
+        assert.deepEqual(seen, [call, call, call, { approved: true, verdict: "ask" }]);
 
-      const call = {
-        threadId: rest.threadId,
-        provider: "antigravity",
-        turn: "run-antigravity-wake-1",
-        kind: "command",
-        cwd: process.cwd(),
-      };
-      assert.deepEqual(seen, [call, call, call, { approved: true, verdict: "ask" }]);
-
-      yield* send({ sessionUpdate: "tool_call_update", ...command, status: "completed" });
-      yield* TestClock.adjust("10 seconds");
-      yield* send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "Done." },
-      });
-      yield* send(usage);
-      yield* TestClock.adjust("3 seconds");
-      yield* throughTerminal;
-      yield* startTurn(2, false);
-      yield* until(
-        (event) => event.type === "provider_turn.updated" && event.providerTurn.ordinal === 2,
-      );
-      assert.isTrue(
-        prompts
-          .at(-1)
-          ?.prompt.some(
-            (block) =>
-              block.type === "text" &&
-              block.text ===
-                "T3 guard refused this call (no): Not here. Do not retry it another way.",
+        yield* send({ sessionUpdate: "tool_call_update", ...command, status: "completed" });
+        yield* TestClock.adjust("10 seconds");
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done." },
+        });
+        yield* send(usage);
+        yield* TestClock.adjust("3 seconds");
+        yield* throughTerminal;
+        yield* startTurn(2, false);
+        yield* until(
+          (event) => event.type === "provider_turn.updated" && event.providerTurn.ordinal === 2,
+        );
+        assert.isTrue(
+          prompts
+            .at(-1)
+            ?.prompt.some(
+              (block) =>
+                block.type === "text" &&
+                block.text ===
+                  [
+                    "T3 guard refused this call (no): Not here. Do not retry it another way.",
+                    ...(expected === "deny"
+                      ? [
+                          "T3 guard refused this call (new): Not any more. Do not retry it another way.",
+                        ]
+                      : []),
+                  ].join("\n"),
+            ),
+        );
+        assert.isTrue(
+          prompts[0]?.prompt.some(
+            (block) => block.type === "text" && block.text.endsWith("House rules."),
           ),
-      );
-      assert.isTrue(
-        prompts[0]?.prompt.some(
-          (block) => block.type === "text" && block.text.endsWith("House rules."),
-        ),
-      );
-    }).pipe(Effect.provide(layerSession)),
+        );
+      }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect.each(["accept", "decline"] as const)(
-    "lets the guard decide a file the agent has T3 read: %s",
-    (answer) =>
+  it.effect.each([
+    ["accept", undefined],
+    ["decline", "The person declined it."],
+    ["accept", "Not any more."],
+  ] as const)(
+    "lets the guard decide a file the agent has T3 read: %s, refused: %s",
+    ([answer, refusal]) =>
       Effect.gen(function* () {
         const seen: Array<unknown> = [];
         const guard: ProviderGuard = {
@@ -2574,7 +2607,13 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
                 return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
               return { verdict: "allow" };
             }),
-          answered: ({ approved }) => Effect.sync(() => void seen.push({ approved })),
+          answered: ({ approved }) =>
+            Effect.sync(() => {
+              seen.push({ approved });
+              return refusal === undefined
+                ? { verdict: "allow" }
+                : { verdict: "deny", ruleId: "new", reason: refusal };
+            }),
         };
         const host = yield* ProviderHost.ProviderHost;
         const { session, startTurn, until, readTextFile, threadId, ...rest } =
@@ -2608,10 +2647,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           .respondToRuntimeRequest({ requestId: card.turnItem.requestId, decision: answer })
           .pipe(Effect.forkScoped({ startImmediately: true }));
         const result = yield* Fiber.join(asked);
-        if (result._tag === "Failure") {
-          assert.include(result.failure.message, "The person declined it.");
-        }
-        assert.equal(result._tag, answer === "accept" ? "Success" : "Failure");
+        assert.equal(result._tag, refusal === undefined ? "Success" : "Failure");
+        if (result._tag === "Failure") assert.include(result.failure.message, refusal ?? "");
 
         const call = (name: string) => ({
           threadId,
