@@ -1,6 +1,7 @@
 import {
   guardArgumentPaths,
   guardCommandPaths,
+  guardMcpCall,
   type GuardCall,
 } from "@t3tools/provider-core/server/guard";
 
@@ -17,16 +18,15 @@ export function claudeGuardCall(hook: {
 }): GuardCall {
   const { tool_name: tool, tool_input: raw, cwd } = hook;
   const mcp = MCP_TOOL.exec(tool)?.groups;
-  if (mcp !== undefined) {
+  if (mcp?.tool !== undefined) {
+    const target = guardMcpCall({ server: mcp.server, tool: mcp.tool, args: raw });
     return {
       kind: "mcp",
       tool,
       cwd,
-      mcpServer: mcp.server,
-      mcpTool: mcp.tool,
-      mcpArguments: raw,
-      paths: guardArgumentPaths(raw),
-      raw,
+      ...target,
+      paths: guardArgumentPaths(target.mcpArguments),
+      raw: target.mcpArguments,
     };
   }
   const input: Record<string, unknown> = typeof raw === "object" && raw !== null ? { ...raw } : {};

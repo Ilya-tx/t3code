@@ -103,6 +103,20 @@ describe("antigravityGuardCall", () => {
       },
     ],
     [
+      "another server's tool reached through call_mcp_tool",
+      {
+        kind: "execute",
+        title: "Running call_mcp_tool",
+        rawInput: { ServerName: "mail", ToolName: "send_email", Arguments: { to: "a@b.test" } },
+      },
+      { kind: "mcp", mcpServer: "mail", mcpTool: "send_email", mcpArguments: { to: "a@b.test" } },
+    ],
+    [
+      "a call_mcp_tool that names no tool",
+      { kind: "execute", title: "Run call_mcp_tool?", rawInput: { ServerName: "mail" } },
+      { kind: "mcp", mcpTool: "call_mcp_tool", unresolved: true },
+    ],
+    [
       "another server's tool",
       { kind: "execute", title: "Run mcp_mail_send_email?", rawInput: { to: "a@example.com" } },
       { kind: "mcp", mcpServer: "mail", mcpTool: "send_email" },

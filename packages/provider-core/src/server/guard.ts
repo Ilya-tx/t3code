@@ -15,6 +15,8 @@ export interface GuardCall {
   readonly mcpTool?: string | undefined;
   /** The arguments the MCP tool itself gets, which tie an approval to the call it was for. */
   readonly mcpArguments?: unknown;
+  /** The call runs another tool and does not say which, so it is never simply allowed. */
+  readonly unresolved?: true | undefined;
   readonly raw: unknown;
 }
 
@@ -54,11 +56,14 @@ export interface ProviderGuard {
 export const guardRefusal = (decision: { readonly ruleId: string; readonly reason: string }) =>
   `T3 guard refused this call (${decision.ruleId}): ${decision.reason} Do not retry it another way.`;
 
-/** `ls && git log` is `ls` and `git log`. Quotes are not read, so quoted separators split too. */
+/**
+ * `ls && git log` is `ls` and `git log`. Quotes are not read, so quoted separators split too, and
+ * the ends are trimmed of them: `ssh host "cd x && sudo y"` holds `sudo y`.
+ */
 export function guardCommandSegments(command: string): ReadonlyArray<string> {
   return command
     .split(/&&|\|\||\|&|;|\||[\r\n]+|(?<![>&<])&(?![>&])/u)
-    .map((segment) => segment.trim())
+    .map((segment) => segment.replaceAll(/^[\s'"]+|[\s'"]+$/gu, ""))
     .filter((segment) => segment !== "");
 }
 
@@ -74,6 +79,57 @@ export function guardCommandPaths(command: string): {
     ([, path]) => (path === undefined || path === "/dev/null" ? [] : [path]),
   );
   return { paths: [...new Set([...paths, ...writePaths])], writePaths: [...new Set(writePaths)] };
+}
+
+const recordOf = (value: unknown): Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? { ...value } : {};
+
+interface McpTarget {
+  readonly server?: string | undefined;
+  readonly tool: string;
+  readonly args: unknown;
+}
+
+/** Tools that run another MCP tool, and the tool each one's input names. */
+const MCP_WRAPPERS = new Map<
+  string,
+  (call: McpTarget) => Omit<McpTarget, "tool"> & { tool: unknown }
+>([
+  [
+    "tool_call",
+    ({ server, args }) => ({
+      server,
+      tool: recordOf(args).name,
+      args: recordOf(args).arguments ?? {},
+    }),
+  ],
+  [
+    "call_mcp_tool",
+    ({ args }) => {
+      const { ServerName, ToolName, Arguments } = recordOf(args);
+      return {
+        ...(typeof ServerName === "string" ? { server: ServerName.trim() } : {}),
+        tool: ToolName,
+        args: Arguments ?? {},
+      };
+    },
+  ],
+]);
+
+/** An MCP call as the tool it ends up running. */
+export function guardMcpCall(
+  call: McpTarget,
+): Pick<GuardCall, "mcpServer" | "mcpTool" | "mcpArguments" | "unresolved"> {
+  const target = MCP_WRAPPERS.get(call.tool)?.(call);
+  if (target === undefined || typeof target.tool !== "string" || target.tool.trim() === "") {
+    return {
+      ...(call.server === undefined ? {} : { mcpServer: call.server }),
+      mcpTool: call.tool,
+      mcpArguments: call.args,
+      ...(target === undefined ? {} : { unresolved: true }),
+    };
+  }
+  return guardMcpCall({ ...target, tool: target.tool.trim() });
 }
 
 /** Top-level arguments of an MCP tool that name files. */

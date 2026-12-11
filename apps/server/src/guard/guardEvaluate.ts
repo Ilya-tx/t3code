@@ -217,7 +217,16 @@ export function evaluateGuard(input: {
       matches(rule.match, call, home) &&
       !isExcused(rule, call, home),
   );
-  const rule = matching.find(({ verdict }) => verdict === "deny") ?? matching[0];
+  const denied = matching.find(({ verdict }) => verdict === "deny");
+  if (denied === undefined && call.unresolved) {
+    return {
+      verdict: "ask",
+      ruleId: "unknown-target",
+      reason: "This call runs another tool and does not say which.",
+      ...seatPart,
+    };
+  }
+  const rule = denied ?? matching[0];
   if (rule !== undefined) {
     return { verdict: rule.verdict, ruleId: rule.id, reason: rule.reason, ...seatPart };
   }

@@ -47,6 +47,22 @@ describe("claudeGuardCall", () => {
       {},
       { kind: "mcp", mcpServer: "claude_ai_Mail", mcpTool: "send_message" },
     ],
+    [
+      "mcp__t3-code__tool_call",
+      { name: "t3_thread_send", arguments: { message: "hi" } },
+      {
+        kind: "mcp",
+        mcpServer: "t3-code",
+        mcpTool: "t3_thread_send",
+        mcpArguments: { message: "hi" },
+        raw: { message: "hi" },
+      },
+    ],
+    [
+      "mcp__t3-code__tool_call",
+      { arguments: { message: "hi" } },
+      { kind: "mcp", mcpTool: "tool_call", unresolved: true },
+    ],
     ["Agent", { prompt: "x", subagent_type: "Explore" }, { kind: "other" }],
     ["WebFetch", { url: "https://example.com" }, { kind: "other" }],
   ])("reads %s", (tool_name, tool_input, expected) => {

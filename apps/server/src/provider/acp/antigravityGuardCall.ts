@@ -7,7 +7,11 @@ import {
   type AcpPermissionRequest,
   type AcpToolCallState,
 } from "@t3tools/provider-acp/server/runtimeModel";
-import { guardCommandPaths, type GuardCall } from "@t3tools/provider-core/server/guard";
+import {
+  guardCommandPaths,
+  guardMcpCall,
+  type GuardCall,
+} from "@t3tools/provider-core/server/guard";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { antigravityApprovalPresentation } from "./AntigravityProtocol.ts";
@@ -46,7 +50,7 @@ const strings = (record: Record<string, unknown> | undefined, keys: ReadonlyArra
     return typeof value === "string" && value.trim() !== "" ? [value] : [];
   });
 
-type McpCall = Pick<GuardCall, "mcpServer" | "mcpTool" | "mcpArguments">;
+type McpCall = ReturnType<typeof guardMcpCall>;
 
 /** agy adds a `toolSummary` the MCP server never gets. */
 const withoutSummary = (args: unknown) => {
@@ -56,12 +60,9 @@ const withoutSummary = (args: unknown) => {
   return rest;
 };
 
-/** T3's own server runs an optional tool through its `tool_call` tool. */
-const unproxied = (call: McpCall): McpCall => {
-  const args = unknownRecord(call.mcpArguments);
-  return call.mcpTool === "tool_call" && typeof args?.name === "string"
-    ? { ...call, mcpTool: args.name.trim(), mcpArguments: withoutSummary(args.arguments) }
-    : { ...call, mcpArguments: withoutSummary(call.mcpArguments) };
+const targetOf = (call: Parameters<typeof guardMcpCall>[0]): McpCall => {
+  const target = guardMcpCall(call);
+  return { ...target, mcpArguments: withoutSummary(target.mcpArguments) };
 };
 
 function mcpCall(
@@ -70,25 +71,23 @@ function mcpCall(
   rawInput: Record<string, unknown> | undefined,
 ): McpCall | undefined {
   const proxied = PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
-  if (proxied !== undefined) {
-    return unproxied({
-      ...(typeof rawInput?.ServerName === "string" ? { mcpServer: rawInput.ServerName } : {}),
-      mcpTool: typeof rawInput?.ToolName === "string" ? rawInput.ToolName : proxied,
-      mcpArguments: rawInput?.Arguments,
-    });
+  const run = RUN_TITLE.exec(title)?.groups?.tool;
+  const namesTarget =
+    typeof rawInput?.ServerName === "string" && typeof rawInput.ToolName === "string";
+  if (namesTarget || run === "call_mcp_tool") {
+    return targetOf({ tool: "call_mcp_tool", args: rawInput });
   }
-  const named = MCP_TOOL_NAME.exec(RUN_TITLE.exec(title)?.groups?.tool ?? "")?.groups;
+  if (proxied !== undefined) {
+    return { ...targetOf({ tool: proxied, args: rawInput }), unresolved: true };
+  }
+  const named = MCP_TOOL_NAME.exec(run ?? "")?.groups;
   if (named?.server !== undefined && named.tool !== undefined) {
-    return unproxied({
-      mcpServer: named.server,
-      mcpTool: named.tool,
-      mcpArguments: rawInput,
-    });
+    return targetOf({ server: named.server, tool: named.tool, args: rawInput });
   }
   const bare = BARE_TITLE.exec(title)?.groups?.tool;
   return bare === undefined || FILE_KINDS.has(kind) || WRITE_TOOLS.has(bare)
     ? undefined
-    : unproxied({ mcpTool: bare, mcpArguments: rawInput });
+    : targetOf({ tool: bare, args: rawInput });
 }
 
 /** The tool call an Antigravity permission request is about. */
@@ -111,7 +110,7 @@ export function antigravityGuardCall(
   ])[0];
   const mcp = mcpCall(title, parsed.kind, rawInput);
   if (mcp !== undefined && commandLine === undefined) {
-    return { kind: "mcp", tool: mcp.mcpTool ?? tool, ...mcp, raw };
+    return { kind: "mcp", tool: mcp.mcpTool ?? tool, ...mcp, raw: mcp.mcpArguments };
   }
   if (parsed.kind === "execute" || commandLine !== undefined) {
     const command =

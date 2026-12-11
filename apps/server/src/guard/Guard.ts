@@ -1,5 +1,10 @@
 import { GuardFile, type ThreadId } from "@t3tools/contracts";
-import type { GuardCall, GuardDecision, ProviderGuard } from "@t3tools/provider-core/server/guard";
+import {
+  guardMcpCall,
+  type GuardCall,
+  type GuardDecision,
+  type ProviderGuard,
+} from "@t3tools/provider-core/server/guard";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -252,16 +257,16 @@ const make = Effect.gen(function* () {
     Effect.map(Clock.currentTimeMillis, (now) => (approvals.get(key) ?? 0) > now);
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
+    const target = guardMcpCall(input);
     const call: GuardCall = {
       kind: "mcp",
-      tool: input.tool,
-      mcpServer: input.server,
-      mcpTool: input.tool,
-      raw: input.args,
+      tool: target.mcpTool ?? input.tool,
+      ...target,
+      raw: target.mcpArguments,
     };
     const decision = yield* decide(input.threadId, call);
     if (decision.verdict === "allow") return decision;
-    const key = approvalKey(input.threadId, input.tool, input.args);
+    const key = approvalKey(input.threadId, call.tool, call.mcpArguments);
     if (decision.verdict === "ask" && (yield* isApproved(key))) return { verdict: "allow" };
     const refused = {
       ...decision,

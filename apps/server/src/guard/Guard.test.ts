@@ -105,6 +105,8 @@ describe("evaluateGuard", () => {
     ["case is ignored", command("SHIPIT NOW"), "ask ship-ask"],
     ["a later segment", command("cd x && sudo y"), "deny sudo"],
     ["a segment after a lone &", command("sleep 1 & sudo y"), "deny sudo"],
+    ["a quoted chain", command('ssh host "cd /repo && sudo x"'), "deny sudo"],
+    ["a quoted first word", command("'sudo x'"), "deny sudo"],
     ["an anchored pattern elsewhere", command("echo sudo"), "allow"],
     ["unless", command("wipe /tmp/scratch/a"), "allow"],
     ["unless on half a chain", command("wipe /tmp/scratch && wipe /home"), "deny wipe"],
@@ -113,6 +115,12 @@ describe("evaluateGuard", () => {
     ["a rule for another seat", mcp("mail", "board"), "allow"],
     ["a path", read("~/.ssh/id_ed25519"), "deny keys"],
     ["a written path with ..", write("../../../etc/passwd"), "deny etc"],
+    [
+      "an unnamed target",
+      { ...mcp("t3-code", "tool_call"), unresolved: true },
+      "ask unknown-target",
+    ],
+    ["a denied unnamed target", { ...command("sudo x"), unresolved: true }, "deny sudo"],
     ["one of two fields", { kind: "other", tool: "Fetch", raw: { url: "ok.test" } }, "allow"],
     ["both fields", { kind: "other", tool: "Fetch", raw: { url: "evil.test" } }, "deny both"],
   ])("%s", (_name, call, expected) => {
