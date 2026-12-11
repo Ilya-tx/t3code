@@ -4892,11 +4892,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       NodeCrypto.layer,
     );
 
-    it.effect("adds no hook without a guard file", () =>
+    it.effect("guards a session opened before there was a guard file", () =>
       Effect.gen(function* () {
-        const { options } = yield* openGuardedTurn(false);
-        assert.isDefined(options);
-        assert.isUndefined(options?.hooks?.PreToolUse);
+        const { options, preToolUse } = yield* openGuardedTurn(false);
+        assert.deepEqual(yield* preToolUse("run it"), {});
+        assert.property(yield* preToolUse("refuse it"), "hookSpecificOutput");
         assert.notInclude(JSON.stringify(options?.systemPrompt), "House rules.");
       }).pipe(Effect.scoped, Effect.provide(layerGuard)),
     );

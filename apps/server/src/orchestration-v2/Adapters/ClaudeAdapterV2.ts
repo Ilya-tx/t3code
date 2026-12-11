@@ -4499,7 +4499,7 @@ export function claudeEffectiveQueryPolicyKey(
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
-  // So are hooks: undefined while there is no guard file.
+  // So is the guard's text: undefined while there is no guard file.
   guard?: { readonly instructions: string },
 ): string {
   return JSON.stringify({
@@ -15400,10 +15400,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             onElicitation,
             onStop,
-            ...(guardOptions === undefined
+            ...(guardOptions === undefined ? {} : { guardInstructions: guardOptions.instructions }),
+            // Also with no guard file, so that one saved later guards this session too.
+            ...(guard === undefined
               ? {}
               : {
-                  guardInstructions: guardOptions.instructions,
                   onPreToolUse: (hookInput) =>
                     runPromise(guardToolUse(turnInput.threadId, hookInput)),
                 }),
