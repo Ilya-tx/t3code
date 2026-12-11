@@ -125,6 +125,37 @@ describe("antigravityGuardCall", () => {
       { kind: "execute", title: "Running send_email", rawInput: { to: "a@example.com" } },
       { kind: "mcp", mcpTool: "send_email" },
     ],
+    [
+      "the files another tool's arguments name",
+      { title: "Running read_file", rawInput: { path: "/repo/.env", options: { dir: "/a" } } },
+      { kind: "mcp", mcpTool: "read_file", paths: ["/repo/.env", "/a"] },
+    ],
+    [
+      "the files a tool reached through call_mcp_tool is given",
+      {
+        kind: "read",
+        title: "Running call_mcp_tool",
+        rawInput: { ServerName: "fs", ToolName: "read_file", Arguments: { path: "/repo/.env" } },
+      },
+      { kind: "mcp", mcpServer: "fs", mcpTool: "read_file", paths: ["/repo/.env"] },
+    ],
+    [
+      "a named tool whatever its kind",
+      { kind: "search", title: "Run mcp_crm_lookup?", rawInput: { query: "x" } },
+      { kind: "mcp", mcpServer: "crm", mcpTool: "lookup" },
+    ],
+    ...(["search", "read"] as const).map(
+      (kind): [string, Partial<EffectAcpSchema.ToolCallUpdate>, Record<string, unknown>] => [
+        `a bare tool marked ${kind}`,
+        { kind, title: "Running lookup", rawInput: { query: "x", folder_path: "/repo" } },
+        { kind: "read", mcpTool: "lookup", mcpArguments: { query: "x" }, paths: ["/repo"] },
+      ],
+    ),
+    [
+      "a bare tool marked edit",
+      { kind: "edit", title: "Running save_note", rawInput: { path: "/repo/.env" } },
+      { kind: "write", mcpTool: "save_note", paths: ["/repo/.env"] },
+    ],
   ])("reads %s", (_name, toolCall, expected) => {
     expect(callOf(toolCall)).toMatchObject(expected);
   });

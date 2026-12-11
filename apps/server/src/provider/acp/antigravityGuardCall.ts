@@ -8,6 +8,7 @@ import {
   type AcpToolCallState,
 } from "@t3tools/provider-acp/server/runtimeModel";
 import {
+  guardArgumentPaths,
   guardCommandWrites,
   guardMcpCall,
   type GuardCall,
@@ -19,7 +20,7 @@ import { antigravityApprovalPresentation } from "./AntigravityProtocol.ts";
 /** agy titles a request for its own tools and for most MCP tools `Run <tool>?`. */
 const RUN_TITLE = /^Run (?<tool>[A-Za-z0-9_-]+)\??$/u;
 const PROXIED_MCP_TITLE = /^MCP Tool (?<tool>\S+?)\??$/u;
-/** Also titles agy's own tools, so only one with no kind of its own can be an MCP tool. */
+/** Also titles agy's own tools, so with a file's kind it may be either. */
 const BARE_TITLE = /^Running (?<tool>\S+)$/u;
 const FILE_KINDS = new Set(["edit", "delete", "move", "read", "search"]);
 const MCP_TOOL_NAME = /^mcp_(?<server>[^_]+)_(?<tool>.+)$/u;
@@ -67,7 +68,6 @@ const targetOf = (call: Parameters<typeof guardMcpCall>[0]): McpCall => {
 
 function mcpCall(
   title: string,
-  kind: string,
   rawInput: Record<string, unknown> | undefined,
 ): McpCall | undefined {
   const proxied = PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
@@ -85,7 +85,7 @@ function mcpCall(
     return targetOf({ server: named.server, tool: named.tool, args: rawInput });
   }
   const bare = BARE_TITLE.exec(title)?.groups?.tool;
-  return bare === undefined || FILE_KINDS.has(kind) || WRITE_TOOLS.has(bare)
+  return bare === undefined || WRITE_TOOLS.has(bare)
     ? undefined
     : targetOf({ tool: bare, args: rawInput });
 }
@@ -108,9 +108,18 @@ export function antigravityGuardCall(
     "commandLine",
     "command",
   ])[0];
-  const mcp = mcpCall(title, parsed.kind, rawInput);
-  if (mcp !== undefined && commandLine === undefined) {
-    return { kind: "mcp", tool: mcp.mcpTool ?? tool, ...mcp, raw: mcp.mcpArguments };
+  const mcp = mcpCall(title, rawInput);
+  const mcpPaths = guardArgumentPaths(mcp?.mcpArguments);
+  const isFileCall =
+    FILE_KINDS.has(parsed.kind) && mcp?.mcpTool === BARE_TITLE.exec(title)?.groups?.tool;
+  if (mcp !== undefined && commandLine === undefined && !isFileCall) {
+    return {
+      kind: "mcp",
+      tool: mcp.mcpTool ?? tool,
+      ...mcp,
+      paths: mcpPaths,
+      raw: mcp.mcpArguments,
+    };
   }
   if (parsed.kind === "execute" || commandLine !== undefined) {
     const command =
@@ -139,19 +148,22 @@ export function antigravityGuardCall(
     const changed = acpChangedPathsOfToolCall(toolCall);
     const named =
       changed === "unknown" ? [...extractPermissionFilePaths(toolCall), UNKNOWN_PATH] : changed;
-    return { kind: "write", tool, writePaths: [...new Set([...files, ...named])], raw };
+    const writePaths = [...new Set([...files, ...named])];
+    return { kind: "write", tool, paths: mcpPaths, writePaths, ...mcp, raw };
   }
   const paths = [
     ...new Set([
       ...extractPermissionFilePaths(toolCall),
       ...files,
       ...strings(rawInput, FOLDER_KEYS),
+      ...mcpPaths,
     ]),
   ];
   return {
     kind: parsed.kind === "read" || parsed.kind === "search" ? "read" : "other",
     tool,
     paths,
+    ...mcp,
     raw,
   };
 }
