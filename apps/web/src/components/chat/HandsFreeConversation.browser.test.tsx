@@ -150,6 +150,10 @@ function Conversation({
       state,
       start: speech.start,
       stop: async () => {},
+      bindRecording: () => ({
+        stop: async () => {},
+        cancel: () => speech.cancelOwner(ownerKey),
+      }),
       cancel: () => {
         handsFree.cancelledByPerson();
         speech.cancelOwner(ownerKey);

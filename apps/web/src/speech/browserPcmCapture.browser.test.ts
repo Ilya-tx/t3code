@@ -14,7 +14,6 @@ it("records from the chosen microphone, cancels an unanswered prompt, and stops 
     {
       getMicrophoneId: async () => "blue-yeti",
       onLevel: vi.fn(),
-      onDurationLimit: vi.fn(),
       onError: vi.fn(),
     },
     async () => ({ locale: "en", transcribe: async () => "" }),
@@ -67,7 +66,6 @@ it("releases the microphone and fails the start at once when cancelled while the
     {
       getMicrophoneId: async () => "",
       onLevel: vi.fn(),
-      onDurationLimit: vi.fn(),
       onError: vi.fn(),
     },
     async () => ({ locale: "en", transcribe: async () => "" }),

@@ -5,6 +5,7 @@ import {
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import type { ThreadSubagentOverviewRow } from "@t3tools/client-runtime/state/thread-subagents";
 import {
   ThreadId,
   type EnvironmentId,
@@ -14,7 +15,7 @@ import {
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { msg } from "gt-i18n";
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 
 import { useMessages } from "../../i18n/messages.ts";
@@ -47,9 +48,9 @@ function toneColor(theme: Theme, tone: SubagentRowTone): string {
     case "working":
       return theme.working;
     case "completed":
-      return theme.done;
+      return theme.online;
     case "failed":
-      return theme.danger;
+      return theme.closed;
     case "stopped":
       return theme.muted;
   }
@@ -71,6 +72,8 @@ export function ThreadWorkflowGroup(props: {
   readonly group: SubagentWorkflowGroup;
   readonly onOpen: (threadId: ThreadId, title: string) => void;
   readonly stopButton?: ReactNode;
+  readonly memberDescendants?: ReadonlyMap<ThreadId, ReadonlyArray<ThreadSubagentOverviewRow>>;
+  readonly renderDescendant?: (row: ThreadSubagentOverviewRow) => ReactNode;
 }) {
   const { group } = props;
   const theme = useTheme();
@@ -107,7 +110,7 @@ export function ThreadWorkflowGroup(props: {
             paddingBottom: 12,
           }}
         >
-          <Icon name="point.3.connected.trianglepath.dotted" size={16} color={theme.iconMuted} />
+          <Icon name="point.3.connected.trianglepath.dotted" size={16} color={theme.icon} />
           <View layout={{ flex: 1, gap: 2 }}>
             <Text
               fontSize={14}
@@ -168,25 +171,19 @@ export function ThreadWorkflowGroup(props: {
                   }}
                   style={{
                     background: isSelected ? theme.primary : theme.subtle,
-                    borderColor: isSelected ? theme.primary : theme.border,
+                    borderColor: isSelected ? theme.primary : theme.subtle,
                     cornerRadius: 15,
                   }}
                 >
                   <Icon
                     name={RAIL_ICON[item.tone]}
                     size={12}
-                    color={
-                      isSelected
-                        ? theme.primaryForeground
-                        : item.tone === "queued"
-                          ? theme.muted
-                          : toneColor(theme, item.tone)
-                    }
+                    color={isSelected ? theme.primaryForeground : theme.iconMuted}
                   />
                   <Text
                     fontSize={12}
                     fontWeight="medium"
-                    color={isSelected ? theme.primaryForeground : theme.foreground}
+                    color={isSelected ? theme.primaryForeground : theme.muted}
                     numberOfLines={1}
                     iosRenderer="label"
                   >
@@ -207,19 +204,29 @@ export function ThreadWorkflowGroup(props: {
             color={theme.muted}
             layout={{ paddingLeft: 14, paddingRight: 14, paddingTop: 10, paddingBottom: 10 }}
           >
-            {m(msg("No agents in this turn."))}
+            {m(msg("No agents yet"))}
           </Text>
         </View>
       ) : (
-        open.members.map((member) => (
-          <WorkflowMemberRow
-            key={member.id}
-            environmentId={props.environmentId}
-            member={member}
-            provider={provider}
-            onOpen={props.onOpen}
-          />
-        ))
+        open.members.map((member) => {
+          const memberThreadId =
+            member.childThreadId === null ? null : ThreadId.make(member.childThreadId);
+          const descendants =
+            memberThreadId === null ? undefined : props.memberDescendants?.get(memberThreadId);
+          return (
+            <Fragment key={member.id}>
+              <WorkflowMemberRow
+                environmentId={props.environmentId}
+                member={member}
+                provider={provider}
+                onOpen={props.onOpen}
+              />
+              {descendants && props.renderDescendant
+                ? descendants.map((descendant) => props.renderDescendant!(descendant))
+                : null}
+            </Fragment>
+          );
+        })
       )}
     </View>
   );
@@ -321,7 +328,7 @@ function WorkflowMemberRow(props: {
           </Text>
         ) : null}
         {error ? (
-          <Text fontSize={11} color={theme.danger} numberOfLines={1} iosRenderer="label">
+          <Text fontSize={11} color={theme.closed} numberOfLines={1} iosRenderer="label">
             {error}
           </Text>
         ) : null}
