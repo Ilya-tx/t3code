@@ -1,7 +1,16 @@
 import * as Schema from "effect/Schema";
 
-import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { OrchestratorMcpEnvironmentTarget } from "./orchestratorMcp.ts";
+import {
+  EnvironmentId,
+  NonNegativeInt,
+  type ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
+import {
+  OrchestratorMcpEnvironmentTarget,
+  type OrchestratorMcpTaskRole,
+} from "./orchestratorMcp.ts";
+import { THREAD_TAG_MAX_LENGTH } from "./threadTags.ts";
 
 export const BOARD_SNAPSHOT_PATH = "/api/board/snapshot";
 export const BOARD_STREAM_PATH = "/api/board/stream";
@@ -18,6 +27,17 @@ export const AgentOrgTier = Schema.Literals([
   "solo",
 ]);
 export type AgentOrgTier = typeof AgentOrgTier.Type;
+
+/**
+ * A tag about one thread alone. Subagents and forks start with a copy of their parent's tags, so
+ * it names its thread and means nothing on any other.
+ */
+export const ownThreadTag = (name: string, threadId: ThreadId): string =>
+  `${name}:${threadId.slice(name.length + 1 - THREAD_TAG_MAX_LENGTH)}`;
+
+/** The tag a delegated thread keeps its role under, so a client can tell a review from a build. */
+export const delegateRoleTag = (role: OrchestratorMcpTaskRole, threadId: ThreadId) =>
+  ownThreadTag(`delegate-role:${role}`, threadId);
 
 export const SwarmPhase = Schema.Literals(["explore", "build", "integrate", "audit", "idle"]);
 export type SwarmPhase = typeof SwarmPhase.Type;
