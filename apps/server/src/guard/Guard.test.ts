@@ -508,6 +508,9 @@ describe("Guard", () => {
     { args: { pages: [{ title: "a" }, { path: "/repo/.env" }] }, worktreePath: null },
     { args: { path: "secret" }, worktreePath: null },
     { args: { path: "../secret" }, worktreePath: "/home/u/project/tree" },
+    { args: { path: "secret", cwd: "/home/u/project" }, worktreePath: "/home/u/elsewhere" },
+    { args: { path: "secret", cwd: "../project" }, worktreePath: "/home/u/elsewhere" },
+    { args: { path: "secret", cwd: "/tmp" }, worktreePath: null },
   ])("tests the files an MCP call's arguments name: $args", ({ args, worktreePath }) =>
     Effect.gen(function* () {
       const service = yield* Guard.Guard;

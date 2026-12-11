@@ -17,6 +17,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
@@ -332,12 +333,22 @@ const make = Effect.gen(function* () {
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
     const target = guardMcpCall(input);
     const paths = guardArgumentPaths(target.mcpArguments);
+    const cwd = paths.length === 0 ? undefined : yield* folderOf(input.threadId);
+    const own = Predicate.hasProperty(target.mcpArguments, "cwd") ? target.mcpArguments.cwd : "";
+    // Both readings are tested: the tool may not know the folder the call names.
+    const ownFolder =
+      typeof own === "string" && own !== ""
+        ? path.resolve(cwd ?? "/", expandHomePath(own, home))
+        : undefined;
     const call: GuardCall = {
       kind: "mcp",
       tool: target.mcpTool ?? input.tool,
       ...target,
-      cwd: paths.length === 0 ? undefined : yield* folderOf(input.threadId),
-      paths,
+      cwd,
+      paths:
+        ownFolder === undefined
+          ? paths
+          : [...paths, ...paths.map((each) => path.resolve(ownFolder, each))],
       raw: target.mcpArguments,
     };
     const decision = yield* decide(input.threadId, call);
