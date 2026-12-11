@@ -2058,6 +2058,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
   let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
   let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+  let readTextFile: Parameters<RuntimeService["handleReadTextFile"]>[0] | undefined;
   const send = (update: EffectAcpSchema.SessionUpdate) =>
     sessionUpdate === undefined
       ? Effect.die("the adapter must handle session updates")
@@ -2117,6 +2118,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             Effect.sync(() => {
               requestPermission = handler;
             }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+          handleReadTextFile: (handler) =>
+            Effect.sync(() => {
+              readTextFile = handler;
+            }).pipe(Effect.andThen(runtime.handleReadTextFile(handler))),
           prompt: (payload, promptOptions) =>
             Effect.gen(function* () {
               prompts.push({ prompt: payload.prompt, released: promptOptions?.released });
@@ -2358,6 +2363,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       requestPermission === undefined
         ? Effect.die("the adapter must handle permission requests")
         : requestPermission(...args),
+    readTextFile: (...args: Parameters<NonNullable<typeof readTextFile>>) =>
+      readTextFile === undefined
+        ? Effect.die("the adapter must handle file reads")
+        : readTextFile(...args),
     cancels: () => cancels,
     prompts,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
@@ -2546,6 +2555,91 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         ),
       );
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each(["accept", "decline"] as const)(
+    "lets the guard decide a file the agent has T3 read: %s",
+    (answer) =>
+      Effect.gen(function* () {
+        const seen: Array<unknown> = [];
+        const guard: ProviderGuard = {
+          active: Effect.succeed(true),
+          instructions: () => Effect.succeed(""),
+          check: ({ threadId, turn, call }) =>
+            Effect.sync(() => {
+              seen.push({ threadId, turn, kind: call.kind, paths: call.paths });
+              if (call.paths?.[0]?.endsWith("tsconfig.json"))
+                return { verdict: "deny", ruleId: "no", reason: "Not here." };
+              if (call.paths?.[0]?.endsWith("README.md"))
+                return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
+              return { verdict: "allow" };
+            }),
+          answered: ({ approved }) => Effect.sync(() => void seen.push({ approved })),
+        };
+        const host = yield* ProviderHost.ProviderHost;
+        const { session, startTurn, until, readTextFile, threadId, ...rest } =
+          yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
+            Effect.provideService(ProviderHost.ProviderHost, { ...host, guard }),
+          );
+        const read = (name: string) =>
+          readTextFile(
+            { sessionId: "mock-session-1", path: `${process.cwd()}/${name}`, limit: 1 },
+            { requestId: name, method: "fs/read_text_file" },
+          );
+        yield* startTurn(1, false);
+        assert.property(yield* read("package.json"), "content");
+        const refused = yield* Effect.flip(read("tsconfig.json"));
+        assert.include(refused.message, "T3 guard refused this call (no): Not here.");
+
+        const asked = yield* read("README.md").pipe(
+          Effect.result,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const card = (yield* until(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+        )).at(-1);
+        if (card?.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
+          return yield* Effect.die("the guard's ask must show an approval card");
+        }
+        assert.equal(card.turnItem.reason, "Needs the owner.");
+        assert.equal(card.turnItem.requestKind, "file-read");
+        yield* session
+          .respondToRuntimeRequest({ requestId: card.turnItem.requestId, decision: answer })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        const result = yield* Fiber.join(asked);
+        if (result._tag === "Failure") {
+          assert.include(result.failure.message, "The person declined it.");
+        }
+        assert.equal(result._tag, answer === "accept" ? "Success" : "Failure");
+
+        const call = (name: string) => ({
+          threadId,
+          turn: "run-antigravity-wake-1",
+          kind: "read",
+          paths: [`${process.cwd()}/${name}`],
+        });
+        assert.deepEqual(seen, [
+          call("package.json"),
+          call("tsconfig.json"),
+          call("README.md"),
+          { approved: answer === "accept" },
+        ]);
+
+        yield* rest.send({
+          sessionUpdate: "tool_call_update",
+          ...rest.command,
+          status: "completed",
+        });
+        yield* TestClock.adjust("10 seconds");
+        yield* rest.send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done." },
+        });
+        yield* rest.send(rest.usage);
+        yield* TestClock.adjust("3 seconds");
+        yield* rest.throughTerminal;
+      }).pipe(Effect.provide(layerSession)),
   );
 
   // Frames as agy 1.5.11 sent them for `run_command` with `WaitMsBeforeAsync`: the prompt returns
