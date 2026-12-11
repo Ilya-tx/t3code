@@ -14,7 +14,7 @@ It stops accidents, not an agent set on getting round it: a pattern cannot see w
 - `match` holds case-insensitive regular expressions, and every field given must hit: `command` (the whole text, and each part between `&&`, `||`, `;`, `|`, `&` and line breaks), `path` (files the call names), `writePath` (files it writes), `mcpTool` (`server/tool`, or the bare name), `tool` (the provider's name for it) and `any` (the whole input as JSON). A command's words are not paths, except the files it redirects into. Paths are tested as written and where they really lead, with links followed.
 - `unless` takes the same fields and cancels the rule. It has to hit everything that made the rule match, so one harmless half of a chained command does not excuse the other. For a file, only where it really is counts.
 - `seats`: a thread sits in the first seat whose `tagPrefix` starts one of its tags. Its in-process subagents sit there too. Threads it delegates or launches do not.
-- `write: "deny"` refuses file edits, except files whose real location `writeAllow` matches; a path that cannot be resolved matches none. `commands.allow` lists the only commands, and every part of a chain must be listed; a redirect or substitution never is. `commands.maxPerTurn` caps them, and each part of a chain counts as one. A `|` or `;` inside quotes counts as a break too.
+- `write: "deny"` refuses file edits, except files whose real location `writeAllow` matches; a path that cannot be resolved matches none. `commands.allow` lists the only commands, and every part of a chain must be listed; a redirect or substitution never is. `commands.maxPerTurn` caps them, and each part of a chain counts as one. A command that asks counts once you approve it, and a refused one never does. A `|` or `;` inside quotes counts as a break too.
 - `instructions`: files, 24,000 bytes each at most, added to what T3 Code tells every agent (`all`), then to a seat's. In place of one that cannot be read, the agent is told to ask you before any send, spend, deploy or delete.
 
 ## Order
@@ -23,6 +23,8 @@ It stops accidents, not an agent set on getting round it: a pattern cannot see w
 2. The seat's lock. An approval never carries a call past it.
 3. Any `ask` rule that matches. A call through a wrapper that does not name the tool it runs also asks.
 4. Allow.
+
+A call you approve is decided again by the rules of that moment. If they now deny it, it is refused with the reason.
 
 Every refusal, question and answer is a line in `guard.log.jsonl` beside the file. For a command it names the programs, never their arguments.
 
@@ -35,6 +37,12 @@ Every refusal, question and answer is a line in `guard.log.jsonl` beside the fil
 | Antigravity       | Calls it asks permission for, and files it has T3 Code read. The reason for a refusal reaches it with the next message | Calls it allows itself, such as starting a subagent                                                                  |
 | T3 Code's servers | Every MCP call a thread makes to T3 Code or a server it connects, whatever the provider                                | Servers set up in a provider's own config                                                                            |
 
-Other providers are guarded only at T3 Code's servers, where a call that should ask is refused unless you approved it on a card. An approval is good for one call, with the same server, tool, arguments and rule, within 10 minutes. Antigravity does not always name the server; such a call is refused even after you approve it.
+**When Antigravity does not name the server, a rule written for a server by name (`server/tool`) does not match that call. A rule written for the bare tool name does.** If that rule asks, T3 Code's servers refuse the call even after you approve it.
+
+Other providers are guarded only at T3 Code's servers, where a call that should ask is refused unless you approved it on a card. An approval is good for one call, with the same server, tool, arguments and rule, within 10 minutes. Saving the guard file drops approvals not yet used.
+
+T3 Code's servers look for file names in a call's arguments and one level inside them, and read a relative one from the thread's folder.
+
+A link swapped between the check and the moment the tool opens the file is not caught.
 
 While a guard file exists, Codex needs `curl` and Unix sockets (so not Windows) and refuses to start a conversation it cannot guard.
