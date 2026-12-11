@@ -150,6 +150,8 @@ describe("evaluateGuard", () => {
     ["a chain hiding one", command("ls && rm -rf x"), 0, "deny seat:front-door:command"],
     ["a second line", command("ls\nrm x"), 0, "deny seat:front-door:command"],
     ["a background half", command("ls & rm x"), 0, "deny seat:front-door:command"],
+    ["a background command", command("ls & python3 build.py"), 0, "deny seat:front-door:command"],
+    ["a joined redirect", command("git status 2>&1"), 0, "deny seat:front-door:command"],
     ["a redirect", command("ls > out"), 0, "deny seat:front-door:command"],
     ["a substitution", command("echo $(rm x)"), 0, "deny seat:front-door:command"],
     ["backticks", command("echo `rm x`"), 0, "deny seat:front-door:command"],

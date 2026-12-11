@@ -10,7 +10,6 @@ describe("claudeGuardCall", () => {
       {
         kind: "command",
         command: "cat a/b.ts > ~/out.txt",
-        paths: ["a/b.ts", "~/out.txt"],
         writePaths: ["~/out.txt"],
       },
     ],

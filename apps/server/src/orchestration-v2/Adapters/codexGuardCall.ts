@@ -1,6 +1,6 @@
 import {
   guardArgumentPaths,
-  guardCommandPaths,
+  guardCommandWrites,
   guardMcpCall,
   type GuardCall,
 } from "@t3tools/provider-core/server/guard";
@@ -46,15 +46,13 @@ export function codexGuardCall(
     return { kind: "write", tool, cwd, writePaths: patchedFiles(text ?? ""), raw };
   }
   if (text !== undefined) {
-    const { paths, writePaths } = guardCommandPaths(text);
     return {
       kind: "command",
       tool,
       command: text,
       cwd,
-      paths,
       // The shell applies a patch too, in an `apply_patch` heredoc.
-      writePaths: [...writePaths, ...patchedFiles(text)],
+      writePaths: [...guardCommandWrites(text), ...patchedFiles(text)],
       raw,
     };
   }

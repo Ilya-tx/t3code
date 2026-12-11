@@ -28,7 +28,6 @@ describe("antigravityGuardCall", () => {
         tool: "execute",
         command: "pnpm test > out/log.txt",
         cwd: "/repo",
-        paths: ["out/log.txt"],
         writePaths: ["out/log.txt"],
       },
     ],

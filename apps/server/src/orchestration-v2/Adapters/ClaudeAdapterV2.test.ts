@@ -4839,7 +4839,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const harness = yield* makeWakeHarnessWithOptions({
         guard: {
           active: Effect.succeed(active),
-          instructions: () => Effect.succeed(""),
+          instructions: () => Effect.succeed("House rules."),
           check: ({ turn, provider, call }) =>
             Effect.sync(() => {
               seen.push({ provider, turn, kind: call.kind });
@@ -4897,6 +4897,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const { options } = yield* openGuardedTurn(false);
         assert.isDefined(options);
         assert.isUndefined(options?.hooks?.PreToolUse);
+        assert.notInclude(JSON.stringify(options?.systemPrompt), "House rules.");
       }).pipe(Effect.scoped, Effect.provide(layerGuard)),
     );
 
@@ -4905,6 +4906,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const { harness, options, preToolUse, seen, runId } = yield* openGuardedTurn(true);
         assert.equal(options?.permissionMode, "bypassPermissions");
         assert.equal(options?.hooks?.PreToolUse?.[0]?.onFailure, "block");
+        assert.include(JSON.stringify(options?.systemPrompt), "House rules.");
+        assert.lengthOf(options?.hooks?.SubagentStart?.[0]?.hooks ?? [], 1);
         assert.deepEqual(yield* preToolUse("run it"), {});
         assert.deepEqual(yield* preToolUse("refuse it"), {
           hookSpecificOutput: {

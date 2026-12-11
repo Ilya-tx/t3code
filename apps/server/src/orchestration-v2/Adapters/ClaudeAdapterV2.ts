@@ -246,7 +246,11 @@ import {
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { guardRefusal, type ProviderGuard } from "@t3tools/provider-core/server/guard";
+import {
+  guardInstructionParts,
+  guardRefusal,
+  type ProviderGuard,
+} from "@t3tools/provider-core/server/guard";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -2777,6 +2781,9 @@ Text you write before a tool call may reach the user only as a one-line summary.
 // Claude reads a CLAUDE.md that names a missing browser CLI as the user asking for it, and installs it.
 const CLAUDE_BROWSER_INSTRUCTIONS = `${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.`;
 
+/** Claude Code puts a hook's context in a file, and shows a preview of it, past 10,000 characters. */
+const CLAUDE_HOOK_CONTEXT_MAX_BYTES = 9_000;
+
 // Native subagents start from their task, not this session's system prompt.
 const subagentInstructions =
   (additionalContext: string): HookCallback =>
@@ -2819,6 +2826,8 @@ export function makeClaudeQueryOptions(input: {
   readonly onStop?: HookCallback;
   /** The server's guard, which answers before Claude Code's own permission checks. */
   readonly onPreToolUse?: HookCallback;
+  /** The server's guard's own text, which subagents get too. */
+  readonly guardInstructions?: string;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -2916,6 +2925,14 @@ export function makeClaudeQueryOptions(input: {
   const browserInstructions =
     input.mcpServers !== undefined && input.browserToolsAvailable === true;
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const t3SubagentContext = [
+    ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
+    ...(deviceInstructions ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH] : []),
+  ].join("\n\n");
+  const subagentContext = [
+    ...(t3SubagentContext === "" ? [] : [t3SubagentContext]),
+    ...guardInstructionParts(input.guardInstructions ?? "", CLAUDE_HOOK_CONTEXT_MAX_BYTES),
+  ];
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
@@ -2984,35 +3001,18 @@ export function makeClaudeQueryOptions(input: {
               (deviceInstructions
                 ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
                 : "")),
+        ...(input.guardInstructions ? [input.guardInstructions] : []),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions ||
-    browserInstructions ||
-    input.onStop !== undefined ||
-    input.onPreToolUse !== undefined
+    ...(subagentContext.length > 0 || input.onStop !== undefined || input.onPreToolUse !== undefined
       ? {
           hooks: {
             ...(input.onPreToolUse === undefined
               ? {}
               : { PreToolUse: [{ hooks: [input.onPreToolUse], onFailure: "block" as const }] }),
-            ...(deviceInstructions || browserInstructions
-              ? {
-                  SubagentStart: [
-                    {
-                      hooks: [
-                        subagentInstructions(
-                          [
-                            ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
-                            ...(deviceInstructions
-                              ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
-                              : []),
-                          ].join("\n\n"),
-                        ),
-                      ],
-                    },
-                  ],
-                }
+            ...(subagentContext.length > 0
+              ? { SubagentStart: [{ hooks: subagentContext.map(subagentInstructions) }] }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
@@ -15117,7 +15117,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { allowedTools: queryPolicy.allowedTools }),
           });
           const guardOptions =
-            guard !== undefined && (yield* guard.active) ? { instructions: "" } : undefined;
+            guard !== undefined && (yield* guard.active)
+              ? { instructions: yield* guard.instructions(turnInput.threadId) }
+              : undefined;
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
             mcpOverrides,
@@ -15398,6 +15400,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(guardOptions === undefined
               ? {}
               : {
+                  guardInstructions: guardOptions.instructions,
                   onPreToolUse: (hookInput) =>
                     runPromise(guardToolUse(turnInput.threadId, hookInput)),
                 }),

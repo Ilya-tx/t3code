@@ -8,7 +8,7 @@ import {
   type AcpToolCallState,
 } from "@t3tools/provider-acp/server/runtimeModel";
 import {
-  guardCommandPaths,
+  guardCommandWrites,
   guardMcpCall,
   type GuardCall,
 } from "@t3tools/provider-core/server/guard";
@@ -124,7 +124,7 @@ export function antigravityGuardCall(
       tool,
       command,
       ...(cwd === undefined ? {} : { cwd }),
-      ...guardCommandPaths(command),
+      writePaths: guardCommandWrites(command),
       ...mcp,
       raw,
     };

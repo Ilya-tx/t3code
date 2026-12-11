@@ -1,6 +1,6 @@
 import {
   guardArgumentPaths,
-  guardCommandPaths,
+  guardCommandWrites,
   guardMcpCall,
   type GuardCall,
 } from "@t3tools/provider-core/server/guard";
@@ -33,7 +33,7 @@ export function claudeGuardCall(hook: {
   // Bash, PowerShell and Monitor all run the shell command they are given.
   if (typeof input.command === "string") {
     const { command } = input;
-    return { kind: "command", tool, command, cwd, ...guardCommandPaths(command), raw };
+    return { kind: "command", tool, command, cwd, writePaths: guardCommandWrites(command), raw };
   }
   const paths = PATH_KEYS.flatMap((key) => {
     const value = input[key];

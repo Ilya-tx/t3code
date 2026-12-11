@@ -2447,7 +2447,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const seen: Array<unknown> = [];
       const guard: ProviderGuard = {
         active: Effect.succeed(true),
-        instructions: () => Effect.succeed(""),
+        instructions: () => Effect.succeed("House rules."),
         check: ({ threadId, provider, turn, call }) =>
           Effect.sync(() => {
             seen.push({ threadId, provider, turn, kind: call.kind, cwd: call.cwd });
@@ -2485,7 +2485,6 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         );
       const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
       yield* startTurn(1, false);
-
       assert.deepEqual(yield* request("run it"), selected("allow"));
       assert.deepEqual(yield* request("refuse it"), selected("deny"));
 
@@ -2540,6 +2539,11 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
               block.text ===
                 "T3 guard refused this call (no): Not here. Do not retry it another way.",
           ),
+      );
+      assert.isTrue(
+        prompts[0]?.prompt.some(
+          (block) => block.type === "text" && block.text.endsWith("House rules."),
+        ),
       );
     }).pipe(Effect.provide(layerSession)),
   );

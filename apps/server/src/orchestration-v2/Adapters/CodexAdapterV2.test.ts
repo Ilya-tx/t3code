@@ -1102,6 +1102,7 @@ describe("CodexAdapterV2 guard", () => {
       );
       let hookArgs = "";
       const threadConfigs: Array<unknown> = [];
+      const turnContexts: Array<unknown> = [];
       const commandOf = () => JSON.parse(/command=(".*")\}/u.exec(hookArgs)?.[1] ?? '""') as string;
       const client = yield* CodexClient.make(
         Stdio.make({
@@ -1115,7 +1116,10 @@ describe("CodexAdapterV2 guard", () => {
                 ) as {
                   readonly id?: number;
                   readonly method: string;
-                  readonly params?: { readonly config?: unknown };
+                  readonly params?: {
+                    readonly config?: unknown;
+                    readonly additionalContext?: unknown;
+                  };
                 };
                 if (frame.method === "hooks/list") {
                   const hook = {
@@ -1137,6 +1141,9 @@ describe("CodexAdapterV2 guard", () => {
                     result: { data: [{ cwd: "/", errors: [], hooks: [hook], warnings: [] }] },
                   });
                   return;
+                }
+                if (frame.method === "turn/start") {
+                  turnContexts.push(frame.params?.additionalContext);
                 }
                 if (frame.method === "thread/start") threadConfigs.push(frame.params?.config);
                 const response = preamble.find(
@@ -1160,7 +1167,7 @@ describe("CodexAdapterV2 guard", () => {
       const turns: Array<string | null> = [];
       const guard: ProviderGuard = {
         active: Effect.succeed(true),
-        instructions: () => Effect.succeed(""),
+        instructions: () => Effect.succeed("House rules."),
         answered: ({ approved }) => Effect.sync(() => answers.push(approved)),
         check: ({ call, turn }) =>
           Effect.sync((): GuardDecision => {
@@ -1243,6 +1250,9 @@ describe("CodexAdapterV2 guard", () => {
         },
       });
       yield* Deferred.await(turnStarted);
+      assert.deepEqual(turnContexts, [
+        { t3_guard_01: { kind: "application", value: "House rules." } },
+      ]);
 
       const socketPath = /--unix-socket '(.+?)'/u.exec(commandOf())?.[1];
       const runHook = (command: string) =>

@@ -56,6 +56,29 @@ export interface ProviderGuard {
 export const guardRefusal = (decision: { readonly ruleId: string; readonly reason: string }) =>
   `T3 guard refused this call (${decision.ruleId}): ${decision.reason} Do not retry it another way.`;
 
+/** Text cut at line ends into parts of at most `maxBytes`, for a channel that truncates past it. */
+export function guardInstructionParts(text: string, maxBytes: number): ReadonlyArray<string> {
+  const bytes = (part: string) => new TextEncoder().encode(part).byteLength;
+  const parts: Array<string> = [];
+  let part = "";
+  for (const line of text.split(/(?<=\n)/u)) {
+    if (bytes(part + line) <= maxBytes) {
+      part += line;
+      continue;
+    }
+    parts.push(part);
+    part = "";
+    for (const character of line) {
+      if (bytes(part + character) > maxBytes) {
+        parts.push(part);
+        part = "";
+      }
+      part += character;
+    }
+  }
+  return [...parts, part].map((each) => each.trim()).filter((each) => each !== "");
+}
+
 /**
  * `ls && git log` is `ls` and `git log`. Quotes are not read, so quoted separators split too, and
  * the ends are trimmed of them: `ssh host "cd x && sudo y"` holds `sudo y`.
@@ -67,19 +90,17 @@ export function guardCommandSegments(command: string): ReadonlyArray<string> {
     .filter((segment) => segment !== "");
 }
 
-/** Words of a shell command that look like paths, and those it redirects output into. */
-export function guardCommandPaths(command: string): {
-  readonly paths: ReadonlyArray<string>;
-  readonly writePaths: ReadonlyArray<string>;
-} {
-  const paths = command
-    .split(/[\s"'`=<>|;&()]+/u)
-    .filter((word) => /^[.~]|\//u.test(word) && !/^https?:$|^[a-z]+:\/\//iu.test(word));
-  const writePaths = [...command.matchAll(/>{1,2}\|?\s*["']?([^\s"'<>|;&()]+)/gu)].flatMap(
-    ([, path]) => (path === undefined || path === "/dev/null" ? [] : [path]),
-  );
-  return { paths: [...new Set([...paths, ...writePaths])], writePaths: [...new Set(writePaths)] };
-}
+/**
+ * Files a shell command redirects output into. The rest of its words may be a pattern, a message
+ * or an excluded name as easily as a file, so only `command` rules test them.
+ */
+export const guardCommandWrites = (command: string): ReadonlyArray<string> => [
+  ...new Set(
+    [...command.matchAll(/>{1,2}\|?\s*["']?([^\s"'<>|;&()]+)/gu)].flatMap(([, path]) =>
+      path === undefined || path === "/dev/null" ? [] : [path],
+    ),
+  ),
+];
 
 const recordOf = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? { ...value } : {};
