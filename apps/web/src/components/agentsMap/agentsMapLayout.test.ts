@@ -1,11 +1,17 @@
+import { scopeThreadShell } from "@t3tools/client-runtime/state/models";
+import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   agentKey,
   agentListRows,
   agentStatusOf,
+  agentThreadInput,
   buildAgentForest,
+  countRunningMapAgents,
   filterAgentForest,
+  isMapAgentShell,
   layoutAgentForest,
   type AgentRect,
   type AgentThreadInput,
@@ -240,6 +246,81 @@ describe("agentStatusOf", () => {
     expect(agentStatusOf({ ...idle, hasPendingApprovals: true })).toBe("waiting");
     expect(agentStatusOf({ ...idle, runtime: runtime("failed") })).toBe("failed");
     expect(agentStatusOf({ ...idle, runtime: runtime("completed") })).toBe("done");
+  });
+
+  it("excludes side chats, archived, and deleted threads identically in the map and sidebar count", () => {
+    const envId = EnvironmentId.make(MAC);
+    const projectId = ProjectId.make("project-1");
+    const codex = ProviderInstanceId.make("codex");
+    const now = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+    const makeShell = (
+      id: string,
+      opts: {
+        readonly status?: "running" | "completed";
+        readonly sideChat?: boolean;
+        readonly archived?: boolean;
+        readonly deleted?: boolean;
+      } = {},
+    ) => {
+      const threadId = ThreadId.make(id);
+      const status = opts.status ?? "running";
+      return scopeThreadShell(envId, {
+        id: threadId,
+        projectId,
+        title: id,
+        providerInstanceId: codex,
+        modelSelection: { instanceId: codex, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: {
+          rootThreadId: threadId,
+          parentThreadId: null,
+          relationshipToParent: null,
+          ...(opts.sideChat ? { sideChat: true } : {}),
+        },
+        forkedFrom: null,
+        createdBy: "user",
+        creationSource: "web",
+        latestRunId: RunId.make(`${id}-run`),
+        activeRunId: status === "running" ? RunId.make(`${id}-run`) : null,
+        status,
+        pendingRuntimeRequest: null,
+        latestVisibleMessage: null,
+        latestUserMessageAt: now,
+        hasActionableProposedPlan: false,
+        itemCount: 1,
+        visibleItemCount: 1,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: opts.archived ? now : null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: now,
+        deletedAt: opts.deleted ? now : null,
+      });
+    };
+
+    const shells = [
+      makeShell("running-root"),
+      makeShell("running-side-chat", { sideChat: true }),
+      makeShell("archived-running", { archived: true }),
+      makeShell("deleted-running", { deleted: true }),
+      makeShell("done-root", { status: "completed" }),
+    ];
+
+    expect(shells.filter(isMapAgentShell).map((shell) => shell.id)).toEqual([
+      ThreadId.make("running-root"),
+      ThreadId.make("done-root"),
+    ]);
+    const mapInputs = shells.flatMap((shell) => agentThreadInput(shell, "Codex") ?? []);
+    expect(mapInputs.map((entry) => entry.threadId)).toEqual(["running-root", "done-root"]);
+    expect(countRunningMapAgents(shells)).toBe(
+      mapInputs.filter((entry) => entry.status === "running").length,
+    );
+    expect(countRunningMapAgents(shells)).toBe(1);
   });
 });
 

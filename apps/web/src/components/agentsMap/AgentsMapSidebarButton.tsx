@@ -6,7 +6,7 @@ import { useQuietThreadShells } from "~/state/entities";
 import { useNavigateToMainApp } from "../sidebar/mainAppLocation";
 import { SidebarMenuButton } from "../ui/sidebar";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { agentStatusOf } from "./agentsMap.logic";
+import { countRunningMapAgents } from "./agentsMap.logic";
 
 /** Opens the agents map from the sidebar's search row; a green dot says agents are at work. */
 export function AgentsMapSidebarButtonView({ running }: { readonly running: number }) {
@@ -51,8 +51,6 @@ export function AgentsMapSidebarButtonView({ running }: { readonly running: numb
 }
 
 export function AgentsMapSidebarButton() {
-  const running = useQuietThreadShells().filter(
-    (shell) => shell.archivedAt === null && agentStatusOf(shell) === "running",
-  ).length;
+  const running = countRunningMapAgents(useQuietThreadShells());
   return <AgentsMapSidebarButtonView running={running} />;
 }

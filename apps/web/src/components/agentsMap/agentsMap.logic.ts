@@ -95,12 +95,28 @@ export function agentStatusOf(
   return "done";
 }
 
+/** Whether a thread shell belongs on the agents map (excludes archived, deleted, and side chats). */
+export function isMapAgentShell(
+  shell: Pick<EnvironmentThreadShell, "archivedAt" | "deletedAt" | "lineage">,
+): boolean {
+  return shell.archivedAt === null && shell.deletedAt === null && shell.lineage.sideChat !== true;
+}
+
+/** Count of map-eligible threads currently running; shared by the sidebar indicator and map. */
+export function countRunningMapAgents(shells: ReadonlyArray<EnvironmentThreadShell>): number {
+  let running = 0;
+  for (const shell of shells) {
+    if (isMapAgentShell(shell) && agentStatusOf(shell) === "running") running += 1;
+  }
+  return running;
+}
+
 /** The map's view of a shell; side chats are conversations, not agents, so they stay out. */
 export function agentThreadInput(
   shell: EnvironmentThreadShell,
   model: string,
 ): AgentThreadInput | null {
-  if (shell.archivedAt !== null || shell.deletedAt !== null || shell.lineage.sideChat === true) {
+  if (!isMapAgentShell(shell)) {
     return null;
   }
   const { lineage } = shell;
