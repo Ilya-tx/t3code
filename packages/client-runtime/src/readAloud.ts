@@ -337,6 +337,12 @@ export function createEnvironmentReadAloud(options: {
   };
 }
 
+/** Where in the speech the first character at or after markdown offset `from` sits. */
+function spokenExactStart(speech: ReadAloudSpeech, from: number) {
+  const at = speech.sources.findIndex((source) => source >= from);
+  return at === -1 ? undefined : at;
+}
+
 /** Where in the speech the word at or after markdown offset `from` starts. */
 function spokenWordStart(speech: ReadAloudSpeech, from: number) {
   const at = speech.sources.findIndex((source) => source >= from);
@@ -361,6 +367,12 @@ export type ReadAloudPart = {
    * heard: words are followed in it, and offsets to read from are offsets in it.
    */
   readonly shown?: string;
+  /** `from` is already an exact sentence start (e.g. live streaming), so do not scan back to spaces. */
+  readonly exactFrom?: boolean;
+  /** Hard cap on expanded spoken characters handed to the speech backend for this part. */
+  readonly maxChars?: number;
+  /** Reports how many expanded spoken characters were queued for this part. */
+  readonly onSpokenChars?: (count: number) => void;
 };
 
 /** A rewrite's reply as shown, and which of its words each word of the rewrite is. */
@@ -378,12 +390,15 @@ function spokenPlace(
   rewrite: ReadAloudRewrite | null,
   from: number | undefined,
   fromWord: boolean,
+  exactFrom = false,
 ) {
   if (from === undefined) return 0;
   const within = rewrite?.speech ?? speech;
-  const at = fromWord
-    ? spokenWordStart(within, from)
-    : readAloudBlockFrom(within, from)?.spokenStart;
+  const at = exactFrom
+    ? spokenExactStart(within, from)
+    : fromWord
+      ? spokenWordStart(within, from)
+      : readAloudBlockFrom(within, from)?.spokenStart;
   return rewrite && at !== undefined ? rewrite.map.rewriteAt(at) : at;
 }
 
@@ -549,7 +564,7 @@ export function createReadAloudController(
       speech: shownSpeech,
       map: readAloudRewriteMap(speech, shownSpeech),
     };
-    const offset = spokenPlace(speech, rewrite, from, fromWord);
+    const offset = spokenPlace(speech, rewrite, from, fromWord, part?.exactFrom === true);
     // Nothing is read after `from`, such as in a skipped closing code block: keep reading.
     if (offset === undefined) return;
     const end = part?.until === undefined ? speech.text.length : spokenEnd(speech, part.until);
@@ -561,15 +576,24 @@ export function createReadAloudController(
     // Environments make speech picked up mid-sentence from the sentence's start, for context.
     // Platform engines cannot start partway into their audio, so they start at the word.
     const leadIn =
-      fromWord && settings.provider !== "system"
+      fromWord && !part?.exactFrom && settings.provider !== "system"
         ? readAloudSentenceStart(speech.text, offset)
         : offset;
+    let slice = speech.text.slice(leadIn, Math.max(leadIn, end));
+    if (part?.maxChars !== undefined && slice.length > part.maxChars) {
+      const limit = Math.max(0, part.maxChars);
+      const head = slice.slice(0, limit);
+      const sentence = [...head.matchAll(/[.!?؟۔](?:\s|$)|[。！？]["'”’）」』]?|\n/gu)].at(-1);
+      const cut = sentence ? sentence.index + sentence[0].length : head.lastIndexOf(" ");
+      slice = (cut > 0 ? head.slice(0, cut) : head).trim();
+    }
     // Platform speech engines cap utterance length; environments stream a whole reply.
     const chunks = splitReadAloudSpans(
-      speech.text.slice(leadIn, Math.max(leadIn, end)),
+      slice,
       settings.provider === "system" ? undefined : SPEECH_SYNTHESIS_MAX_TEXT,
     ).map((chunk) => ({ ...chunk, start: leadIn + chunk.start }));
     if (!chunks.length) return;
+    part?.onSpokenChars?.(chunks.reduce((sum, chunk) => sum + chunk.text.length, 0));
     paused = startPaused;
     const owner = new AbortController();
     active = owner;

@@ -7,6 +7,7 @@ import {
   type RunId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import { READ_ALOUD_MAX_REPLY_CHARS } from "@t3tools/shared/readAloud";
 import { Atom } from "effect/reactivity";
 import { getMessages, msg } from "gt-react";
 
@@ -119,6 +120,8 @@ let reading: Reading | null = null;
 let readingStarted = false;
 // Messages the person played themselves since live voice queued them; they are not read again.
 let heard = new Set<string>();
+// Expanded spoken characters already sent to the backend for each message id, enforcing the cap.
+let spokenCharsByMessage = new Map<string, number>();
 // Moves on whenever live voice is silenced, so a reading that ends afterwards hands nothing on.
 let turn = 0;
 // Set while live voice stops the player itself, which is no Stop from the person.
@@ -326,6 +329,9 @@ async function play() {
         getClientSettings().readAloudCleanupEnabled && !settings.skipCodeBlocks
           ? { ...settings, skipCodeBlocks: true }
           : settings;
+      const usedChars = spokenCharsByMessage.get(next.id) ?? 0;
+      const maxChars = Math.max(0, READ_ALOUD_MAX_REPLY_CHARS - usedChars);
+      if (maxChars === 0) return;
       await readAloudController.start(
         next.id,
         next.markdown,
@@ -333,7 +339,15 @@ async function play() {
         next.from > 0 ? next.from : undefined,
         next.from > 0,
         false,
-        { until: next.until, ...(next.shown === undefined ? {} : { shown: next.shown }) },
+        {
+          until: next.until,
+          ...(next.from > 0 ? { exactFrom: true } : {}),
+          maxChars,
+          onSpokenChars: (count) => {
+            spokenCharsByMessage.set(next.id, (spokenCharsByMessage.get(next.id) ?? 0) + count);
+          },
+          ...(next.shown === undefined ? {} : { shown: next.shown }),
+        },
       );
     } finally {
       readingStarted = false;
@@ -403,6 +417,7 @@ function release() {
   watch?.unsubscribe?.();
   watch = null;
   heard = new Set();
+  spokenCharsByMessage = new Map();
   silence();
 }
 
