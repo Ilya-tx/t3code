@@ -217,6 +217,8 @@ export function ReadAloudSection() {
   );
   const keyProvider = catalogState.key === catalogKey ? catalog.apiKeyProvider : null;
   const keySaved = keyProvider ? catalogState.keys?.[keyProvider] : undefined;
+  const keyRemovable =
+    keyProvider === "elevenlabs" ? (catalogState.keys?.elevenlabsKey?.saved ?? keySaved) : keySaved;
   const keyWarning =
     keyProvider && keySaved === false
       ? canManage
@@ -462,7 +464,7 @@ export function ReadAloudSection() {
                 );
               }}
             />
-            {keySaved && keyProvider && (
+            {keyRemovable && keyProvider && (
               <Button
                 label={gt`Remove shared API key`}
                 size="compact"

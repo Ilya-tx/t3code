@@ -196,7 +196,10 @@ export function CloudVoiceConfiguration({
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
+  const presenceValue = AsyncResult.isSuccess(presence) ? presence.value : undefined;
+  const saved = presenceValue?.[provider];
+  const removable =
+    provider === "elevenlabs" ? (presenceValue?.elevenlabsKey?.saved ?? saved) : saved;
   const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
   const sources =
     canUseReferences &&
@@ -446,7 +449,7 @@ export function CloudVoiceConfiguration({
           </p>
         )}
         <DialogFooter>
-          {connected && canManage && saved && (active || routed) && !remove && (
+          {connected && canManage && removable && (active || routed) && !remove && (
             <div className="sm:mr-auto">
               <Button
                 type="button"

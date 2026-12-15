@@ -228,7 +228,8 @@ const feed = createSpeakableFeed({
     waiting.push({ ...utterance, id });
     void play();
   },
-  skipCodeBlocks: () => getClientSettings().readAloud.skipCodeBlocks,
+  skipCodeBlocks: () =>
+    getClientSettings().readAloudCleanupEnabled || getClientSettings().readAloud.skipCodeBlocks,
   onBusyChange: refresh,
 });
 
@@ -266,6 +267,7 @@ function adoptMachineVoice() {
     if (prepared === null) return false;
     const keys = await runEnvironmentSpeech(getCloudSpeechKeys(prepared)).catch(() => null);
     if (!keys?.elevenlabs) return false;
+    if (!getClientSettings().readAloudEnabled) return false;
     const current = getClientSettings().readAloud;
     // Someone picked a provider meanwhile.
     if (current.provider !== "off") return true;
@@ -320,10 +322,14 @@ async function play() {
     if (settings === null) return reportProblem(await chooseProvider());
     readingStarted = true;
     try {
+      const effectiveSettings =
+        getClientSettings().readAloudCleanupEnabled && !settings.skipCodeBlocks
+          ? { ...settings, skipCodeBlocks: true }
+          : settings;
       await readAloudController.start(
         next.id,
         next.markdown,
-        settings,
+        effectiveSettings,
         next.from > 0 ? next.from : undefined,
         next.from > 0,
         false,

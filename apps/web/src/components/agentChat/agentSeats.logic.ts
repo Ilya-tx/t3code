@@ -84,18 +84,54 @@ export const frontDoorOf = (threads: ReadonlyArray<SeatThread>): SeatThread | nu
     .filter((thread) => thread.frontDoor)
     .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0] ?? null;
 
+let moveFrontDoorTail: Promise<void> = Promise.resolve();
+let moveFrontDoorInFlight = 0;
+let moveFrontDoorLastMarked: unknown = null;
+let hasMoveFrontDoorLastMarked = false;
+
 /**
- * Unmarks every marked thread, then marks `next`, so two are never marked at once. `mark` gives
- * its failure, or null; the first one ends the move and is returned.
+ * Unmarks every marked thread, then marks `next`, so two are never marked at once. Concurrent
+ * calls are serialized so simultaneous moves from one snapshot cannot leave two front doors.
+ * `mark` gives its failure, or null; the first one ends the move and is returned.
  */
-export async function moveFrontDoor<Thread, Failure>(
+export function moveFrontDoor<Thread, Failure>(
   marked: ReadonlyArray<Thread>,
   next: Thread | null,
   mark: (thread: Thread, tagged: boolean) => Promise<Failure | null>,
 ): Promise<Failure | null> {
-  const failures = await Promise.all(marked.map((thread) => mark(thread, false)));
-  const failed = failures.find((failure) => failure !== null) ?? null;
-  return failed !== null || next === null ? failed : mark(next, true);
+  moveFrontDoorInFlight += 1;
+  const run = async (): Promise<Failure | null> => {
+    try {
+      const toUnmark: Thread[] = [...marked];
+      if (hasMoveFrontDoorLastMarked && !toUnmark.includes(moveFrontDoorLastMarked as Thread)) {
+        toUnmark.push(moveFrontDoorLastMarked as Thread);
+      }
+      const failures = await Promise.all(toUnmark.map((thread) => mark(thread, false)));
+      const failed = failures.find((failure) => failure !== null) ?? null;
+      if (failed !== null) return failed;
+      hasMoveFrontDoorLastMarked = false;
+      moveFrontDoorLastMarked = null;
+      if (next === null) return null;
+      const markedNext = await mark(next, true);
+      if (markedNext === null) {
+        moveFrontDoorLastMarked = next;
+        hasMoveFrontDoorLastMarked = true;
+      }
+      return markedNext;
+    } finally {
+      moveFrontDoorInFlight -= 1;
+      if (moveFrontDoorInFlight === 0) {
+        hasMoveFrontDoorLastMarked = false;
+        moveFrontDoorLastMarked = null;
+      }
+    }
+  };
+  const result = moveFrontDoorTail.then(run, run);
+  moveFrontDoorTail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }
 
 /** One repository open on two machines is one job; two folders that share a name are two. */
