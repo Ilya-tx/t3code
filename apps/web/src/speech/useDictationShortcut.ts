@@ -5,6 +5,7 @@ import { useEffect, useRef, type RefObject } from "react";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { useClientSettings } from "../hooks/useSettings";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
+import { isElementOfAnyWindow } from "../lib/ownerWindow";
 import { getTerminalFocusOwner } from "../lib/terminalFocus";
 
 const HOLD_THRESHOLD_MS = 300;
@@ -42,13 +43,17 @@ type ShortcutInput = {
   ownsFocus?: () => boolean;
   /** Receives handlers that replay keys an outside editor relayed, as if typed here. */
   subscribeKeys?: (handlers: DictationKeyHandlers) => () => void;
+  /** The window hosting this editor (main window or a thread pop-out). */
+  ownerWindow?: Window;
 };
 
-// Several editors can bind the chord; the busy one, then the focused one, then the untargeted one wins.
+// Several editors can bind the chord; within one window, the busy one, then the focused one, then the untargeted one wins.
 const shortcutTargets = new Map<symbol, () => ShortcutInput>();
 
-function ownsShortcut(id: symbol) {
-  const entries = [...shortcutTargets];
+const targetWindow = (input: ShortcutInput) => input.ownerWindow ?? window;
+
+function ownsShortcut(id: symbol, eventWindow: Window) {
+  const entries = [...shortcutTargets].filter(([, read]) => targetWindow(read()) === eventWindow);
   const busy = entries.find(([, read]) => {
     const phase = read().speech.state.phase;
     return phase !== "idle" && phase !== "error";
@@ -56,7 +61,9 @@ function ownsShortcut(id: symbol) {
   if (busy) return busy[0] === id;
   const focused =
     entries.find(([, read]) => read().ownsFocus?.()) ??
-    entries.find(([, read]) => read().targetRef?.current?.contains(document.activeElement));
+    entries.find(([, read]) =>
+      read().targetRef?.current?.contains(eventWindow.document.activeElement),
+    );
   if (focused) return focused[0] === id;
   return entries.find(([, read]) => !read().targetRef && !read().ownsFocus)?.[0] === id;
 }
@@ -70,21 +77,22 @@ const relayedFrom = new WeakMap<Event, symbol>();
 // Escape inside another shown dictation editor, or the dialog hosting it, belongs to that editor;
 // Escape inside any other dialog belongs to that dialog, so it closes before dictation cancels.
 // The editor itself is checked before dialogs, since one dialog can host several editors.
-function inOtherShortcutTarget(id: symbol, event: Event) {
+function inOtherShortcutTarget(id: symbol, event: Event, eventWindow: Window) {
   const source = relayedFrom.get(event);
   if (source) return source !== id;
   const target = event.target;
-  if (!(target instanceof Node)) return false;
+  if (!target || typeof target !== "object" || !("nodeType" in target)) return false;
+  const node = target as Node;
   const own = shortcutTargets.get(id)?.().targetRef?.current;
   const others = [...shortcutTargets]
-    .filter(([other]) => other !== id)
+    .filter(([other, read]) => other !== id && targetWindow(read()) === eventWindow)
     .map(([, read]) => read().targetRef?.current)
     .filter((field): field is HTMLElement => !!field?.getClientRects().length);
   for (const scope of [(field?: HTMLElement | null) => field, targetScope]) {
-    if (scope(own)?.contains(target)) return false;
-    if (others.some((field) => scope(field)?.contains(target))) return true;
+    if (scope(own)?.contains(node)) return false;
+    if (others.some((field) => scope(field)?.contains(node))) return true;
   }
-  const dialog = (target instanceof Element ? target : target.parentElement)?.closest(
+  const dialog = (isElementOfAnyWindow(target) ? target : node.parentElement)?.closest(
     '[role="dialog"]',
   );
   return !!dialog && !dialog.contains(own ?? null);
@@ -92,6 +100,7 @@ function inOtherShortcutTarget(id: symbol, event: Event) {
 
 type HoldPress = {
   generation: number;
+  ownerWindow: Window;
   code: string;
   modifiers: string[];
   startedAt: number;
@@ -120,9 +129,11 @@ function releaseHold(event: KeyboardEvent | null) {
 const releaseHoldOnBlur = () => releaseHold(null);
 
 function endHold() {
+  const press = held;
   held = null;
-  window.removeEventListener("keyup", releaseHold, true);
-  window.removeEventListener("blur", releaseHoldOnBlur);
+  if (!press) return;
+  press.ownerWindow.removeEventListener("keyup", releaseHold, true);
+  press.ownerWindow.removeEventListener("blur", releaseHoldOnBlur);
 }
 
 // Outside the hook on purpose: the React Compiler inlines a local copy of `held` in the
@@ -137,13 +148,14 @@ function cancelHold() {
 function beginHold(press: HoldPress) {
   endHold();
   held = press;
-  window.addEventListener("keyup", releaseHold, true);
-  window.addEventListener("blur", releaseHoldOnBlur);
+  press.ownerWindow.addEventListener("keyup", releaseHold, true);
+  press.ownerWindow.addEventListener("blur", releaseHoldOnBlur);
 }
 
 export function useDictationShortcut(input: ShortcutInput) {
   const id = useRef(Symbol("dictation-target"));
   const subscribeKeys = input.subscribeKeys;
+  const ownerWindow = input.ownerWindow;
   const mode = useClientSettings((settings) => settings.voiceShortcutMode);
   const current = useRef(input);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed actions to the window keyboard listener and shortcut registry
@@ -154,27 +166,29 @@ export function useDictationShortcut(input: ShortcutInput) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const hostWindow = ownerWindow ?? window;
     shortcutTargets.set(id.current, () => current.current);
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!ownsShortcut(id.current)) return;
+      if (!ownsShortcut(id.current, hostWindow)) return;
       if (event.isComposing || event.keyCode === 229) return;
       const { speech } = current.current;
       if (
         event.defaultPrevented ||
         isCommandPaletteOpen() ||
-        (event.target instanceof Element && event.target.closest("[data-keybinding-capture]"))
+        (isElementOfAnyWindow(event.target) && event.target.closest("[data-keybinding-capture]"))
       )
         return;
       if (
         event.key === "Escape" &&
-        (held !== null || (speech.state.phase !== "idle" && speech.state.phase !== "error")) &&
-        !inOtherShortcutTarget(id.current, event)
+        ((held !== null && held.ownerWindow === hostWindow) ||
+          (speech.state.phase !== "idle" && speech.state.phase !== "error")) &&
+        !inOtherShortcutTarget(id.current, event, hostWindow)
       ) {
         event.preventDefault();
         event.stopImmediatePropagation();
         speech.cancel();
-        cancelHold();
+        if (held !== null && held.ownerWindow === hostWindow) cancelHold();
         return;
       }
       const { keybindings, terminalOpen, modelPickerOpen, disabled } = current.current;
@@ -205,6 +219,7 @@ export function useDictationShortcut(input: ShortcutInput) {
       }
       beginHold({
         generation: holdGeneration,
+        ownerWindow: hostWindow,
         code: event.code || event.key,
         modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
         startedAt: performance.now(),
@@ -215,20 +230,20 @@ export function useDictationShortcut(input: ShortcutInput) {
     };
     const relay = (event: KeyboardEvent) => {
       relayedFrom.set(event, id.current);
-      window.dispatchEvent(event);
+      hostWindow.dispatchEvent(event);
     };
     const unsubscribe = subscribeKeys?.({
       keydown: relay,
       keyup: relay,
       blur: releaseHoldOnBlur,
     });
-    window.addEventListener("keydown", onKeyDown, true);
+    hostWindow.addEventListener("keydown", onKeyDown, true);
     return () => {
       shortcutTargets.delete(id.current);
       unsubscribe?.();
-      window.removeEventListener("keydown", onKeyDown, true);
+      hostWindow.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [mode, subscribeKeys]);
+  }, [mode, subscribeKeys, ownerWindow]);
 
   return shortcutLabelForCommand(input.keybindings, "composer.dictation", {
     context: { terminalFocus: false, terminalOpen: input.terminalOpen },

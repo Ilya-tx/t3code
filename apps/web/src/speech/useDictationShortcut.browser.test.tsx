@@ -13,10 +13,12 @@ function Probe({
   speech,
   targetRef,
   subscribeKeys,
+  ownerWindow,
 }: {
   speech: ShortcutInput["speech"];
   targetRef?: RefObject<HTMLElement | null>;
   subscribeKeys?: ShortcutInput["subscribeKeys"];
+  ownerWindow?: Window;
 }) {
   useDictationShortcut({
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
@@ -26,6 +28,7 @@ function Probe({
     modelPickerOpen: false,
     ...(targetRef ? { targetRef } : {}),
     ...(subscribeKeys ? { subscribeKeys, ownsFocus: () => true } : {}),
+    ...(ownerWindow ? { ownerWindow } : {}),
   });
   return null;
 }
@@ -172,4 +175,35 @@ it("cancels the recording on Escape outside other shown dictation editors", asyn
     control.dispatchEvent(escape());
   }
   expect(speech.cancel).toHaveBeenCalledTimes(2);
+});
+
+it("scopes Escape cancellation to the recording editor's own window", async () => {
+  const mainSpeech = actions(true);
+  const popoutSpeech = recording();
+  const iframe = document.createElement("iframe");
+  document.body.append(iframe);
+  using _iframe = { [Symbol.dispose]: () => iframe.remove() };
+  const popoutWindow = iframe.contentWindow as Window & typeof globalThis;
+
+  await using _screen = await render(
+    <>
+      <Probe speech={mainSpeech} ownerWindow={window} />
+      <Probe speech={popoutSpeech} ownerWindow={popoutWindow} />
+    </>,
+  );
+
+  // Escape in main window must not cancel the pop-out's recording.
+  window.dispatchEvent(escape());
+  expect(popoutSpeech.cancel).not.toHaveBeenCalled();
+
+  // Escape in pop-out cancels the pop-out's recording.
+  popoutWindow.dispatchEvent(
+    new popoutWindow.KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  expect(popoutSpeech.cancel).toHaveBeenCalledOnce();
 });

@@ -832,3 +832,165 @@ it("scopes hands-free listening and Escape to the foreground window across two w
   expect(popoutSpeech.cancelled).toContain("thread-b");
   expect(getClientSettings().readAloudEnabled).toBe(false);
 });
+
+it("does not let main-window Escape cancel pop-out dictation when composer shortcuts are mounted", async () => {
+  setup();
+  const mainSpeech = fakeSpeech();
+  const popoutSpeech = fakeSpeech();
+  using _timers = fakeTimers();
+
+  const iframe = document.createElement("iframe");
+  document.body.append(iframe);
+  using _iframe = { [Symbol.dispose]: () => iframe.remove() };
+  const popoutWindow = iframe.contentWindow as Window & typeof globalThis;
+
+  function TwoComposers() {
+    const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
+    const mainLive = useSyncExternalStore(mainSpeech.subscribe, () => mainSpeech.snapshot);
+    const popoutLive = useSyncExternalStore(popoutSpeech.subscribe, () => popoutSpeech.snapshot);
+    const toState = (live: typeof mainLive): VoiceInputState => ({
+      phase: live.phase,
+      error: null,
+      errorAction: null,
+      ...(live.errorCode ? { errorCode: live.errorCode } : {}),
+    });
+    const mainState = toState(mainLive);
+    const popoutState = toState(popoutLive);
+    const main = useHandsFreeConversation({
+      liveVoiceOn,
+      allowed: true,
+      ownerKey: "thread-a",
+      armKey: "thread-a",
+      armIsDraft: false,
+      threadRunning: false,
+      sendBusy: false,
+      draftHasText: false,
+      questionPending: false,
+      silenceMs: 1_400,
+      ownerWindow: window,
+      speech: {
+        ready: true,
+        state: mainState,
+        level: mainLive.level,
+        start: mainSpeech.start,
+        cancelOwner: mainSpeech.cancelOwner,
+      },
+      submitTurn: mainSpeech.submitTurn,
+    });
+    const popout = useHandsFreeConversation({
+      liveVoiceOn,
+      allowed: true,
+      ownerKey: "thread-b",
+      armKey: "thread-b",
+      armIsDraft: false,
+      threadRunning: false,
+      sendBusy: false,
+      draftHasText: false,
+      questionPending: false,
+      silenceMs: 1_400,
+      ownerWindow: popoutWindow,
+      speech: {
+        ready: true,
+        state: popoutState,
+        level: popoutLive.level,
+        start: popoutSpeech.start,
+        cancelOwner: popoutSpeech.cancelOwner,
+      },
+      submitTurn: popoutSpeech.submitTurn,
+    });
+    useDictationShortcut({
+      keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+      ownerWindow: window,
+      speech: {
+        available: true,
+        state: mainState,
+        start: mainSpeech.start,
+        stop: async () => {},
+        bindRecording: () => ({
+          stop: async () => {},
+          cancel: () => {
+            main.cancelledByPerson();
+            mainSpeech.cancelOwner("thread-a");
+          },
+        }),
+        cancel: () => {
+          main.cancelledByPerson();
+          mainSpeech.cancelOwner("thread-a");
+        },
+      },
+      disabled: false,
+      terminalOpen: false,
+      modelPickerOpen: false,
+    });
+    useDictationShortcut({
+      keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
+      ownerWindow: popoutWindow,
+      speech: {
+        available: true,
+        state: popoutState,
+        start: popoutSpeech.start,
+        stop: async () => {},
+        bindRecording: () => ({
+          stop: async () => {},
+          cancel: () => {
+            popout.cancelledByPerson();
+            popoutSpeech.cancelOwner("thread-b");
+          },
+        }),
+        cancel: () => {
+          popout.cancelledByPerson();
+          popoutSpeech.cancelOwner("thread-b");
+        },
+      },
+      disabled: false,
+      terminalOpen: false,
+      modelPickerOpen: false,
+    });
+    return (
+      <>
+        <button type="button" onClick={popout.begin}>
+          Start popout
+        </button>
+        <span data-testid="popout-phase">{popout.phase}</span>
+      </>
+    );
+  }
+
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <TwoComposers />
+    </AppAtomRegistryProvider>,
+  );
+  await act(() => {
+    popoutWindow.dispatchEvent(new popoutWindow.Event("focus"));
+  });
+  await screen.getByRole("button", { name: "Start popout" }).click();
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("listening");
+  expect(popoutSpeech.snapshot.phase).toBe("recording");
+
+  // Main-window Escape must NOT cancel the pop-out's dictation or turn live voice off.
+  await act(() => {
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("listening");
+  expect(popoutSpeech.snapshot.phase).toBe("recording");
+  expect(popoutSpeech.cancelled).toEqual([]);
+  expect(getClientSettings().readAloudEnabled).toBe(true);
+
+  // Escape inside the pop-out DOES cancel its dictation and ends live voice.
+  await act(() => {
+    popoutWindow.dispatchEvent(
+      new popoutWindow.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("off");
+  expect(popoutSpeech.snapshot.phase).toBe("idle");
+  expect(popoutSpeech.cancelled).toContain("thread-b");
+  expect(getClientSettings().readAloudEnabled).toBe(false);
+});
