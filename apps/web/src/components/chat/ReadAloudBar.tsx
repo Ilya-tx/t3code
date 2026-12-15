@@ -4,6 +4,7 @@ import { useGT } from "gt-react";
 import { ArrowDownIcon, ArrowUpIcon, PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
+import { silenceReadAloud } from "../../readAloud/readAloud";
 import { readAloudController } from "../../speech/readAloud";
 import {
   readAloudAway,
@@ -106,7 +107,7 @@ export function ReadAloudBar() {
                 </SelectPopup>
               </Select>
             </div>
-            <BarButton label={gt`Stop reading`} onClick={() => readAloudController.stop()}>
+            <BarButton label={gt`Stop reading`} onClick={() => silenceReadAloud()}>
               <SquareIcon className="fill-current" />
             </BarButton>
           </ComposerBanner.Actions>

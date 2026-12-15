@@ -12,6 +12,7 @@ import { getMessages, msg } from "gt-react";
 import { toastManager } from "../components/ui/toast";
 import { getClientSettings, updateClientSettings } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { readAloudController } from "../speech/readAloud";
 import { runEnvironmentSpeech } from "../speech/runEnvironmentSpeech";
 import { readPrimaryEnvironmentId } from "../state/environments";
 import { readPreparedConnection } from "../state/session";
@@ -56,8 +57,22 @@ export const handsFreeArmedOwnerAtom = Atom.make<string | null>(null).pipe(
 );
 
 let audible = false;
+const isManualReadAloudActive = () => {
+  const status = readAloudController.getSnapshot().status;
+  return status === "loading" || status === "playing";
+};
 const refreshActive = () =>
-  appAtomRegistry.set(readAloudActiveAtom, audible || feed.busy() || queue.busy());
+  appAtomRegistry.set(
+    readAloudActiveAtom,
+    audible || feed.busy() || queue.busy() || isManualReadAloudActive(),
+  );
+
+function silenceLiveOnly() {
+  watch?.tracker.silence();
+  feed.stop();
+  queue.stop();
+  refreshActive();
+}
 
 interface Watch {
   readonly key: string;
@@ -117,8 +132,17 @@ const feed = createSpeakableFeed({
         { signal },
       );
     }),
-  speak: (sentences) => queue.enqueue(sentences),
+  speak: (sentences) => {
+    if (sentences.length > 0) readAloudController.stop();
+    queue.enqueue(sentences);
+  },
   onBusyChange: refreshActive,
+});
+
+// One playback owner: manual read-aloud silences live speech and holds hands-free's microphone gate.
+readAloudController.subscribe(() => {
+  if (isManualReadAloudActive()) silenceLiveOnly();
+  else refreshActive();
 });
 
 function reportProblem(error: unknown) {
@@ -192,6 +216,7 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
           feed.stop();
           queue.stop();
         }
+        if (step.speak.length > 0) readAloudController.stop();
         feed.push(step.speak);
       },
       { immediate: true },
@@ -207,10 +232,13 @@ export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread:
 
 /** The user sent a message or interrupted the reply: stop talking about it. */
 export function silenceReadAloud() {
-  if (watch === null) return;
-  watch.tracker.silence();
-  feed.stop();
-  queue.stop();
+  readAloudController.stop();
+  if (watch !== null) {
+    watch.tracker.silence();
+    feed.stop();
+    queue.stop();
+  }
+  refreshActive();
   // Some browsers only allow sound after a gesture, such as this one.
   player.unlock();
 }

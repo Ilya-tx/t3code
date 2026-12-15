@@ -1,4 +1,9 @@
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_READ_ALOUD_SETTINGS,
+  EnvironmentId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -70,8 +75,10 @@ import { createAudioPlayer } from "../../readAloud/audioPlayer";
 import {
   handsFreeArmedOwnerAtom,
   readAloudActiveAtom,
+  readAloudSpeakingAtom,
   silenceReadAloud,
 } from "../../readAloud/readAloud";
+import { readAloudController } from "../../speech/readAloud";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { toastManager } from "../ui/toast";
 import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
@@ -90,7 +97,7 @@ const toggle = (threadId: string, isServerThread = true) => (
   </AppAtomRegistryProvider>
 );
 
-function receive(threadId: string, text: string, streaming = true) {
+function receive(threadId: string, text: string, streaming = true, id = `${threadId}-reply`) {
   appAtomRegistry.set(threadAtom(threadId), {
     status: "live",
     data: Option.some({
@@ -99,7 +106,7 @@ function receive(threadId: string, text: string, streaming = true) {
         {
           visibility: "local",
           item: {
-            id: `${threadId}-reply`,
+            id,
             type: "assistant_message",
             threadId,
             runId: "run",
@@ -281,4 +288,45 @@ it("still plays a clip scheduled right after a stop", async () => {
   player.stop();
   const next = await player.play(silentWave(0.1), signal);
   await next.ended;
+});
+
+it("keeps live and manual read-aloud mutually exclusive under one playback owner", async () => {
+  reset();
+  fake.seconds = 2;
+  emptyThread("mutex");
+  const speak = vi.spyOn(window.speechSynthesis, "speak").mockImplementation(() => {});
+  const resume = vi.spyOn(window.speechSynthesis, "resume").mockImplementation(() => {});
+  const cancel = vi.spyOn(window.speechSynthesis, "cancel").mockImplementation(() => {});
+  const getVoices = vi.spyOn(window.speechSynthesis, "getVoices").mockReturnValue([]);
+  using _speech = {
+    [Symbol.dispose]() {
+      readAloudController.stop();
+      speak.mockRestore();
+      resume.mockRestore();
+      cancel.mockRestore();
+      getVoices.mockRestore();
+    },
+  };
+  await using screen = await render(toggle("mutex"));
+  await screen.getByRole("button", { name: LABEL }).click();
+
+  // Live playback starts on an incoming reply.
+  receive("mutex", "Live reply speaking now. ");
+  await expect.poll(() => appAtomRegistry.get(readAloudSpeakingAtom)).toBe(true);
+
+  // Starting manual read-aloud silences live playback immediately so both never overlap.
+  const manualSettings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
+  const manualReading = readAloudController.toggle("msg-mutex", "Manual reply.", manualSettings);
+  await vi.waitFor(() => expect(readAloudController.getSnapshot().status).toBe("playing"));
+  await expect.poll(() => appAtomRegistry.get(readAloudSpeakingAtom)).toBe(false);
+  expect(appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
+
+  // A fresh live reply stops manual read-aloud before speaking.
+  receive("mutex", "Fresh live reply takes over. ", true, "mutex-reply-2");
+  await vi.waitFor(() => expect(readAloudController.getSnapshot().status).toBe("idle"));
+  await manualReading;
+  await expect.poll(() => appAtomRegistry.get(readAloudSpeakingAtom)).toBe(true);
+
+  silenceReadAloud();
+  await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
 });

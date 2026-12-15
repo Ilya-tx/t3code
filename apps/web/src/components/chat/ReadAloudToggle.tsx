@@ -8,6 +8,7 @@ import { updateClientSettings, useClientSettings } from "../../hooks/useSettings
 import {
   readAloudProblemAtom,
   readAloudSpeakingAtom,
+  silenceReadAloud,
   startReadAloud,
   watchReadAloudThread,
 } from "../../readAloud/readAloud";
@@ -63,8 +64,10 @@ export function ReadAloudToggle({
           // Like the microphone, a press leaves the caret in the editor.
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
-            if (enabled) void updateClientSettings({ readAloudEnabled: false });
-            else {
+            if (enabled) {
+              silenceReadAloud();
+              void updateClientSettings({ readAloudEnabled: false });
+            } else {
               void startReadAloud(environmentId);
               onTurnOn?.();
             }

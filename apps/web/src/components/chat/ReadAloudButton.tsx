@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { Volume2Icon } from "lucide-react";
 import { useClientSettings } from "../../hooks/useSettings";
+import { silenceReadAloud } from "../../readAloud/readAloud";
 import { readAloudButtonAction } from "@t3tools/client-runtime/read-aloud";
 import { readAloudController, warmReadAloud } from "../../speech/readAloud";
 import { Button } from "../ui/button";
@@ -45,6 +46,10 @@ export function ReadAloudButton({ id, text }: { id: string; text: string }) {
             aria-label={label}
             aria-pressed={reading}
             onClick={async () => {
+              if (action === "stop" || action === "cancel") {
+                silenceReadAloud();
+                return;
+              }
               await readAloudController.toggle(id, text, settings);
               toastReadAloudError(id, gt`Could not read aloud`);
             }}
