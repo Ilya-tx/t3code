@@ -1,6 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
+  MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -62,44 +64,94 @@ describe("ThreadStopHooks", () => {
     }).pipe(Effect.scoped, Effect.provide(ThreadStopHooks.layer)),
   );
 
-  it.effect("Orchestrator signals ThreadStopHooks on thread.stop once per command", () =>
-    Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const hooks = yield* ThreadStopHooks.ThreadStopHooks;
-      const threadId = ThreadId.make("thread:orchestrator-stop");
-      const stopped: Array<ThreadId> = [];
-      yield* hooks.register((id) => Effect.sync(() => void stopped.push(id)));
+  it.effect(
+    "Orchestrator signals ThreadStopHooks on thread.stop and departing handoff; run.interrupt and replay do not",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const hooks = yield* ThreadStopHooks.ThreadStopHooks;
+        const stopped: Array<ThreadId> = [];
+        yield* hooks.register((id) => Effect.sync(() => void stopped.push(id)));
 
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create:orchestrator-stop"),
-        threadId,
-        projectId: ProjectId.make("project:thread-stop-hooks"),
-        title: "stop hook test",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdBy: "user",
-        creationSource: "web",
-      });
+        const createThread = (threadId: ThreadId) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:thread-stop-hooks"),
+            title: "stop hook test",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
 
-      const stopCommand = {
-        type: "thread.stop" as const,
-        commandId: CommandId.make("stop:orchestrator-stop"),
-        threadId,
-      };
-      yield* orchestrator.dispatch(stopCommand);
-      assert.deepStrictEqual(stopped, [threadId]);
+        const threadId = ThreadId.make("thread:orchestrator-stop");
+        yield* createThread(threadId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("send:orchestrator-stop"),
+          threadId,
+          messageId: MessageId.make("message:orchestrator-stop"),
+          text: "first",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("interrupt:orchestrator-stop"),
+          threadId,
+          runId: run.id,
+        });
+        // A run interrupt (steer) must leave background watchdog commands alone.
+        assert.deepStrictEqual(stopped, []);
+        assert.isUndefined(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.lastStoppedAt,
+        );
 
-      // Replaying the same commandId must not fire stop hooks a second time.
-      yield* orchestrator.dispatch(stopCommand);
-      assert.deepStrictEqual(stopped, [threadId]);
+        const stopCommand = {
+          type: "thread.stop" as const,
+          commandId: CommandId.make("stop:orchestrator-stop"),
+          threadId,
+        };
+        yield* orchestrator.dispatch(stopCommand);
+        assert.deepStrictEqual(stopped, [threadId]);
 
-      const projection = yield* orchestrator.getThreadProjection(threadId);
-      assert.isDefined(projection.thread.lastStoppedAt);
-      assert.isNotNull(projection.thread.lastStoppedAt);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+        // Replaying the same commandId must not fire stop hooks a second time.
+        yield* orchestrator.dispatch(stopCommand);
+        assert.deepStrictEqual(stopped, [threadId]);
+
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.isDefined(projection.thread.lastStoppedAt);
+        assert.isNotNull(projection.thread.lastStoppedAt);
+
+        const movedThreadId = ThreadId.make("thread:orchestrator-departing");
+        yield* createThread(movedThreadId);
+        const departingCommand = {
+          type: "thread.handoff.update" as const,
+          commandId: CommandId.make("departing:orchestrator-stop"),
+          threadId: movedThreadId,
+          expected: null,
+          handoff: {
+            state: "departing" as const,
+            handoffId: "stop-hooks-move",
+            environmentId: EnvironmentId.make("box"),
+            label: "Box",
+            projectId: ProjectId.make("project:thread-stop-hooks"),
+          },
+        };
+        yield* orchestrator.dispatch(departingCommand);
+        assert.deepStrictEqual(stopped, [threadId, movedThreadId]);
+
+        // Replaying the departing commandId must not fire stop hooks a second time.
+        yield* orchestrator.dispatch(departingCommand);
+        assert.deepStrictEqual(stopped, [threadId, movedThreadId]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
