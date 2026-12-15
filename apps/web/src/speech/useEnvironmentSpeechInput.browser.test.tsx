@@ -797,3 +797,46 @@ it("keeps a raw recording in its thread draft while a question prompt takes the 
     localStorage.removeItem(key);
   }
 });
+
+it("keeps transcribe-only starts off the raw audio path even when raw audio is enabled", async () => {
+  setup({ destination: "env-a" });
+  const key = "t3code:voice-raw-audio:v1";
+  localStorage.setItem(key, "true");
+  try {
+    await using screen = await render(<Probe ownerKey="thread-draft" acceptsAudio />);
+    await vi.waitFor(() => expect(mocks.voice.ready).toBe(true));
+    expect(mocks.voice.rawAudio).toBe(true);
+
+    // Hands-free starts with transcribeOnly: must transcribe via env-a and never attach a WAV.
+    const submit = vi.fn();
+    using _fetch = stubGlobal("fetch", async () => new Response(new Float32Array(160).buffer));
+    await act(() => mocks.voice.start({ transcribeOnly: true }));
+    expect(mocks.voice.state.phase).toBe("recording");
+    expect(mocks.voice.rawAudio).toBe(false);
+    await act(() => {
+      mocks.voice.submitAfterDictation(submit);
+    });
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith("dictated"));
+    expect(mocks.transcribeCalls).toEqual(["env-a"]);
+    expect(mocks.committed).toHaveBeenCalledExactlyOnceWith("dictated", expect.anything());
+
+    // Explicit manual start still uses the raw audio path and attaches a WAV.
+    mocks.committed.mockClear();
+    mocks.transcribeCalls = [];
+    await act(() => mocks.voice.start());
+    expect(mocks.voice.state.phase).toBe("recording");
+    expect(mocks.voice.rawAudio).toBe(true);
+    await act(() => mocks.voice.stop());
+    await vi.waitFor(() => expect(mocks.committed).toHaveBeenCalledOnce());
+    expect(mocks.committed.mock.calls[0]?.[0]).toBeInstanceOf(Uint8Array);
+    expect(mocks.transcribeCalls).toEqual([]);
+
+    // If the granted transcription environment drops, ready must turn false even while raw audio stays available.
+    mocks.connected.delete("env-a");
+    await screen.rerender(<Probe ownerKey="thread-draft" acceptsAudio />);
+    expect(mocks.voice.available).toBe(true);
+    expect(mocks.voice.ready).toBe(false);
+  } finally {
+    localStorage.removeItem(key);
+  }
+});

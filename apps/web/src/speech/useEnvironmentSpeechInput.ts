@@ -318,7 +318,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- probes the chosen environment's speech status once its connection is available
   useEffect(() => {
-    if (rawAudio || !prepared || cloudProvider) return;
+    if (!prepared || cloudProvider) return;
     let disposed = false;
     void probeSpeechStatus(prepared)
       .then((value) => {
@@ -330,7 +330,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     return () => {
       disposed = true;
     };
-  }, [prepared, cloudProvider, rawAudio]);
+  }, [prepared, cloudProvider]);
   const currentStatus = !cloudProvider && status?.prepared === prepared ? status.value : null;
   const setupModelId = setup.model?.id;
 
@@ -383,61 +383,66 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     session.queueSubmission(latestRef.current.input.ownerKey, submit);
   });
 
-  const createTarget = useStableCallback((): VoiceInputTarget => {
-    const owner = latestRef.current.input.ownerKey;
-    const readContext = () => {
-      const current = latestRef.current;
-      return {
-        environmentId: current.input.environmentId,
-        projectName: current.input.projectName ?? null,
-        projectWords: current.projectWords,
-        clientSettings: current.clientSettings,
-        cleanup: current.input.cleanup !== false,
-        cleanupPrepared: current.cleanupPrepared,
-        partialText: current.input.readsActivity !== false,
+  const createTarget = useStableCallback(
+    (options?: { readonly rawAudio?: boolean }): VoiceInputTarget => {
+      const owner = latestRef.current.input.ownerKey;
+      const useRawAudio = options?.rawAudio ?? rawAudio;
+      const readContext = () => {
+        const current = latestRef.current;
+        return {
+          environmentId: current.input.environmentId,
+          projectName: current.input.projectName ?? null,
+          projectWords: current.projectWords,
+          clientSettings: current.clientSettings,
+          cleanup: current.input.cleanup !== false,
+          cleanupPrepared: current.cleanupPrepared,
+          partialText: current.input.readsActivity !== false,
+        };
       };
-    };
-    // Once this editor shows another draft, its environment and cleanup must not see this one.
-    const startContext = readContext();
-    const persistent = latestRef.current.input.persistentDraft ?? null;
-    // While this editor shows the owner, the live editor is the draft; otherwise the stored one.
-    const live = () => mountedRef.current && latestRef.current.input.ownerKey === owner;
-    return {
-      ownerKey: owner,
-      attachRecording: rawAudio
-        ? async (uri, { signal }) => {
-            const response = await fetch(uri, { signal });
-            const samples = new Float32Array(await response.arrayBuffer());
-            signal.throwIfAborted();
-            const current = latestRef.current.input;
-            if (!live() || current.disabled || !current.attachAudio) {
-              throw new VoiceTranscriptionError({
-                code: "unavailable",
-                ...translatableMessage(msg("This draft is no longer available.")),
-              });
+      // Once this editor shows another draft, its environment and cleanup must not see this one.
+      const startContext = readContext();
+      const persistent = latestRef.current.input.persistentDraft ?? null;
+      // While this editor shows the owner, the live editor is the draft; otherwise the stored one.
+      const live = () => mountedRef.current && latestRef.current.input.ownerKey === owner;
+      return {
+        ownerKey: owner,
+        attachRecording: useRawAudio
+          ? async (uri, { signal }) => {
+              const response = await fetch(uri, { signal });
+              const samples = new Float32Array(await response.arrayBuffer());
+              signal.throwIfAborted();
+              const current = latestRef.current.input;
+              if (!live() || current.disabled || !current.attachAudio) {
+                throw new VoiceTranscriptionError({
+                  code: "unavailable",
+                  ...translatableMessage(msg("This draft is no longer available.")),
+                });
+              }
+              await current.attachAudio(encodeSpeechWav(samples));
             }
-            await current.attachAudio(encodeSpeechWav(samples));
+          : null,
+        label: latestRef.current.input.label ?? null,
+        persistent: persistent !== null,
+        open: persistent?.open ?? null,
+        readDraft: () => {
+          if (live()) return latestRef.current.input.readDraft();
+          const text = persistent?.readStoredText();
+          return text == null
+            ? null
+            : { text, selection: { start: text.length, end: text.length } };
+        },
+        commitDraft: (text, selection) => {
+          if (!live()) {
+            persistent?.commitStoredText(text);
+            return;
           }
-        : null,
-      label: latestRef.current.input.label ?? null,
-      persistent: persistent !== null,
-      open: persistent?.open ?? null,
-      readDraft: () => {
-        if (live()) return latestRef.current.input.readDraft();
-        const text = persistent?.readStoredText();
-        return text == null ? null : { text, selection: { start: text.length, end: text.length } };
-      },
-      commitDraft: (text, selection) => {
-        if (!live()) {
-          persistent?.commitStoredText(text);
-          return;
-        }
-        if (latestRef.current.input.disabled) return;
-        latestRef.current.input.commitDraft(text, selection);
-      },
-      readContext: () => (live() ? readContext() : startContext),
-    };
-  });
+          if (latestRef.current.input.disabled) return;
+          latestRef.current.input.commitDraft(text, selection);
+        },
+        readContext: () => (live() ? readContext() : startContext),
+      };
+    },
+  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a remounted editor takes over its draft's running recording so a queued Send still sees the transcript
   useEffect(() => {
@@ -571,20 +576,22 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     },
   );
 
-  const start = useStableCallback(async () => {
+  const start = useStableCallback(async (options?: { readonly transcribeOnly?: boolean }) => {
     if (latestRef.current.input.disabled || (session && voiceInputBlocksSubmission(session.state)))
       return;
     if (session !== destinationSession && session?.state.phase === "error") session.cancel();
-    if (rawAudio) {
+    const transcribeOnly = options?.transcribeOnly === true;
+    if (rawAudio && !transcribeOnly) {
       if (destinationSession) await destinationSession.start(createTarget());
       return;
     }
     if (setup.downloading) {
       // An inline download already reports beside the mic.
-      if (!setup.inline) setSetup((current) => ({ ...current, open: true }));
+      if (!setup.inline && !transcribeOnly) setSetup((current) => ({ ...current, open: true }));
       return;
     }
     if (!grantId) {
+      if (transcribeOnly) return;
       if (destination.localDefaultEnvironmentId) {
         // This press is the consent: the audio stays on this machine. Recording starts once the
         // grant's session exists, and the returned promise waits for it so a held shortcut's
@@ -606,7 +613,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
       return;
     }
     if (!destinationSession) return;
-    if (rawAudioChoice === null && input.acceptsAudio) {
+    if (rawAudioChoice === null && input.acceptsAudio && !transcribeOnly) {
       setRawAudioChoice(false);
       toastManager.add({
         type: "info",
@@ -621,7 +628,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     const request = ++startRequestRef.current;
     const owner = latestRef.current.input.ownerKey;
     if (onDevice || cloudProvider) {
-      await destinationSession.start(createTarget());
+      await destinationSession.start(createTarget({ rawAudio: false }));
       return;
     }
     if (!prepared) return;
@@ -669,7 +676,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     }
 
     await destinationSession.start(
-      createTarget(),
+      createTarget({ rawAudio: false }),
       (latestStatus) => void handleStatus(latestStatus),
     );
   });
@@ -707,17 +714,17 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         (prepared !== null &&
           (cloudProvider !== undefined ||
             (status?.prepared === prepared && status.value?.supported !== false)));
-  const available =
-    (rawAudio || destinationReady) &&
+  const browserCanRecord =
     !busyElsewhere &&
     typeof navigator !== "undefined" &&
     Boolean(navigator.mediaDevices?.getUserMedia) &&
     typeof AudioWorkletNode !== "undefined";
+  const available = (rawAudio || destinationReady) && browserCanRecord;
   const { inline: inlineSetup, ...setupState } = setup;
   return {
     available,
-    /** A destination is chosen, so starting records instead of opening Voice settings. */
-    ready: available && grantId !== null,
+    /** A transcription destination is granted and ready; independent of raw audio recording. */
+    ready: destinationReady && grantId !== null && browserCanRecord,
     status: currentStatus,
     transcriptionEnvironmentId: destination.environmentId,
     transcriptionEnvironmentLabel: destination.label,

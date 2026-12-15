@@ -2938,6 +2938,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     speech: {
       ...speechInput,
       ready: speechInput.ready && !speechInput.setup.open && !speechMissingModel,
+      start: () => speechInput.start({ transcribeOnly: true }),
     },
     submitTurn: () => submitComposerRef.current(),
   });
