@@ -4,6 +4,7 @@ import {
   CLOUD_SPEECH_PROVIDER_NAMES,
   type EnvironmentId,
   type ReadAloudSettings,
+  type RunId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -65,6 +66,12 @@ export const foregroundReadAloudWindowAtom = Atom.make<Window | null>(null).pipe
   Atom.withLabel("foreground-read-aloud-window"),
 );
 
+/** True while a live-voice toggle press is still verifying provider keys on the environment. */
+export const readAloudConfirmingAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("read-aloud-confirming"),
+);
+
 interface Watch {
   readonly key: string;
   readonly environmentId: EnvironmentId;
@@ -90,6 +97,20 @@ let watch: Watch | null = null;
 let nextRegistrationId = 0;
 const registrations: WatchRegistration[] = [];
 const windowHolders = new Map<Window, { count: number; readonly dispose: () => void }>();
+// Runs the person explicitly stopped, keyed by thread so leaving and returning keeps them muted.
+const mutedRunsByThread = new Map<string, Set<RunId>>();
+
+function mutedRunsFor(threadKey: string): Set<RunId> {
+  const existing = mutedRunsByThread.get(threadKey);
+  if (existing) return existing;
+  if (mutedRunsByThread.size >= 200) {
+    const oldest = mutedRunsByThread.keys().next().value;
+    if (oldest !== undefined) mutedRunsByThread.delete(oldest);
+  }
+  const created = new Set<RunId>();
+  mutedRunsByThread.set(threadKey, created);
+  return created;
+}
 
 // Utterances wait here for the player; each is read to its end before the next starts.
 let waiting: Reading[] = [];
@@ -114,13 +135,13 @@ const playerAudibleOrLoading = () => {
 };
 
 function refresh() {
-  appAtomRegistry.set(
-    readAloudSpeakingAtom,
-    readAloudController.getSnapshot().status === "playing",
-  );
+  const { status } = readAloudController.getSnapshot();
+  appAtomRegistry.set(readAloudSpeakingAtom, status === "playing");
   appAtomRegistry.set(
     readAloudActiveAtom,
-    feed.busy() || waiting.length > 0 || reading !== null || playerAudibleOrLoading(),
+    status === "paused"
+      ? false
+      : feed.busy() || waiting.length > 0 || reading !== null || playerAudibleOrLoading(),
   );
 }
 
@@ -431,6 +452,7 @@ function reconcileActiveWatch() {
       threadId: chosen.threadRef.threadId,
       startsEmpty: !chosen.isServerThread,
       wholeMessages: () => getClientSettings().readAloudCleanupEnabled,
+      mutedRuns: mutedRunsFor(chosen.key),
     }),
     unsubscribe: null,
   };
@@ -471,7 +493,7 @@ export function watchReadAloudThread(
 /** The user sent a message or interrupted the reply: stop talking about it, live or manual. */
 export function silenceReadAloud() {
   silence();
-  if (playerBusy()) stopPlayer();
+  stopPlayer();
   refresh();
 }
 
@@ -489,6 +511,7 @@ function reportProblem(problem: string) {
 /** The person turned live voice off. */
 export function stopReadAloud() {
   attempt++;
+  appAtomRegistry.set(readAloudConfirmingAtom, false);
   void updateClientSettings({ readAloudEnabled: false });
 }
 
@@ -504,11 +527,17 @@ export function startReadAloud(ownerWindow: Window = window): boolean | Promise<
   appAtomRegistry.set(readAloudProblemAtom, null);
   const settings = getClientSettings().readAloud;
   void updateClientSettings({ readAloudEnabled: true });
-  if (settings.provider === "system" || settings.provider === "local") return true;
-  return confirm(mine, settings);
+  if (settings.provider === "system" || settings.provider === "local") {
+    appAtomRegistry.set(readAloudConfirmingAtom, false);
+    return true;
+  }
+  appAtomRegistry.set(readAloudConfirmingAtom, true);
+  return confirm(mine, settings, ownerWindow);
 }
 
-async function confirm(mine: number, settings: ReadAloudSettings) {
+const couldNotReadAloud = async () => (await getMessages())(msg("Could not read the reply aloud"));
+
+async function confirm(mine: number, settings: ReadAloudSettings, ownerWindow: Window) {
   // Still the press the person made last, with the choice it was made with.
   const current = () => {
     const now = getClientSettings();
@@ -520,26 +549,41 @@ async function confirm(mine: number, settings: ReadAloudSettings) {
           now.readAloud.environmentId === settings.environmentId))
     );
   };
-  const { provider } = settings;
-  if (provider === "off") {
-    const adopted = await adoptMachineVoice();
-    if (!current()) return false;
-    if (!adopted) reportProblem(await chooseProvider());
-    return adopted;
-  }
-  if (provider === "system" || provider === "local") return current();
-  const prepared =
-    settings.environmentId === null ? null : readPreparedConnection(settings.environmentId);
-  // Without a connection there is nothing to ask; the player says what is wrong when it reads.
-  if (prepared === null) return current();
+  const stillForeground = () => {
+    const foreground = appAtomRegistry.get(foregroundReadAloudWindowAtom);
+    return foreground === null || foreground === ownerWindow;
+  };
   try {
-    const keys = await runEnvironmentSpeech(getCloudSpeechKeys(prepared));
-    if (!current()) return false;
-    if (keys[provider]) return true;
-    reportProblem(await noKey(provider));
-    return false;
-  } catch {
-    // The player reports a failure to reach the environment when it reads.
-    return current();
+    const { provider } = settings;
+    if (provider === "off") {
+      const adopted = await adoptMachineVoice();
+      if (!current()) return false;
+      if (!adopted) {
+        reportProblem(await chooseProvider());
+        return false;
+      }
+      return stillForeground();
+    }
+    if (provider === "system" || provider === "local") return current() && stillForeground();
+    const prepared =
+      settings.environmentId === null ? null : readPreparedConnection(settings.environmentId);
+    if (prepared === null) {
+      if (!current()) return false;
+      reportProblem(await couldNotReadAloud());
+      return false;
+    }
+    try {
+      const keys = await runEnvironmentSpeech(getCloudSpeechKeys(prepared));
+      if (!current()) return false;
+      if (keys[provider]) return stillForeground();
+      reportProblem(await noKey(provider));
+      return false;
+    } catch {
+      if (!current()) return false;
+      reportProblem(await couldNotReadAloud());
+      return false;
+    }
+  } finally {
+    if (mine === attempt) appAtomRegistry.set(readAloudConfirmingAtom, false);
   }
 }

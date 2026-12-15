@@ -24,6 +24,7 @@ import {
   foregroundReadAloudWindowAtom,
   handsFreeArmedOwnerAtom,
   readAloudActiveAtom,
+  readAloudConfirmingAtom,
   silenceReadAloud,
   trackReadAloudWindow,
 } from "./readAloud";
@@ -107,6 +108,7 @@ const setArmedOwner = (ownerKey: string | null) =>
 function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFreeView) => void) {
   // The committed props; timers and microphone callbacks run between renders.
   let input = initial;
+  let mounted = true;
   const read = () => input;
   let state = INITIAL_HANDS_FREE_STATE;
   // The send that followed this turn's transcript, reported by the composer.
@@ -297,6 +299,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     },
     /** The composer is gone: a remount must be pressed again before it listens. */
     unmount: () => {
+      mounted = false;
       if (appAtomRegistry.get(handsFreeArmedOwnerAtom) === read().armKey) setArmedOwner(null);
     },
     dispatch,
@@ -371,6 +374,7 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       if (state.phase !== "off") stop();
     },
     interrupt: () => {
+      if (appAtomRegistry.get(readAloudConfirmingAtom)) return;
       // Talking over a send still on its way would reopen the microphone and lose its thread.
       if (spokenSendPending || read().sendBusy) return;
       claimReadAloudWindow(read().ownerWindow ?? window);
@@ -380,14 +384,19 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
       if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
     resume: () => {
+      if (appAtomRegistry.get(readAloudConfirmingAtom)) return;
       claimReadAloudWindow(read().ownerWindow ?? window);
       setArmedOwner(read().armKey);
       dispatch({ type: "resume", now: performance.now() });
       if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
-    begin: () => {
-      claimReadAloudWindow(read().ownerWindow ?? window);
-      setArmedOwner(read().armKey);
+    beginFor: (expectedArmKey: string, expectedWindow: Window) => {
+      if (!mounted || appAtomRegistry.get(readAloudConfirmingAtom)) return;
+      if (!read().liveVoiceOn || !read().allowed) return;
+      if (read().armKey !== expectedArmKey) return;
+      if ((read().ownerWindow ?? window) !== expectedWindow) return;
+      claimReadAloudWindow(expectedWindow);
+      setArmedOwner(expectedArmKey);
       dispatch({ type: "enable", gate: gateNow(), hold: holdNow(), now: performance.now() });
       // Some browsers only allow recording from a press, so it opens here, not on the next tick.
       if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
@@ -404,6 +413,7 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   const replyActive = useAtomValue(readAloudActiveAtom);
   const armedOwner = useAtomValue(handsFreeArmedOwnerAtom);
   const foregroundWindow = useAtomValue(foregroundReadAloudWindowAtom);
+  const confirming = useAtomValue(readAloudConfirmingAtom);
   const ownerWindow = input.ownerWindow ?? window;
   const isForegroundWindow = foregroundWindow === null || foregroundWindow === ownerWindow;
   const [view, setView] = useState<HandsFreeView>(OFF_VIEW);
@@ -413,7 +423,8 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
 
   const { liveVoiceOn, allowed, ownerKey } = input;
   const threadRunning = input.threadRunning || input.sendBusy;
-  const enabled = liveVoiceOn && allowed && isForegroundWindow && armedOwner === input.armKey;
+  const enabled =
+    liveVoiceOn && !confirming && allowed && isForegroundWindow && armedOwner === input.armKey;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks which window is in front so unfocused windows stand down
   useEffect(
@@ -485,7 +496,7 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
     hold: view.hold,
     pauseReason: view.pauseReason,
     /** Live voice is on here but waits for a press before it listens. */
-    awaitingStart: !on && liveVoiceOn && allowed && isForegroundWindow,
+    awaitingStart: !on && liveVoiceOn && !confirming && allowed && isForegroundWindow,
     /** The microphone can be used; without it live voice only reads replies aloud. */
     microphoneReady: ready,
     /** The composer dispatched a send. */
@@ -497,7 +508,7 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
     /** Listen again after a pause. Call from a press. */
     resume: driver.resume,
     /** Start listening in this composer. Call from a press, which some browsers need to record. */
-    begin: driver.begin,
+    begin: () => driver.beginFor(input.armKey, ownerWindow),
     /** Turns live voice off: stops the reply and the microphone. */
     stop: driver.stop,
   };

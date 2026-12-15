@@ -42,6 +42,8 @@ export function createReplyTracker(options: {
   readonly startsEmpty: boolean;
   /** Read when a message starts: wait for it to finish and hand it over whole, to be cleaned up. */
   readonly wholeMessages?: () => boolean;
+  /** Runs already muted for this thread, shared across watcher remounts. */
+  readonly mutedRuns?: Set<RunId>;
 }) {
   const seen = new Set<string>();
   // The messages being said, with what of each was last handed over.
@@ -50,7 +52,7 @@ export function createReplyTracker(options: {
   const budgets = new Map<string, ReturnType<typeof createSpeechBudget>>();
   const spokenRuns = new Set<RunId>();
   // Runs the person stopped; nothing more of them is said.
-  const mutedRuns = new Set<RunId>();
+  const mutedRuns = options.mutedRuns ?? new Set<RunId>();
   let liveRuns: ReadonlySet<RunId> = new Set();
   let wasLive = false;
   let fresh = options.startsEmpty;
