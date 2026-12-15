@@ -374,4 +374,42 @@ describe("omitting code blocks", () => {
       "Run `make` now.\nThen ```x``` runs.",
     );
   });
+
+  it("omits fenced blocks opened on dash, numbered, and quoted list item lines without hiding the verdict below", () => {
+    const markdown = [
+      "- ```ts",
+      "  const dashSecret = 'top-secret-dash';",
+      "  ```",
+      "Verdict after dash list.",
+      "1. ```sh",
+      "   export NUM_SECRET=top-secret-num",
+      "   ```",
+      "Verdict after numbered list.",
+      "> - ```py",
+      ">   token = 'top-secret-quoted-list'",
+      ">   ```",
+      "> Verdict after quoted list.",
+    ].join("\n");
+    const omitted = omitCodeBlocks(markdown);
+    expect(omitted).not.toContain("top-secret-dash");
+    expect(omitted).not.toContain("top-secret-num");
+    expect(omitted).not.toContain("top-secret-quoted-list");
+    expect(omitted).toBe(
+      [
+        "- [code snippet omitted]",
+        "Verdict after dash list.",
+        "1. [code snippet omitted]",
+        "Verdict after numbered list.",
+        "> - [code snippet omitted]",
+        "> Verdict after quoted list.",
+      ].join("\n"),
+    );
+    expect(prepareReadAloudText(markdown)).toBe(
+      [
+        "Verdict after dash list.",
+        "Verdict after numbered list.",
+        "Verdict after quoted list.",
+      ].join("\n\n"),
+    );
+  });
 });

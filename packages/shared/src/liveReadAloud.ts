@@ -454,18 +454,50 @@ export function prepareReadAloudText(markdown: string): string {
 export const OMITTED_CODE_PLACEHOLDER = "[code snippet omitted]";
 
 /**
- * The reply with each fenced code block, quoted or not, replaced by a short placeholder, so code
- * and anything secret in it never reaches a cleanup model nor crowds the prose out of its limit.
- * An unclosed fence runs to the end, as Markdown renders it.
+ * Strips leading quote, list, and task container markers, returning the preserved prefix, the
+ * remaining line body, and whether the line was inside a blockquote.
+ */
+function stripContainerPrefix(line: string): {
+  readonly prefix: string;
+  readonly body: string;
+  readonly quoted: boolean;
+} {
+  let index = 0;
+  let quoted = false;
+  for (;;) {
+    const rest = line.slice(index);
+    const quote = QUOTE_PREFIX.exec(rest);
+    if (quote) {
+      index += quote[0].length;
+      quoted = true;
+      continue;
+    }
+    if (!RULE_LINE.test(rest.trim())) {
+      const list = LIST_PREFIX.exec(rest);
+      if (list) {
+        index += list[0].length;
+        const task = TASK_PREFIX.exec(line.slice(index));
+        if (task) index += task[0].length;
+        continue;
+      }
+    }
+    break;
+  }
+  return { prefix: line.slice(0, index), body: line.slice(index), quoted };
+}
+
+/**
+ * The reply with each fenced code block, quoted or inside a list item, replaced by a short
+ * placeholder, so code and anything secret in it never reaches a cleanup model nor crowds the
+ * prose out of its limit. An unclosed fence runs to the end, as Markdown renders it.
  */
 export function omitCodeBlocks(markdown: string): string {
   const out: string[] = [];
-  let fence: { readonly marker: string; readonly prefix: string } | null = null;
-  for (const line of markdown.split("\n")) {
-    const prefix = QUOTE_PREFIX.exec(line)?.[0] ?? "";
-    const body = line.slice(prefix.length);
+  let fence: { readonly marker: string; readonly quoted: boolean } | null = null;
+  for (const rawLine of markdown.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
     if (fence !== null) {
-      const closing = (fence.prefix === "" ? line : line.replace(QUOTE_PREFIX, "")).trim();
+      const closing = (fence.quoted ? line.replace(QUOTE_PREFIX, "") : line).trim();
       const run = fence.marker.length;
       if (
         closing.startsWith(fence.marker) &&
@@ -475,9 +507,10 @@ export function omitCodeBlocks(markdown: string): string {
       }
       continue;
     }
+    const { prefix, body, quoted } = stripContainerPrefix(line);
     const opening = FENCE_OPEN.exec(body);
     if (opening) {
-      fence = { marker: opening[1]!, prefix };
+      fence = { marker: opening[1]!, quoted };
       out.push(`${prefix}${OMITTED_CODE_PLACEHOLDER}`);
       continue;
     }

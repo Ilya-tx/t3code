@@ -61,4 +61,25 @@ describe("cleanUpReply", () => {
     ).toBe(reply);
     expect(calls).toEqual([]);
   });
+
+  it("never forwards fenced code opened on dash or numbered list items and keeps the verdict below", async () => {
+    const sent: string[] = [];
+    const reply = [
+      "- ```ts",
+      "  const token = 'client-list-secret';",
+      "  ```",
+      "1. ```sh",
+      "   echo numbered-list-secret",
+      "   ```",
+      "All checks passed.",
+    ].join("\n");
+    const result = await cleanUpReply(reply, async (text) => {
+      sent.push(text);
+      return { text: "All checks passed.", cleaned: true };
+    });
+    expect(result).toBe("All checks passed.");
+    expect(sent).toEqual([
+      "- [code snippet omitted]\n1. [code snippet omitted]\nAll checks passed.",
+    ]);
+  });
 });

@@ -202,3 +202,37 @@ it.effect("never sends fenced code to the cleanup model", () =>
     assert.isTrue(prompt?.includes("All checks passed."));
   }),
 );
+
+it.effect(
+  "never sends fenced code opened on dash or numbered list items to the cleanup model and keeps the verdict",
+  () =>
+    Effect.gen(function* () {
+      const prompts = yield* Ref.make<string[]>([]);
+      yield* prepare(
+        request(
+          [
+            "- ```sh",
+            "  export TOKEN=dash-list-secret",
+            "  ```",
+            "1. ```ts",
+            "   const key = 'numbered-list-secret';",
+            "   ```",
+            "All checks passed.",
+          ].join("\n"),
+        ),
+      ).pipe(
+        Effect.provide(
+          cleanupWith((input) =>
+            Ref.update(prompts, (all) => [...all, input.prompt]).pipe(
+              Effect.as({ transcription: "All checks passed." }),
+            ),
+          ),
+        ),
+      );
+      const [prompt] = yield* Ref.get(prompts);
+      assert.isFalse(prompt?.includes("dash-list-secret"));
+      assert.isFalse(prompt?.includes("numbered-list-secret"));
+      assert.isTrue(prompt?.includes("[code snippet omitted]"));
+      assert.isTrue(prompt?.includes("All checks passed."));
+    }),
+);
