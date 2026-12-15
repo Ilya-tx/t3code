@@ -11702,6 +11702,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          ...(command.handoff?.state === "departing" ? { lastStoppedAt: now } : {}),
           updatedAt: now,
         },
       });

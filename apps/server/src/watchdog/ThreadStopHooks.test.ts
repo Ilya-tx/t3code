@@ -152,6 +152,43 @@ describe("ThreadStopHooks", () => {
         // Replaying the departing commandId must not fire stop hooks a second time.
         yield* orchestrator.dispatch(departingCommand);
         assert.deepStrictEqual(stopped, [threadId, movedThreadId]);
+
+        const departed = yield* orchestrator.getThreadProjection(movedThreadId);
+        assert.isDefined(departed.thread.lastStoppedAt);
+        assert.isNotNull(departed.thread.lastStoppedAt);
+
+        // If the move is then refused (failed) and later cleared, the departure stop time stays
+        // persisted so already-cancelled background work does not reappear.
+        yield* orchestrator.dispatch({
+          type: "thread.handoff.update",
+          commandId: CommandId.make("refused:orchestrator-stop"),
+          threadId: movedThreadId,
+          expected: "departing",
+          handoff: {
+            state: "failed",
+            handoffId: "stop-hooks-move",
+            environmentId: EnvironmentId.make("box"),
+            label: "Box",
+            lastError: "Move refused.",
+          },
+        });
+        const afterFailedMove = yield* orchestrator.getThreadProjection(movedThreadId);
+        assert.strictEqual(afterFailedMove.thread.handoff?.state, "failed");
+        assert.deepStrictEqual(afterFailedMove.thread.lastStoppedAt, departed.thread.lastStoppedAt);
+
+        yield* orchestrator.dispatch({
+          type: "thread.handoff.update",
+          commandId: CommandId.make("cleared:orchestrator-stop"),
+          threadId: movedThreadId,
+          expected: "failed",
+          handoff: null,
+        });
+        const afterClearedMove = yield* orchestrator.getThreadProjection(movedThreadId);
+        assert.isUndefined(afterClearedMove.thread.handoff);
+        assert.deepStrictEqual(
+          afterClearedMove.thread.lastStoppedAt,
+          departed.thread.lastStoppedAt,
+        );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
