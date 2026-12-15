@@ -37,7 +37,7 @@ it("puts the live voice button beside the composer microphone, with or without o
   using _style = { [Symbol.dispose]: () => style.remove() };
   const thread = threadWithHistory("thread-read-aloud", 1);
   const other = threadWithHistory("thread-read-aloud-silent", 1);
-  using _environment = installFakeEnvironment([thread, other]);
+  using _environment = installFakeEnvironment([thread, other], { voiceTranscription: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",

@@ -501,21 +501,21 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
       .handle(
         "readAloudStatus",
         Effect.fn("environment.voice.readAloudStatus")(function* (args) {
-          yield* guard(args.endpoint.name);
+          yield* guard(args.endpoint.identifier);
           return { available: yield* readAloud.available };
         }),
       )
       .handle(
         "readAloud",
         Effect.fn("environment.voice.readAloud")(function* (args) {
-          yield* guard(args.endpoint.name);
+          yield* guard(args.endpoint.identifier);
           return yield* readAloud.synthesize(args.payload.text);
         }),
       )
       .handle(
         "prepareReadAloud",
         Effect.fn("environment.voice.prepareReadAloud")(function* (args) {
-          yield* guard(args.endpoint.name);
+          yield* guard(args.endpoint.identifier);
           return yield* readAloudCleanup.prepare(args.payload);
         }),
       )

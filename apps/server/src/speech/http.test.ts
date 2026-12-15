@@ -666,15 +666,18 @@ effectIt.effect("prepares speakable read-aloud text, falling back when cleanup f
           )
         : Effect.succeed({ transcription: " I updated the main speech file. " }),
     );
+    const textGeneration = { generateTranscriptionPostProcessing: generate };
     const { handler, dispose } = HttpRouter.toWebHandler(
       makeVoiceRoutes({
         auth: principalWith(scopes),
-        textGeneration: { generateTranscriptionPostProcessing: generate },
-      }).pipe(Layer.provide(HttpServer.layerServices), Layer.provide(NodeServices.layer)),
+        textGeneration,
+      }).pipe(Layer.provide(NodeServices.layer), Layer.provide(HttpServer.layerServices)),
       { disableLogger: true },
     );
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const context = yield* Layer.build(NodeServices.layer);
+    const context = yield* Layer.build(
+      Layer.mergeAll(makeTextGeneration(textGeneration), baseDependencies, NodeServices.layer),
+    );
     const prepare = (text: string) =>
       Effect.promise(() =>
         handler(
