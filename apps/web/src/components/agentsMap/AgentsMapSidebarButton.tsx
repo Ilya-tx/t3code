@@ -9,7 +9,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { countRunningMapAgents } from "./agentsMap.logic";
 
 /** Opens the agents map from the sidebar's search row; a green dot says agents are at work. */
-export function AgentsMapSidebarButtonView({ running }: { readonly running: number }) {
+function AgentsMapSidebarButtonView({ running }: { readonly running: number }) {
   const gt = useGT();
   const navigate = useNavigate();
   const leave = useNavigateToMainApp();
