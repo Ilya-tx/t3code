@@ -62,25 +62,80 @@ const isSynthesisError = Schema.is(SpeechSynthesisError);
 const isTransportFailure = (cause: unknown) =>
   HttpClientError.isHttpClientError(cause) && cause.reason._tag === "TransportError";
 
+const redactSecret = (text: string, secret?: string): string => {
+  if (!secret) return text;
+  let next = text.replaceAll(secret, SECRET_REDACTED);
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret) next = next.replaceAll(encoded, SECRET_REDACTED);
+  return next;
+};
+
 /**
- * A failed reading. A transport failure is left out of the cause, which reaches traces, logs and
- * the client, because its message can carry the key that was sent.
+ * Removes any raw speech credential (and request headers) from a failure cause before it is
+ * attached to a `SpeechSynthesisError`, so neither Effect causes nor traces can record it.
  */
-const synthesisUnavailable = (provider: SpeechSynthesisProvider, cause?: unknown) =>
+const scrubSynthesisCause = (
+  cause: unknown,
+  secret?: string,
+  seen = new WeakSet<object>(),
+): unknown => {
+  if (cause === null || cause === undefined) return cause;
+  if (typeof cause === "string") return redactSecret(cause, secret);
+  if (typeof cause !== "object") return cause;
+  if (seen.has(cause)) return "[Circular]";
+  seen.add(cause);
+  if (HttpClientError.isHttpClientError(cause)) {
+    const inner =
+      "cause" in cause.reason ? scrubSynthesisCause(cause.reason.cause, secret, seen) : undefined;
+    const scrubbed = new Error(
+      redactSecret(cause.message, secret),
+      inner === undefined ? undefined : { cause: inner },
+    );
+    scrubbed.name = cause.reason._tag;
+    if (scrubbed.stack) scrubbed.stack = redactSecret(scrubbed.stack, secret);
+    return scrubbed;
+  }
+  if (cause instanceof Error) {
+    const inner = "cause" in cause ? scrubSynthesisCause(cause.cause, secret, seen) : undefined;
+    const scrubbed = new Error(
+      redactSecret(cause.message, secret),
+      inner === undefined ? undefined : { cause: inner },
+    );
+    scrubbed.name = cause.name;
+    if (cause.stack) scrubbed.stack = redactSecret(cause.stack, secret);
+    return scrubbed;
+  }
+  return redactSecret(String(cause), secret);
+};
+
+/**
+ * A failed reading. Transport failures are omitted and all other causes are scrubbed of the
+ * active credential before reaching traces, logs, or callers.
+ */
+const synthesisUnavailable = (
+  provider: SpeechSynthesisProvider,
+  cause?: unknown,
+  secret?: string,
+) =>
   isSynthesisError(cause)
     ? cause
     : cause === undefined || isTransportFailure(cause)
       ? new SpeechSynthesisError({ provider, reason: "unavailable" })
-      : new SpeechSynthesisError({ provider, reason: "unavailable", cause });
+      : new SpeechSynthesisError({
+          provider,
+          reason: "unavailable",
+          cause: scrubSynthesisCause(cause, secret),
+        });
 
 const readSynthesisBody = Effect.fn("CloudSpeech.readSynthesisBody")(function* (
   response: HttpClientResponse.HttpClientResponse,
   provider: SpeechSynthesisProvider,
   limit: number,
+  secret?: string,
 ) {
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
+  const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause, secret);
   yield* response.stream.pipe(
     Stream.runForEach((chunk) => {
       size += chunk.byteLength;
@@ -461,7 +516,7 @@ export const layer = Layer.effect(
       source: KeySource | undefined,
       key: string,
     ) {
-      const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
+      const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause, key);
       const get = Effect.fn("CloudSpeech.catalogRequest")(function* (url: string) {
         const response = yield* execute(
           HttpClientRequest.get(url).pipe(authorize(provider, key)),
@@ -473,7 +528,9 @@ export const layer = Layer.effect(
             reason: synthesisErrorReason(response.status),
           });
         }
-        return new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024));
+        return new TextDecoder().decode(
+          yield* readSynthesisBody(response, provider, 1024 * 1024, key),
+        );
       });
       if (provider === "elevenlabs") {
         const [models, { voices }] = yield* Effect.all([
@@ -692,7 +749,8 @@ export const layer = Layer.effect(
     });
     const synthesizePiece = Effect.fn("CloudSpeech.synthesizePiece")(
       function* (provider: CloudSpeechSynthesisProvider, input: SpeechSynthesisRequest) {
-        const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause);
+        let activeKey: string | undefined;
+        const unavailable = (cause?: unknown) => synthesisUnavailable(provider, cause, activeKey);
         const source = yield* keySource(provider);
         const backend: SynthesisBackend = synthesisBackends[provider];
         const synthesisRequest = yield* backend.request(input);
@@ -702,6 +760,7 @@ export const layer = Layer.effect(
           source,
           (reason, cause) => new SpeechSynthesisError({ provider, reason, cause }),
         );
+        activeKey = key;
         if (!sameSource(source, yield* keySource(provider)))
           return yield* new SpeechSynthesisError({ provider, reason: "key-changed" });
         const response = yield* execute(synthesisRequest.pipe(authorize(provider, key))).pipe(
