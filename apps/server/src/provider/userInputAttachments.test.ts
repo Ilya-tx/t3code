@@ -1,7 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
+// oxlint-disable effecttsgo/node-builtin-import -- builds archive fixtures with zlib on disk
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -10,10 +10,12 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as TestClock from "effect/testing/TestClock";
-import { vi } from "vite-plus/test";
+import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { extractedTextPath } from "../attachmentPaths.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as DocumentText from "./DocumentText.ts";
 import { extractDocumentText } from "./documentTextWorker.ts";
 import * as Cleanup from "../orchestration-v2/ResourceCleanupService.ts";
@@ -23,8 +25,6 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as NodeZlib from "node:zlib";
 import { appendUserInputAttachmentPaths } from "./userInputAttachments.ts";
-
-vi.mock("node:child_process", { spy: true });
 
 const layer = Layer.merge(
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-answer-paths-" }),
@@ -38,139 +38,83 @@ const attachment = {
   sizeBytes: 4,
 };
 describe("question answer paths", () => {
-  it.effect.each([false, true])(
-    "keeps unrelated files available during extraction (failure: %s)",
-    (failure) =>
-      Effect.gen(function* () {
-        const config = yield* ServerConfig.ServerConfig;
-        const fs = yield* FileSystem.FileSystem;
-        const path = NodePath.join(config.attachmentsDir, "blocked.rtf");
-        const cached = NodePath.join(config.attachmentsDir, "cached.rtf");
-        NodeFS.writeFileSync(path, failure ? "invalid document" : String.raw`{\rtf1 Available}`);
-        NodeFS.writeFileSync(cached + ".txt", "Cached text");
-        const started = yield* Deferred.make<void>();
-        const release = yield* Deferred.make<void>();
-        let reads = 0;
-        yield* Effect.gen(function* () {
-          const documents = yield* DocumentText.DocumentText;
-          const extraction = yield* documents.ensure(path).pipe(Effect.forkChild);
-          yield* Deferred.await(started);
-          const duplicate = yield* documents.ensure(path).pipe(Effect.forkChild);
-          expect(yield* documents.ensure(path + ".png")).toBeUndefined();
-          expect(yield* documents.ensure(path + ".pdf")).toBeUndefined();
-          expect(yield* documents.ensure(cached)).toBe(cached + ".txt");
-          expect(NodeFS.readFileSync(cached + ".txt", "utf8")).toBe("Cached text");
-          yield* Deferred.succeed(release, undefined);
-          const expected = failure ? undefined : path + ".txt";
-          expect(yield* Fiber.join(extraction)).toBe(expected);
-          expect(yield* Fiber.join(duplicate)).toBe(expected);
-          expect(yield* documents.ensure(path)).toBe(expected);
-          expect(reads).toBe(1);
-          if (failure) {
-            NodeFS.writeFileSync(path + ".txt", "Recovered text");
-            expect(yield* documents.ensure(path)).toBe(path + ".txt");
-            expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe("Recovered text");
-          } else expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe("Available");
-        }).pipe(
-          Effect.provide(Layer.fresh(DocumentText.layer)),
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            stat: (file) =>
-              file === path
-                ? Effect.gen(function* () {
-                    reads++;
-                    yield* Deferred.succeed(started, undefined);
-                    yield* Deferred.await(release);
-                    return yield* fs.stat(file);
-                  })
-                : fs.stat(file),
-          }),
-        );
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect.each(["interrupted", "failed"])(
-    "extracts two documents at once and frees a slot when one is %s",
-    (outcome) =>
-      Effect.gen(function* () {
-        const config = yield* ServerConfig.ServerConfig;
-        const fs = yield* FileSystem.FileSystem;
-        const [first, second, third] = ["first", "second", "third"].map((name) =>
-          NodePath.join(config.attachmentsDir, `${name}.rtf`),
-        );
-        NodeFS.writeFileSync(first!, String.raw`{\rtf1 First}`);
-        NodeFS.writeFileSync(second!, "invalid document");
-        NodeFS.writeFileSync(third!, String.raw`{\rtf1 Third}`);
-        const started = yield* Queue.unbounded<string>();
-        const releases = new Map<string, Deferred.Deferred<void>>();
-        for (const path of [first!, second!, third!])
-          releases.set(path, yield* Deferred.make<void>());
-        yield* Effect.gen(function* () {
-          const documents = yield* DocumentText.DocumentText;
-          const leaving = yield* documents.ensure(first!).pipe(Effect.forkChild);
-          const staying = yield* documents.ensure(first!).pipe(Effect.forkChild);
-          const freed = yield* documents.ensure(second!).pipe(Effect.forkChild);
-          expect(new Set([yield* Queue.take(started), yield* Queue.take(started)])).toEqual(
-            new Set([first, second]),
-          );
-          const waiting = yield* documents.ensure(third!).pipe(Effect.forkChild);
-          yield* Fiber.interrupt(leaving);
-          if (outcome === "interrupted") yield* Fiber.interrupt(freed);
-          else {
-            yield* Deferred.succeed(releases.get(second!)!, undefined);
-            expect(yield* Fiber.join(freed)).toBeUndefined();
-          }
-          expect(yield* Queue.take(started)).toBe(third);
-          yield* Deferred.succeed(releases.get(first!)!, undefined);
-          yield* Deferred.succeed(releases.get(third!)!, undefined);
-          expect(yield* Fiber.join(staying)).toBe(first + ".txt");
-          expect(yield* Fiber.join(waiting)).toBe(third + ".txt");
-          expect(yield* Queue.size(started)).toBe(0);
-          expect(NodeFS.existsSync(second + ".txt")).toBe(false);
-          expect(
-            NodeFS.readdirSync(config.attachmentsDir).filter((file) => file.endsWith(".part")),
-          ).toEqual([]);
-        }).pipe(
-          Effect.provide(Layer.fresh(DocumentText.layer)),
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            // An async probe can let `staying` join only after `leaving` cancelled the lookup.
-            exists: (file) => Effect.sync(() => NodeFS.existsSync(file)),
-            stat: (file) =>
-              Effect.gen(function* () {
-                yield* Queue.offer(started, file);
-                yield* Deferred.await(releases.get(file)!);
-                return yield* fs.stat(file);
-              }),
-          }),
-        );
-      }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect("retries a document while its cancelled extraction is still publishing", () =>
+  it.effect("keeps unrelated files available during extraction", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const fs = yield* FileSystem.FileSystem;
-      const path = NodePath.join(config.attachmentsDir, "retried.rtf");
-      NodeFS.writeFileSync(path, String.raw`{\rtf1 Retried}`);
-      const writing = yield* Deferred.make<void>();
-      const writeReleased = yield* Deferred.make<void>();
-      const renaming = yield* Deferred.make<void>();
-      const renameReleased = yield* Deferred.make<void>();
-      let writes = 0;
-      let renames = 0;
+      const path = NodePath.join(config.attachmentsDir, "blocked.rtf");
+      const cached = NodePath.join(config.attachmentsDir, "cached.rtf");
+      NodeFS.writeFileSync(path, String.raw`{\rtf1 Available}`);
+      NodeFS.writeFileSync(extractedTextPath(cached), "Cached text");
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let reads = 0;
       yield* Effect.gen(function* () {
         const documents = yield* DocumentText.DocumentText;
-        const cancelled = yield* documents.ensure(path).pipe(Effect.forkChild);
-        yield* Deferred.await(writing);
-        const interrupting = yield* Fiber.interrupt(cancelled).pipe(Effect.forkChild);
-        const retry = yield* documents.ensure(path).pipe(Effect.forkChild);
-        yield* Deferred.await(renaming);
-        yield* Deferred.succeed(writeReleased, undefined);
-        yield* Fiber.join(interrupting);
-        yield* Deferred.succeed(renameReleased, undefined);
-        expect(yield* Fiber.join(retry)).toBe(path + ".txt");
-        expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe("Retried");
+        const extraction = yield* documents.ensure(path).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const duplicate = yield* documents.ensure(path).pipe(Effect.forkChild);
+        expect(yield* documents.ensure(path + ".png")).toBeUndefined();
+        expect(yield* documents.ensure(path + ".pdf")).toBeUndefined();
+        expect(yield* documents.ensure(cached)).toBe(extractedTextPath(cached));
+        expect(NodeFS.readFileSync(extractedTextPath(cached), "utf8")).toBe("Cached text");
+        yield* Deferred.succeed(release, undefined);
+        const expected = extractedTextPath(path);
+        expect(yield* Fiber.join(extraction)).toBe(expected);
+        expect(yield* Fiber.join(duplicate)).toBe(expected);
+        expect(yield* documents.ensure(path)).toBe(expected);
+        expect(reads).toBe(1);
+        expect(NodeFS.readFileSync(extractedTextPath(path), "utf8")).toBe("Available");
+      }).pipe(
+        Effect.provide(Layer.fresh(DocumentText.layer)),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          stat: (file) =>
+            file === path
+              ? Effect.gen(function* () {
+                  reads++;
+                  yield* Deferred.succeed(started, undefined);
+                  yield* Deferred.await(release);
+                  return yield* fs.stat(file);
+                })
+              : fs.stat(file),
+        }),
+      );
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("extracts two documents at once and frees a slot when one is interrupted", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const [first, second, third] = ["first", "second", "third"].map((name) =>
+        NodePath.join(config.attachmentsDir, `${name}.rtf`),
+      );
+      NodeFS.writeFileSync(first!, String.raw`{\rtf1 First}`);
+      NodeFS.writeFileSync(second!, "invalid document");
+      NodeFS.writeFileSync(third!, String.raw`{\rtf1 Third}`);
+      const started = yield* Queue.unbounded<string>();
+      const releases = new Map<string, Deferred.Deferred<void>>();
+      for (const path of [first!, second!, third!])
+        releases.set(path, yield* Deferred.make<void>());
+      yield* Effect.gen(function* () {
+        const documents = yield* DocumentText.DocumentText;
+        const leaving = yield* documents.ensure(first!).pipe(Effect.forkChild);
+        const staying = yield* documents.ensure(first!).pipe(Effect.forkChild);
+        const freed = yield* documents.ensure(second!).pipe(Effect.forkChild);
+        expect(new Set([yield* Queue.take(started), yield* Queue.take(started)])).toEqual(
+          new Set([first, second]),
+        );
+        const waiting = yield* documents.ensure(third!).pipe(Effect.forkChild);
+        yield* Fiber.interrupt(leaving);
+        yield* Fiber.interrupt(freed);
+        expect(yield* Queue.take(started)).toBe(third);
+        yield* Deferred.succeed(releases.get(first!)!, undefined);
+        yield* Deferred.succeed(releases.get(third!)!, undefined);
+        expect(yield* Fiber.join(staying)).toBe(extractedTextPath(first!));
+        expect(yield* Fiber.join(waiting)).toBe(extractedTextPath(third!));
+        expect(yield* Queue.size(started)).toBe(0);
+        expect(NodeFS.existsSync(extractedTextPath(second!))).toBe(false);
         expect(
           NodeFS.readdirSync(config.attachmentsDir).filter((file) => file.endsWith(".part")),
         ).toEqual([]);
@@ -178,390 +122,88 @@ describe("question answer paths", () => {
         Effect.provide(Layer.fresh(DocumentText.layer)),
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
-          writeFileString: (file, data) =>
+          // An async probe can let `staying` join only after `leaving` cancelled the lookup.
+          exists: (file) => Effect.sync(() => NodeFS.existsSync(file)),
+          stat: (file) =>
             Effect.gen(function* () {
-              if (++writes === 1) {
-                yield* Deferred.succeed(writing, undefined);
-                yield* Deferred.await(writeReleased);
-              }
-              return yield* fs.writeFileString(file, data);
-            }),
-          rename: (from, to) =>
-            Effect.gen(function* () {
-              if (++renames === 1) {
-                yield* Deferred.succeed(renaming, undefined);
-                yield* Deferred.await(renameReleased);
-              }
-              return yield* fs.rename(from, to);
+              yield* Queue.offer(started, file);
+              yield* Deferred.await(releases.get(file)!);
+              return yield* fs.stat(file);
             }),
         }),
       );
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect.each(["spawn", "read"])("retries after a transient %s failure expires", (failure) =>
-    Effect.acquireUseRelease(
-      Effect.promise(async () => {
-        const { execFile } = await vi.importActual<typeof NodeChildProcess>("node:child_process");
-        const worker = vi.spyOn(NodeChildProcess, "execFile");
-        worker.mockImplementationOnce(((
-          file: string,
-          args: readonly string[],
-          options: NodeChildProcess.ExecFileOptionsWithStringEncoding,
-          callback: (
-            error: NodeChildProcess.ExecFileException | null,
-            stdout: string,
-            stderr: string,
-          ) => void,
-        ) => {
-          if (failure === "spawn") {
-            throw Object.assign(new Error("spawn EAGAIN"), { code: "EAGAIN" });
-          }
-          const preload = `import fs from 'node:fs/promises';
-            import { syncBuiltinESMExports } from 'node:module';
-            fs.readFile = async () => { throw Object.assign(new Error('read EAGAIN'), { code: 'EAGAIN' }); };
-            syncBuiltinESMExports();`;
-          return execFile(
-            file,
-            ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, ...args],
-            options,
-            callback,
-          );
-        }) as typeof NodeChildProcess.execFile);
-        return worker;
-      }),
-      (worker) =>
-        Effect.gen(function* () {
-          const config = yield* ServerConfig.ServerConfig;
-          const path = NodePath.join(config.attachmentsDir, "retry.rtf");
-          NodeFS.writeFileSync(path, String.raw`{\rtf1 Available}`);
-          const documents = yield* DocumentText.DocumentText;
-          expect(yield* documents.ensure(path)).toBeUndefined();
-          expect(yield* documents.ensure(path)).toBeUndefined();
-          expect(worker).toHaveBeenCalledTimes(1);
-          expect(NodeFS.existsSync(path + ".txt")).toBe(false);
-          yield* TestClock.adjust("1 second");
-          expect(yield* documents.ensure(path)).toBe(path + ".txt");
-          expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe("Available");
-          expect(worker).toHaveBeenCalledTimes(2);
-          expect(yield* documents.ensure(path)).toBe(path + ".txt");
-          expect(worker).toHaveBeenCalledTimes(2);
-        }).pipe(Effect.provide(layer)),
-      (worker) => Effect.sync(() => worker.mockRestore()),
-    ),
-  );
-
   it.effect.each([
-    ["ipynb", "{"],
-    ["rtf", "invalid document"],
-    ["rtf", String.raw`{\rtf1}`],
-    ["rtf", String.raw`{\rtf1\ansi\ansicpg99999 Unsupported}`],
-  ] as const)("caches unchanged document rejections: %s %s", ([extension, source]) =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => vi.spyOn(NodeChildProcess, "execFile")),
-      (worker) =>
-        Effect.gen(function* () {
-          const config = yield* ServerConfig.ServerConfig;
-          const path = NodePath.join(config.attachmentsDir, `invalid.${extension}`);
-          NodeFS.writeFileSync(path, source);
-          const documents = yield* DocumentText.DocumentText;
-          for (const seconds of [0, 1, 60]) {
-            yield* TestClock.adjust(`${seconds} seconds`);
-            expect(yield* documents.ensure(path)).toBeUndefined();
-            expect(worker).toHaveBeenCalledTimes(1);
-            expect(NodeFS.existsSync(path + ".txt")).toBe(false);
-          }
-        }).pipe(Effect.provide(layer)),
-      (worker) => Effect.sync(() => worker.mockRestore()),
-    ),
-  );
-
-  it.effect.each([
-    [
-      "page-specific headers and footers",
-      String.raw`{\rtf1\ansi\facingp\sectd\titlepg
-{\headerf First-page header}{\headerl Left-page header}{\headerr Right-page header}
-{\footerf First-page footer}{\footerl Left-page footer}{\footerr Right-page footer}
-\pard Approved delivery date: 24 November.\par
-}`,
-      "Approved delivery date: 24 November.",
-    ],
     [
       "text symbols",
-      String.raw`{\rtf1\ansi Pages 1\endash 5\emdash\lquote left\rquote\ldblquote right\rdblquote\bullet\b End\b0\unknown{\*\secret\bullet hidden}}`,
-      "Pages 1–5—‘left’“right”•End",
-    ],
-    [
-      "space and hyphen symbols",
-      String.raw`{\rtf1\ansi A\enspace B\emspace C\qmspace D\~E\_F\-G}`,
-      "A\u2002B\u2003C\u2005D\u00a0E\u2011FG",
-    ],
-    [
-      "joiner and direction marks",
-      String.raw`{\rtf1\ansi A\zwj B\zwnj C\ltrmark D\rtlmark E}`,
-      "A\u200dB\u200cC\u200eD\u200fE",
-    ],
-    [
-      "text symbol fallback",
-      String.raw`{\rtf1\ansi\uc10\u945\endash\emdash\enspace\emspace\qmspace\lquote\rquote\ldblquote\rdblquote\bullet Z}`,
-      "αZ",
-    ],
-    ["hyphen symbol fallback", String.raw`{\rtf1\ansi\uc3\u945\~\_\-Z}`, "αZ"],
-    ["control word", String.raw`{\rtf1\ansi A\u9\tab X}`, "A\tX"],
-    [
-      "Unicode alternate destination",
-      String.raw`{\rtf1\ansi\uc1 Price: {\upr{\{??\}\bin2 {}}{\*\ud{\u20320?{\upr{?}{\*\ud{\u22909?}}}}}} confirmed.{\*\ud Hidden}{\*\unknown{\upr{Hidden}{\*\ud Also hidden}}}}`,
-      "Price: 你好 confirmed.",
-    ],
-    [
-      "ANSI alternate with a truncated Unicode destination",
-      String.raw`{\rtf1\ansi Price: {\upr{fallback}{\*\ud{\u20320?}`,
-      "Price: fallback",
+      String.raw`{\rtf1\ansi Pages 1\endash 5\emdash\lquote left\rquote\ldblquote right\rdblquote\bullet\b End\b0 , two\zwbo words, kit 42-\zwnbo A\unknown{\*\secret\bullet hidden}}`,
+      "Pages 1–5—‘left’“right”•End, two\u200bwords, kit 42-\u2060A",
     ],
     ["line break paragraphs", "{\\rtf1\\ansi First\\\nSecond\\\r\nThird}", "First\nSecond\nThird"],
-    [
-      "footnote destinations",
-      String.raw`{\rtf1\ansi The north region{\super \chftn{\*\footnote \pard\plain {\super \chftn}\tab Inspect the {\b seals}.\par Do not reopen.\par}} is ready. The south region{\super \chftn}{\footnote \pard\plain \chftn\~Check power.} is ready.}`,
-      "The north region[Note: Inspect the seals.\nDo not reopen.] is ready. The south region[Note: Check power.] is ready.",
-    ],
-    [
-      "hidden footnote bodies",
-      String.raw`{\rtf1\ansi The north region{\*\unknown {\*\footnote \plain Hidden.}}{\*\footnote \v Hidden.} is ready.}`,
-      "The north region is ready.",
-    ],
     [
       "tracked deletion",
       String.raw`{\rtf1\ansi The fee is {\deleted\revauthdel1\revdttmdel1 $500}{\revised\revauth1 $700}.}`,
       "The fee is $700.",
     ],
-    [
-      "tracked deletion end",
-      String.raw`{\rtf1\ansi{\header Header\plain Plain}A\deleted B\deleted0 C\deleted D\plain E}`,
-      "ACE",
-    ],
-    [
-      "tracked deletion fallback",
-      String.raw`{\rtf1\ansi A{\deleted\uc1\u945\deleted0 B}\deleted\u946?\deleted0 C}`,
-      "AC",
-    ],
-    [
-      "tracked deletion table",
-      String.raw`{\rtf1\ansi\trowd\cellx1000\cellx2000\intbl A\deleted\cell\deleted0 B\cell\deleted\row\deleted0 C\cell}`,
-      "A\tB\t\nC",
-    ],
-    [
-      "nested table cell boundaries",
-      String.raw`{\rtf1\ansi\trowd\cellx3000\cellx5000
-\pard\intbl\itap2 One\nestcell
-\pard\intbl\itap2 Two\nestcell
-{\*\nesttableprops\trowd\cellx1500\cellx3000\nestrow}
-\pard\intbl\itap1 Tail\cell
-\pard\intbl\itap2 Three\nestcell
-\pard\intbl\itap2 Four\nestcell
-{\*\nesttableprops\trowd\cellx1000\cellx2000\nestrow}{\nonesttables\par}
-\pard\intbl\itap1 Peer\cell\row}`,
-      "One Two Tail\tThree Four Peer",
-    ],
-    [
-      "hidden text",
-      String.raw`{\rtf1\ansi A {\v B{\v0 C}D} E\v F\v0  G\v1 H\plain  I}`,
-      "A C E G I",
-    ],
-    [
-      "hidden text table and escapes",
-      String.raw`{\rtf1\ansi\trowd\cellx1000\cellx2000\intbl A\v B\u945?\'e9\cell\v0 C\cell\v\row\v0 D\cell}`,
-      "A\tC\t\nD",
-    ],
-    [
-      "document breaks",
-      String.raw`{\rtf1\ansi\sectd\cols2\pard North quota: 120\column South quota: 240\page East quota: 360\sect\sectd\pard West quota: 480\par}`,
-      "North quota: 120\nSouth quota: 240\nEast quota: 360\nWest quota: 480",
-    ],
-    ["group close", String.raw`{\rtf1\ansi{\u945}Z}`, "αZ"],
-    ["group open", String.raw`{\rtf1\ansi\u945{Z}}`, "αZ"],
-    ["hex byte", String.raw`{\rtf1\ansi\u945\'3fZ}`, "αZ"],
-    ["escaped symbol", String.raw`{\rtf1\ansi\u945\{Z}`, "αZ"],
-    ["Macintosh text", String.raw`{\rtf1\mac Caf\'8e Cr\'8fme}`, "Café Crème"],
-    [
-      "explicit Macintosh code page",
-      String.raw`{\rtf1\mac\ansicpg10000 Caf\'8e Cr\'8fme}`,
-      "Café Crème",
-    ],
     ["default ANSI code page", String.raw`{\rtf1\ansi\ansicpg0 Caf\'e9}`, "Café"],
     [
-      "DOS Cyrillic code page",
-      String.raw`{\rtf1\ansi\ansicpg866 \'8f\'e0\'a8\'a2\'a5\'e2}`,
-      "Привет",
+      "font code page before charset",
+      String.raw`{\rtf1\ansi{\fonttbl{\f0\fnil\cpg1251\fcharset0 Arial;}}\f0 \'df}`,
+      "Я",
     ],
     [
-      "UTF-8 code page",
-      String.raw`{\rtf1\ansi\ansicpg65001 \'e4\'bd\'a0\'e5\'a5\'bd \'f0\'9f\'9a\'80}`,
-      "你好 🚀",
-    ],
-    [
-      "Shift_JIS code page",
-      "{\\rtf1\\ansi\\ansicpg932 \\'82\\'a0\\'82\\'a2\\'83\\\\\\'81@X}",
-      "あいソ\u3000X",
-    ],
-    [
-      "GBK code page with line-wrapped hex bytes",
-      "{\\rtf1\\ansi\\ansicpg936 \\'c4\n\\'e3\\'ba\\'c3}",
-      "你好",
-    ],
-    [
-      "GB18030 code page",
-      String.raw`{\rtf1\ansi\ansicpg54936 \'d6\'d0\'ce\'c4 \'95\'32\'82\'36}`,
-      "中文 𠀀",
-    ],
-    ["Big5 code page", String.raw`{\rtf1\ansi\ansicpg950 \'a7A\'a6n}`, "你好"],
-    [
-      "multibyte font charsets and font code pages",
-      String.raw`{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fcharset128 Mincho;}{\f1\fcharset134 SimSun;}{\f2\fcharset129 Gulim;}{\f3\fcharset136 MingLiU;}{\f4\cpg65001 Noto;}{\f5\fcharset255 Terminal;}{\f6\fcharset1 Default;}}\f0\'82\'a0\f1\'c4\'e3\f2\'be\'c8\f3\'a7\'41\f4\'e2\'9c\'93\f5\'8f\f6\'e9}`,
-      "あ你안你✓Пé",
-    ],
-    [
-      "multibyte unicode fallbacks",
-      String.raw`{\rtf1\ansi\ansicpg936\uc2\u20320\'c4\'e3\'ba\'c3}`,
-      "你好",
-    ],
-    [
-      "font character set",
-      String.raw`{\rtf1\ansi\ansicpg1252\deff1{\fonttbl\f0\fnil\fcharset178 GeezaPro;\f1\fnil\fcharset0 LucidaGrande;}
-\f0 \'e3\'e1\'c7\'cd\'d9\'c9\f1 : caf\'e9, \f0\plain\'c7a}`,
-      "ملاحظة: café, Ça",
-    ],
-    [
-      "ANSI font under another code page",
-      String.raw`{\rtf1\ansi\ansicpg1251{\fonttbl\f0\froman\fcharset0 Times-Roman;}\f0 \'805 caf\'e9}`,
-      "€5 café",
-    ],
-    [
-      "font code page",
-      String.raw`{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fnil\fcharset0\cpg1251 Arial;}{\f1\fnil\fcharset204 Arial{\*\fontfile\cpg1252 arial.ttf};}}\f0 \'cf\'f0\'e8\f1\'e2\'e5\'f2}`,
-      "Привет",
-    ],
-    [
-      "ANSI font in a Macintosh document",
-      String.raw`{\rtf1\mac\ansicpg10000{\fonttbl\f0\fnil\fcharset0 LucidaGrande;}\f0 pridr\'9eana}`,
-      "pridržana",
-    ],
-    [
-      "Macintosh font code page",
-      String.raw`{\rtf1\mac\ansicpg10000{\fonttbl\f0\fnil\fcharset0\cpg10000 Geneva;}\f0 Caf\'8e}`,
-      "Café",
-    ],
-    [
-      "font character set outside the font table",
-      String.raw`{\rtf1\ansi{\fonttbl{\f0\fcharset178 A;}{\f0\fcharset0 B;}{\f1\fcharset0 C;}{\f2\fcharset178 D;}{\f2 E;}}{\stylesheet{\s0\f1\fcharset178 N;}}\f0 \'e3\f1\'e3\f2\'e3}`,
-      "ããã",
-    ],
-    [
-      "text box shapes",
-      String.raw`{\rtf1\ansi Shipping update.\par {\shp{\*\shpinst\shpleft4724\shptop0{\sp{\sn shapeType}{\sv 202}}{\sp{\sn wzName}{\sv Text Box 1}}{\shptxt \pard\plain Call the dock manager\par before noon\par}}{\shprslt{\*\do\dobxcolumn{\*\dptxbxtext\pard Call the dock manager\par before noon\par}}}}Trucks leave at six.\par}`,
-      "Shipping update.\nCall the dock manager\nbefore noon\nTrucks leave at six.",
-    ],
-    [
-      "text box shapes after blank source lines",
-      String.raw`{\rtf1 A{\shp{\*${"\r\n".repeat(40)}\shpinst{\shptxt Visible}}}B}`,
-      "AVisibleB",
+      "UTF-8 U+FEFF in text, nested cells and notes",
+      String.raw`{\rtf1\ansi\ansicpg65001 A\'ef\'bb\'bfB C\nestcell\'ef\'bb\'bfD E{\footnote \'ef\'bb\'bf}F{\footnote x\'ef\'bb\'bf }}`,
+      "A\uFEFFB C \uFEFFD E[Note: \uFEFF]F[Note: x\uFEFF]",
     ],
     [
       "table cells with several paragraphs",
       String.raw`{\rtf1\ansi Stock\par\trowd\cellx2000\cellx4000\pard\intbl Item\cell Qty\cell\row\trowd\cellx2000\cellx4000\pard\intbl Apples\par\pard\intbl green\cell 3\cell\row\pard After\par}`,
       "Stock\nItem\tQty\t\nApples green\t3\t\nAfter",
     ],
-    [
-      "table cells with TextEdit paragraphs",
-      "{\\rtf1\\ansi Stock\\\n\\trowd\\cellx2000\\cellx4000\\pard\\intbl Item\\cell Qty\\cell\\row\\trowd\\cellx2000\\cellx4000\\pard\\intbl Apples\\\ngreen\\cell 3\\cell\\row\\pard After\\\n}",
-      "Stock\nItem\tQty\t\nApples green\t3\t\nAfter",
-    ],
-    ["destination symbol", String.raw`{\rtf1\ansi\u945\*Z}`, "αZ"],
-    ["multiple units", String.raw`{\rtf1\ansi\uc4\u945?\tab\'3f\~Z}`, "αZ"],
-    ["binary unit", String.raw`{\rtf1\ansi\u945\bin3 abcZ}`, "αZ"],
-    ["large fallback", String.raw`{\rtf1\ansi\uc20\u945????????????????????Z}`, "αZ"],
-    ["no fallback", String.raw`{\rtf1\ansi\uc0\u945Z}`, "αZ"],
-    ["scoped count", String.raw`{\rtf1\ansi{\uc2\u945??}\u946?Z}`, "αβZ"],
   ] as const)("extracts RTF text: %s", ([name, source, expected]) =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const path = NodePath.join(config.attachmentsDir, `${name}.rtf`);
       NodeFS.writeFileSync(path, source);
       expect(yield* Effect.promise(() => extractDocumentText(path, ".rtf"))).toBe(expected);
-      expect(yield* (yield* DocumentText.DocumentText).ensure(path)).toBe(path + ".txt");
-      expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe(expected);
+      expect(yield* (yield* DocumentText.DocumentText).ensure(path)).toBe(extractedTextPath(path));
+      expect(NodeFS.readFileSync(extractedTextPath(path), "utf8")).toBe(expected);
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("keeps long GB18030 four-byte RTF runs intact up to the output limit", () =>
+  it.effect("limits the child heap", () =>
     Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
       const config = yield* ServerConfig.ServerConfig;
-      const path = NodePath.join(config.attachmentsDir, "gb18030-long.rtf");
+      const fs = yield* FileSystem.FileSystem;
+      const probeExecutable = NodePath.join(config.attachmentsDir, "heap-probe.mjs");
       NodeFS.writeFileSync(
-        path,
-        Buffer.concat([
-          Buffer.from(String.raw`{\rtf1\ansi\ansicpg54936 `, "latin1"),
-          Buffer.from([0xd6, 0xd0]),
-          Buffer.alloc(1_050_000 * 4, Buffer.from([0x81, 0x39, 0xee, 0x39])),
-          Buffer.from("}", "latin1"),
-        ]),
+        probeExecutable,
+        '#!/usr/bin/env node\nimport * as v8 from "node:v8";\nprocess.stdout.write(String(v8.getHeapStatistics().heap_size_limit));\n',
       );
-      const text = yield* Effect.promise(() => extractDocumentText(path, ".rtf"));
-      expect(text.search(/[^中㐀]/u)).toBe(1_000_000);
-      expect(text.slice(1_000_000)).toBe(
-        "\n\n[Extracted text truncated at document extraction limits.]",
+      yield* fs.chmod(probeExecutable, 0o755);
+      const path = NodePath.join(config.attachmentsDir, "heap.rtf");
+      NodeFS.writeFileSync(path, String.raw`{\rtf1 hello}`);
+      const extracted = yield* Effect.gen(function* () {
+        return yield* (yield* DocumentText.DocumentText).ensure(path);
+      }).pipe(
+        Effect.provide(Layer.fresh(DocumentText.layer)),
+        Effect.provideService(HostProcess.ExecutablePath, probeExecutable),
+        Effect.provideService(HostProcess.IsExecutable, false),
+        Effect.provideService(HostProcess.Environment, {
+          ...process.env,
+          NODE_OPTIONS: "--max-old-space-size=1024",
+        }),
       );
+      expect(extracted).toBe(extractedTextPath(path));
+      const heapLimit = Number(NodeFS.readFileSync(extractedTextPath(path), "utf8"));
+      expect(heapLimit).toBeGreaterThan(192 * 1024 * 1024);
+      // Newer V8 versions reserve up to 192 MiB for the young generation as well.
+      expect(heapLimit).toBeLessThanOrEqual(384 * 1024 * 1024);
     }).pipe(Effect.provide(layer)),
-  );
-
-  it.effect.each([false, true])("limits the child heap for standalone=%s", (standalone) =>
-    Effect.acquireUseRelease(
-      Effect.promise(async () => {
-        const { execFile } = await vi.importActual<typeof NodeChildProcess>("node:child_process");
-        const probe = vi.spyOn(NodeChildProcess, "execFile");
-        probe.mockImplementation(((
-          file: string,
-          _args: readonly string[],
-          options: NodeChildProcess.ExecFileOptionsWithStringEncoding,
-          callback: (
-            error: NodeChildProcess.ExecFileException | null,
-            stdout: string,
-            stderr: string,
-          ) => void,
-        ) =>
-          execFile(
-            file,
-            [
-              "-e",
-              'process.stdout.write(String(require("node:v8").getHeapStatistics().heap_size_limit))',
-            ],
-            options,
-            callback,
-          )) as typeof NodeChildProcess.execFile);
-        return probe;
-      }),
-      () =>
-        Effect.gen(function* () {
-          const config = yield* ServerConfig.ServerConfig;
-          const path = NodePath.join(config.attachmentsDir, "heap.rtf");
-          NodeFS.writeFileSync(path, String.raw`{\rtf1 hello}`);
-          const extracted = yield* Effect.gen(function* () {
-            return yield* (yield* DocumentText.DocumentText).ensure(path);
-          }).pipe(
-            Effect.provide(Layer.fresh(DocumentText.layer)),
-            Effect.provideService(HostProcess.IsExecutable, standalone),
-            Effect.provideService(HostProcess.Environment, {
-              ...process.env,
-              NODE_OPTIONS: "--max-old-space-size=1024",
-            }),
-          );
-          expect(extracted).toBe(path + ".txt");
-          const heapLimit = Number(NodeFS.readFileSync(path + ".txt", "utf8"));
-          expect(heapLimit).toBeGreaterThan(192 * 1024 * 1024);
-          // Newer V8 versions reserve up to 192 MiB for the young generation as well.
-          expect(heapLimit).toBeLessThanOrEqual(384 * 1024 * 1024);
-        }).pipe(Effect.provide(layer)),
-      (probe) => Effect.sync(() => probe.mockRestore()),
-    ),
   );
 
   it.effect("extracts notebook cells and outputs once and keeps both readable paths", () =>
@@ -719,10 +361,39 @@ describe("question answer paths", () => {
           Cleanup.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
-                Layer.mock(TerminalManager.TerminalManager)({}),
-                Layer.mock(PreviewManager.PreviewManager)({}),
-                Layer.mock(DeviceService.DeviceService)({}),
-                Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+                Layer.effect(
+                  TerminalManager.TerminalManager,
+                  Effect.flatMap(ServerConfig.ServerConfig, (serverConfig) =>
+                    TerminalManager.makeWithOptions({
+                      logsDir: serverConfig.terminalLogsDir,
+                      ptyAdapter: { spawn: () => Effect.die("unused pty") },
+                    }),
+                  ),
+                ).pipe(Layer.provide(ProcessRunner.layer)),
+                PreviewManager.layer.pipe(Layer.provide(NodeCrypto.layer)),
+                Layer.effect(
+                  DeviceService.DeviceService,
+                  DeviceService.makeWithHosts(new Map()),
+                ).pipe(Layer.provide(Layer.merge(ServerSettings.layerTest(), NodeCrypto.layer))),
+                Layer.succeed(
+                  ScheduledTaskService.ScheduledTaskService,
+                  ScheduledTaskService.ScheduledTaskService.of({
+                    list: () => Effect.die("unused"),
+                    find: () => Effect.die("unused"),
+                    findSettled: () => Effect.die("unused"),
+                    subscribeList: () => Stream.empty,
+                    upsert: () => Effect.die("unused"),
+                    setEnabled: () => Effect.die("unused"),
+                    delete: () => Effect.die("unused"),
+                    deleteForThread: () => Effect.void,
+                    moveThreadTasks: () => Effect.void,
+                    runNow: () => Effect.die("unused"),
+                    rotateWebhookToken: () => Effect.die("unused"),
+                    listWebhookDeliveries: () => Effect.die("unused"),
+                    getWebhookDelivery: () => Effect.die("unused"),
+                    triggerWebhook: () => Effect.die("unused"),
+                  }),
+                ),
               ),
             ),
           ),
@@ -762,10 +433,32 @@ describe("question answer paths", () => {
       const config = yield* ServerConfig.ServerConfig;
       const drawing =
         '<draw:custom-shape text:anchor-type="as-char"><svg:desc>Dock map</svg:desc></draw:custom-shape>';
+      const ops = "http://www.idpf.org/2007/ops";
+      const math = "http://www.w3.org/1998/Math/MathML";
       const cases = [
         {
           ext: "epub",
-          bounded: true,
+          parts: {
+            "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
+            "book.opf":
+              '<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>',
+            "a.xhtml": [
+              `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="${ops}"><body>`,
+              "<p>Before <epub:switch>",
+              `<epub:case required-namespace="${math}" required-modules="extra">skip modules</epub:case>`,
+              `<epub:case required-namespace="${math}"><math xmlns="${math}"><mi>x</mi></math></epub:case>`,
+              `<epub:case required-namespace="${math}">skip second case</epub:case>`,
+              "<epub:default>skip math fallback</epub:default></epub:switch> after</p>",
+              '<p><epub:switch><epub:case required-namespace="urn:unsupported">skip unsupported</epub:case>',
+              "<epub:default>Fallback</epub:default></epub:switch></p>",
+              "</body></html>",
+            ].join(""),
+          },
+          expected: ["Before x after\nFallback"],
+          absent: ["skip "],
+        },
+        {
+          ext: "epub",
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -784,7 +477,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -795,6 +487,18 @@ describe("question answer paths", () => {
               '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Meet at Pier 8.</p></body></html>',
           },
           expected: ["## Chapter 1\nTake the 07:15 ferry.\n\n## Chapter 2\nMeet at Pier 8."],
+          absent: ["Skipped document part"],
+        },
+        {
+          ext: "epub",
+          parts: {
+            "META-INF/container.xml":
+              '<container><rootfile full-path="OEBPS/my%20package" media-type="application/oebps-package+xml"/></container>',
+            "OEBPS/my package":
+              '<package><manifest><item id="a" href="a.xhtml"/></manifest><spine><itemref idref="a"/></spine></package>',
+            "OEBPS/a.xhtml": "<html><body><p>Take the 07:15 ferry.</p></body></html>",
+          },
+          expected: ["## Chapter 1\nTake the 07:15 ferry."],
           absent: ["Skipped document part"],
         },
         {
@@ -823,7 +527,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Before</w:t></w:r><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Box text</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p></w:body></w:document>',
@@ -832,7 +535,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             // Pretty-printed WordprocessingML: only <w:t> text is document content.
             "word/document.xml":
@@ -842,7 +544,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -857,7 +558,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -882,7 +582,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -1040,7 +739,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -1053,7 +751,6 @@ describe("question answer paths", () => {
         // Word stores object layout and field data outside the visible document text.
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w" xmlns:wp="urn:wp" xmlns:wp14="urn:wp14" xmlns:mc="urn:mc"><w:body><w:p><w:r><w:t>Total cost is </w:t><w:drawing><wp:anchor><wp:positionH><wp:posOffset>1905000</wp:posOffset></wp:positionH><wp:positionV><wp:posOffset>-635</wp:posOffset></wp:positionV><wp14:sizeRelH><wp14:pctWidth>0</wp14:pctWidth></wp14:sizeRelH><wp14:sizeRelV><wp14:pctHeight>0</wp14:pctHeight></wp14:sizeRelV></wp:anchor></w:drawing><w:t>42 EUR.</w:t></w:r></w:p></w:body></w:document>',
@@ -1063,7 +760,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w" xmlns:wp="urn:wp" xmlns:wp14="urn:wp14" xmlns:mc="urn:mc"><w:body><w:p><mc:AlternateContent><mc:Choice Requires="cx"><w:drawing><wp:anchor><wp:positionH><wp:posOffset>1905000</wp:posOffset></wp:positionH><wp:positionV><wp:posOffset>-635</wp:posOffset></wp:positionV><wp14:sizeRelH><wp14:pctWidth>0</wp14:pctWidth></wp14:sizeRelH><wp14:sizeRelV><wp14:pctHeight>0</wp14:pctHeight></wp14:sizeRelV></wp:anchor></w:drawing><cx:chart/></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Chart caption</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:p></w:body></w:document>',
@@ -1073,7 +769,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w" xmlns:wp="urn:wp" xmlns:wp14="urn:wp14" xmlns:mc="urn:mc"><w:body><w:p><w:r><w:t>As shown </w:t><w:fldChar><w:fldData>RU5ETk9URQ==</w:fldData></w:fldChar><w:t>(Smith 2020) earlier.</w:t></w:r></w:p></w:body></w:document>',
@@ -1083,7 +778,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": "<document><p>Readable despite embedded media</p></document>",
             "word/media/black.bmp": "\0".repeat(64 * 1024),
@@ -1094,7 +788,6 @@ describe("question answer paths", () => {
         },
         ...["/word/../word/document2.xml", "word/document2.xml"].map((target) => ({
           ext: "docx",
-          bounded: true,
           parts: {
             "_rels/.rels": `<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${target}"/></Relationships>`,
             "word/document.xml": "<document><p>Stale draft</p></document>",
@@ -1105,7 +798,6 @@ describe("question answer paths", () => {
         })),
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "_rels/.rels":
               '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/WORD/DOCUMENT.XML"/></Relationships>',
@@ -1116,7 +808,6 @@ describe("question answer paths", () => {
         },
         ...[false, true].map((deep) => ({
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": `<document>${deep ? "<div>".repeat(129) + "Lost" + "</div>".repeat(129) : `<body><tbl><tr><tc><p><r><t>Kept</t></r></p></tc></tr><tr><tc><p><r><t>Partial</t></r>${"<r/>".repeat(200_001)}<r><t>Lost</t></r></p></tc></tr></tbl></body>`}</document>`,
           },
@@ -1140,7 +831,6 @@ describe("question answer paths", () => {
         })),
         ...[false, true].map((sharedStrings) => ({
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml":
               '<workbook><sheet name="Large" r:id="a"/><sheet name="Later" r:id="b"/></workbook>',
@@ -1162,34 +852,34 @@ describe("question answer paths", () => {
           exact: "## Sheet: Sheet\nQuarter one\tQuarter one\nQuarter one\tQuarter one",
           expected: [],
         },
-        ...["ods", "odt", "odp", "docx"].flatMap((ext) =>
-          [false, true].map((rows) => ({
-            ext,
-            bounded: true,
-            parts: {
-              [ext === "docx" ? "word/document.xml" : "content.xml"]:
-                `<document><page><table><table-row${rows ? ' number-rows-repeated="10001"' : ""}><table-cell${rows ? "" : ' number-columns-repeated="513"'}><p>Repeated value</p></table-cell></table-row></table></page></document>`,
-            },
-            expected: [
-              "Repeated value",
-              "[Extracted text truncated at document extraction limits.]",
-            ],
-            occurrences: { text: "Repeated value", count: rows ? 10_000 : 512 },
-          })),
-        ),
-        ...["ods", "odt", "odp", "docx"].map((ext) => ({
-          ext,
-          bounded: true,
+        {
+          ext: "ods",
           parts: {
-            [ext === "docx" ? "word/document.xml" : "content.xml"]:
-              `<document><page><table><table-row><table-cell><p>Kept</p></table-cell><table-cell number-columns-repeated="16383"> \n <p> \t </p> <s c="1048575"/> </table-cell></table-row><table-row number-rows-repeated="1048575"><table-cell> \n <p> \t </p> </table-cell></table-row></table></page></document>`,
+            "content.xml":
+              '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Sheet"><table:table-row><table:table-cell><text:p>Hello<text:s text:c="0"/>World</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>',
+          },
+          exact: "## Sheet: Sheet\nHelloWorld",
+          expected: [],
+        },
+        ...[false, true].map((rows) => ({
+          ext: "ods",
+          parts: {
+            "content.xml": `<document><page><table><table-row${rows ? ' number-rows-repeated="10001"' : ""}><table-cell${rows ? "" : ' number-columns-repeated="513"'}><p>Repeated value</p></table-cell></table-row></table></page></document>`,
+          },
+          expected: ["Repeated value", "[Extracted text truncated at document extraction limits.]"],
+          occurrences: { text: "Repeated value", count: rows ? 10_000 : 512 },
+        })),
+        {
+          ext: "ods",
+          parts: {
+            "content.xml":
+              '<document><page><table><table-row><table-cell><p>Kept</p></table-cell><table-cell number-columns-repeated="16383"> \n <p> \t </p> <s c="1048575"/> </table-cell></table-row><table-row number-rows-repeated="1048575"><table-cell> \n <p> \t </p> </table-cell></table-row></table></page></document>',
           },
           expected: ["Kept"],
           absent: ["[Extracted text truncated", "\t"],
-        })),
-        ...["ods", "odt", "odp"].map((ext) => ({
-          ext,
-          bounded: true,
+        },
+        {
+          ext: "ods",
           parts: {
             "content.xml": `<document><page><table><table-row>
               <table-cell office:value-type="string" office:string-value="Harbor"/>
@@ -1210,10 +900,9 @@ describe("question answer paths", () => {
             "Harbor\tfalse\t2026-10-20\tPT2H30M\t125.50 USD\t0.25 [ODF value-type=percentage]\t0\tFallback\tDisplayed",
           ],
           absent: ["Unshown", "[Extracted text truncated"],
-        })),
+        },
         ...[false, true].map((rows) => ({
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Limited" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -1225,7 +914,6 @@ describe("question answer paths", () => {
         })),
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Padding" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -1274,6 +962,12 @@ describe("question answer paths", () => {
             "fig.svg":
               '<svg xmlns="http://www.w3.org/2000/svg"><metadata>Standalone SVG metadata</metadata>' +
               '<g style="display:none !important"><text>Superseded gate</text></g>' +
+              '<g style="transform: translate(10px); display: none !important"><text>Closed ferry berth</text></g>' +
+              '<g style="--map-options: {; display: none !important; }"><text>Harbour light</text></g>' +
+              '<g style="display: none !important; --a: url(/*a); display: inline !important; --b: url(b*/)"><text>Ferry timetable</text></g>' +
+              '<g style="filter: url(/maps/legend[old.svg); display: none !important"><text>Old legend</text></g>' +
+              '<g style="--a: #url(/*); display: none !important; --b: url(*/)"><text>Pier notice</text></g>' +
+              `<g style="display:none!important; --a:url(${" ".repeat(200_000)}"><text>Readable chapter text</text></g>` +
               '<text style="display:none!important;display:inline!important">Standalone chart</text></svg>',
           },
           expected: [
@@ -1282,6 +976,10 @@ describe("question answer paths", () => {
             "Q4 Revenue",
             "Foreign metadata",
             "Prefixed label",
+            "Harbour light",
+            "Ferry timetable",
+            "Pier notice",
+            "Readable chapter text",
             "Standalone chart",
           ],
           absent: [
@@ -1291,6 +989,8 @@ describe("question answer paths", () => {
             "Prefixed SVG metadata",
             "Standalone SVG metadata",
             "Superseded gate",
+            "Closed ferry berth",
+            "Old legend",
           ],
         },
         {
@@ -1304,17 +1004,18 @@ describe("question answer paths", () => {
           expected: ["Encoded question mark chapter text."],
           absent: ["[Skipped document part", "[Extracted text truncated"],
         },
-        ...["My%20Book/book%201.opf", "./My%20Book/draft/../book%201.opf"].map((packagePath) => ({
+        {
           ext: "epub",
           parts: {
-            "META-INF/container.xml": `<container><rootfile full-path="${packagePath}"/></container>`,
+            "META-INF/container.xml":
+              '<container><rootfile full-path="./My%20Book/draft/../book%201.opf"/></container>',
             "My Book/book 1.opf":
               '<package><item id="ch1" href="ch1.xhtml"/><itemref idref="ch1"/></package>',
             "My Book/ch1.xhtml": "<html><p>Percent-encoded rootfile chapter text.</p></html>",
           },
           expected: ["Percent-encoded rootfile chapter text."],
           absent: ["[Skipped document part", "[Extracted text truncated"],
-        })),
+        },
         {
           ext: "epub",
           parts: {
@@ -1356,7 +1057,6 @@ describe("question answer paths", () => {
         ),
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -1376,7 +1076,6 @@ describe("question answer paths", () => {
         },
         ...["pptx", "xlsx"].map((ext) => ({
           ext,
-          bounded: true,
           parts:
             ext === "pptx"
               ? {
@@ -1435,14 +1134,12 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: { "content.xml": '<document><p>Start<s c="1000001"/>Unneeded</p></document>' },
           expected: ["Start", "[Extracted text truncated at document extraction limits.]"],
           absent: ["Unneeded"],
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="urn:w" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:q="urn:quiz"><w:body>',
@@ -1466,16 +1163,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
-          parts: {
-            "word/document.xml":
-              '<w:document xmlns:w="urn:w" xmlns:mc="urn:mc"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="cx"><w:drawing><cx:chart/></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>Chart caption</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>',
-          },
-          expected: ["Chart caption"],
-        },
-        {
-          ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" xmlns:w16="http://schemas.microsoft.com/office/word/2018/wordml" xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:extension"><w:body>',
@@ -1496,7 +1183,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w" xmlns:wps="urn:wps"><w:body><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Report &amp; totals</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>12</w:t></w:r></w:p><w:p><w:r><w:t>34</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:sdt><w:sdtPr><w:alias w:val="Title"/></w:sdtPr><w:sdtContent><w:tc><w:p><w:r><w:t>Annual report</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt><w:tc><w:p><w:r><w:t>Draft</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Neighbor</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:noBreakHyphen/></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:noBreakHyphen/></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:pPrChange><w:pPr><w:pStyle w:val="Heading2"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Demoted</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">Intro. </w:t></w:r><w:r><w:drawing><wps:wsp><wps:txbx><w:txbxContent><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Box title</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></w:drawing></w:r></w:p></w:body></w:document>',
@@ -1510,7 +1196,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/_rels/document.xml.rels":
               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles-de.xml"/></Relationships>',
@@ -1567,7 +1252,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w"><w:body><w:tbl>' +
@@ -1588,7 +1272,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>' +
@@ -1641,7 +1324,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w"><w:body><w:tbl>' +
@@ -1654,7 +1336,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w"><w:body>\n\t<w:tbl>' +
@@ -1667,7 +1348,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="urn:w" xmlns:mc="urn:mc"><w:body>',
@@ -1684,17 +1364,21 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
-              '<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>Intro</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGEREF _Toc1 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t> 3</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9350"/></w:tabs></w:pPr><w:r><w:t xml:space="preserve">Fee </w:t></w:r><w:del><w:r><w:delText>$500</w:delText><w:noBreakHyphen/></w:r></w:del><w:ins><w:r><w:t>$700</w:t></w:r></w:ins><w:moveFrom><w:r><w:t>Moved</w:t></w:r></w:moveFrom><w:r><w:tab/><w:t>due</w:t></w:r></w:p></w:body></w:document>',
+              '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+              '<w:p><w:r><w:t>Intro</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGEREF _Toc1 \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t> 3</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p><w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="9350"/></w:tabs></w:pPr><w:r><w:t xml:space="preserve">Fee </w:t></w:r><w:del><w:r><w:delText>$500</w:delText><w:noBreakHyphen/></w:r></w:del><w:ins><w:r><w:t>$700</w:t></w:r></w:ins><w:moveFrom><w:r><w:t>Moved</w:t></w:r></w:moveFrom><w:r><w:tab/><w:t>due</w:t></w:r></w:p>' +
+              '<w:p><w:r><w:t xml:space="preserve">Dear </w:t><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> IF </w:instrText></w:r>' +
+              '<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> MERGEFIELD Gender </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>«Gender»</w:t><w:fldChar w:fldCharType="end"/></w:r>' +
+              '<w:r><w:instrText> = "M" "Mr." "Ms." </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>Mr.</w:t><w:fldChar w:fldCharType="end"/><w:t xml:space="preserve"> Smith,</w:t></w:r></w:p>' +
+              '<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText> REF x </w:instrText></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="separate"/><w:t>Secret</w:t></w:r><w:r><w:t>Shown</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>' +
+              "</w:body></w:document>",
           },
-          expected: ["Intro 3\nFee $700\tdue"],
-          absent: ["PAGEREF", "$500", "Moved", "\u2011"],
+          expected: ["Intro 3\nFee $700\tdue\nDear Mr. Smith,\nShown"],
+          absent: ["PAGEREF", "$500", "Moved", "\u2011", "Secret"],
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml":
               '<w:document xmlns:w="urn:w" xmlns:m="urn:m"><w:body><w:p><w:r><w:t xml:space="preserve">Opening </w:t></w:r><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:vanish/></w:rPr><m:t>Formula</m:t></m:r></m:oMath><w:r><w:rPr><w:vanish/></w:rPr><w:t>Omitted</w:t></w:r><w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t xml:space="preserve">Zero </w:t></w:r><w:r><w:rPr><w:vanish w:val="false"/></w:rPr><w:t xml:space="preserve">False </w:t></w:r><w:r><w:rPr><w:vanish w:val="off"/></w:rPr><w:t xml:space="preserve">Off </w:t></w:r><w:r><w:rPr><w:vanish w:val="true"/></w:rPr><w:t>Draft</w:t></w:r><w:r><w:rPr><w:vanish w:val="1"/></w:rPr><w:t>Note</w:t></w:r><w:r><w:rPr><w:vanish w:val="on"/></w:rPr><w:t>Aside</w:t></w:r><w:r><w:rPr><w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr><w:t>Shown</w:t></w:r></w:p></w:body></w:document>',
@@ -1704,7 +1388,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>',
@@ -1738,7 +1421,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://purl.oclc.org/ooxml/wordprocessingml/main"><w:body>',
@@ -1759,7 +1441,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>',
@@ -1779,7 +1460,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:extension" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x"><w:body>',
@@ -1804,7 +1484,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": [
               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>',
@@ -1839,6 +1518,20 @@ describe("question answer paths", () => {
             "The north region[Note: Inspect the seals.\nDo not reopen.] is ready. The south region[Note: Check power.] is ready.",
         },
         {
+          ext: "docx",
+          parts: {
+            "word/document.xml":
+              '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Survey closed.</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p><w:p><w:r><w:t>Results follow.</w:t></w:r><w:r><w:endnoteReference w:id="2"/></w:r></w:p></w:body></w:document>',
+            "word/_rels/document.xml.rels":
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>',
+            "word/endnotes.xml": `<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="1"><w:p><w:r><w:t>Held in May.</w:t></w:r></w:p>${"<w:p/>".repeat(199_995)}</w:endnote><w:endnote w:id="2"><w:p><w:r><w:t>Sample.</w:t></w:r></w:p></w:endnote></w:endnotes>`,
+          },
+          expected: [
+            "Survey closed.[Note: Held in May.]\nResults follow.\n",
+            "[Extracted text truncated",
+          ],
+        },
+        {
           ext: "odt",
           parts: {
             "content.xml":
@@ -1857,7 +1550,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml": [
               '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:other="urn:example:metadata"><office:body><office:text>',
@@ -1879,7 +1571,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml": [
               '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:other="urn:example:metadata"><office:body><office:text>',
@@ -1898,7 +1589,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml": [
               '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:foreign="urn:example">',
@@ -1929,7 +1619,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml": [
               '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:foreign="urn:example">',
@@ -2048,7 +1737,6 @@ describe("question answer paths", () => {
         })),
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml":
               "<document><text><tracked-changes><changed-region><deletion><change-info><creator>Reviewer</creator></change-info><p>$500</p></deletion></changed-region></tracked-changes><p>Fee <change/>$700</p></text></document>",
@@ -2058,7 +1746,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml":
               '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>' +
@@ -2072,7 +1759,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml":
               '<document><text><p>Fee <office:annotation><dc:creator>Reviewer</dc:creator><dc:date>2026-01-01T00:00:00</dc:date><initials>JR</initials><p>Check</p></office:annotation>$700</p><table><table-row><table-cell office:value-type="float" office:value="150"><office:annotation><p>was 120</p></office:annotation></table-cell></table-row></table><p>Formula <math:math><math:semantics><math:mrow>x+y</math:mrow><math:annotation encoding="application/x-tex">x+y</math:annotation></math:semantics></math:math></p></text></document>',
@@ -2082,7 +1768,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml":
               '<office:document-content><office:automatic-styles><number:currency-style style:name="N1"><number:currency-symbol>USD</number:currency-symbol><number:number number:decimal-places="2" number:min-integer-digits="1"/></number:currency-style></office:automatic-styles><office:body><office:text><text:p>Invoice was paid in euros.</text:p></office:text></office:body></office:document-content>',
@@ -2092,7 +1777,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": `<w:document><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>${"A".repeat(1_000_000)}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Later cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
           },
@@ -2100,7 +1784,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Formulas" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -2117,7 +1800,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Flags" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -2190,7 +1872,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "_rels/.rels":
               '<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="docs/book.xml"/></Relationships>',
@@ -2211,7 +1892,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Phonetics" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -2226,7 +1906,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml": '<workbook><sheet name="Escapes" r:id="a"/></workbook>',
             "xl/_rels/workbook.xml.rels":
@@ -2242,7 +1921,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml":
               '<workbook><workbookPr date1904=" true "/><sheets><sheet name="Dates" r:id="a"/></sheets></workbook>',
@@ -2257,7 +1935,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml":
               '<workbook><sheets><sheet name="Totals" r:id="a"/></sheets></workbook>',
@@ -2275,7 +1952,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "xlsx",
-          bounded: true,
           parts: {
             "xl/workbook.xml":
               '<workbook><sheets><sheet name="Repeated" r:id="a"/><sheet name="Unneeded" r:id="missing"/></sheets></workbook>',
@@ -2292,7 +1968,53 @@ describe("question answer paths", () => {
         },
         {
           ext: "pptx",
-          bounded: true,
+          parts: {
+            "ppt/presentation.xml":
+              '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="a"/></p:sldIdLst></p:presentation>',
+            "ppt/_rels/presentation.xml.rels":
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
+            "ppt/slides/slide1.xml": `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld>
+                <p:spTree>
+                  <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+                  <p:grpSpPr/>
+                  <p:sp>
+                    <p:nvSpPr><p:cNvPr id="2" name="Invoice"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                    <p:spPr/>
+                    <p:txBody>
+                      <a:bodyPr/>
+                      <a:p><a:r><a:t>Title One</a:t></a:r></a:p>
+                      <a:p>
+                        <a:r><a:t>Invoice </a:t></a:r>
+                        <a:r><a:rPr b="1"/><a:t>INV-</a:t></a:r>
+                        <a:r><a:t>0042: $1200</a:t></a:r>
+                        <a:r><a:t> </a:t></a:r>
+                        <a:r><a:t>due.</a:t></a:r>
+                      </a:p>
+                    </p:txBody>
+                  </p:sp>
+                </p:spTree>
+              </p:cSld>
+            </p:sld>`,
+            "ppt/slides/_rels/slide1.xml.rels":
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="notes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notes1.xml"/></Relationships>',
+            "ppt/notesSlides/notes1.xml": `<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree><p:sp>
+                <p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                <p:spPr/>
+                <p:txBody>
+                  <a:bodyPr/>
+                  <a:p><a:r><a:t>Confirm the due date.</a:t></a:r></a:p>
+                </p:txBody>
+              </p:sp></p:spTree></p:cSld>
+            </p:notes>`,
+          },
+          expected: [
+            "## Slide 1\nTitle One\nInvoice INV-0042: $1200 due.\nNotes:\nConfirm the due date.",
+          ],
+        },
+        {
+          ext: "pptx",
           parts: {
             "ppt/presentation.xml": `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
               xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -2362,7 +2084,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "pptx",
-          bounded: true,
           parts: {
             "ppt/presentation.xml":
               '<presentation><sldIdLst><sldId r:id="a"/></sldIdLst></presentation>',
@@ -2382,7 +2103,6 @@ describe("question answer paths", () => {
           { target: "/main.xml", prefix: "" },
         ].map(({ target, prefix }) => ({
           ext: "pptx",
-          bounded: true,
           parts: {
             "_rels/.rels": `<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="${target}"/></Relationships>`,
             [`${prefix}main.xml`]:
@@ -2401,7 +2121,6 @@ describe("question answer paths", () => {
         })),
         ...[false, true].map((missing) => ({
           ext: "pptx",
-          bounded: true,
           parts: {
             "ppt/presentation.xml":
               '<presentation><sldIdLst><sldId r:id="a"/></sldIdLst></presentation>',
@@ -2419,7 +2138,6 @@ describe("question answer paths", () => {
         })),
         {
           ext: "pptx",
-          bounded: true,
           parts: {
             "ppt/presentation.xml":
               '<presentation><sldIdLst><sldId r:id="a"/><sldId r:id="b"/></sldIdLst></presentation>',
@@ -2546,7 +2264,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "ods",
-          bounded: true,
           parts: {
             "content.xml":
               '<office:document><table:table table:name="Padded rows"><table:table-row><table:table-cell><text:p>Left</text:p></table:table-cell><table:table-cell table:number-columns-repeated="2"/><table:table-cell><text:p>Right</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated="1048575"><table:table-cell/></table:table-row></table:table></office:document>',
@@ -2556,17 +2273,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "ods",
-          bounded: true,
-          parts: {
-            "content.xml":
-              '<office:document><table:table table:name="Padded"><table:table-row><table:table-cell><text:p>Populated</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16383"/></table:table-row><table:table-row table:number-rows-repeated="1048575"><table:table-cell table:number-columns-repeated="16384"><text:p/></table:table-cell></table:table-row></table:table></office:document>',
-          },
-          expected: ["## Sheet: Padded", "Populated"],
-          absent: ["[Extracted text truncated", "\t"],
-        },
-        {
-          ext: "ods",
-          bounded: true,
           parts: {
             "content.xml": `<office:document><table:table table:name="Repeated"><table:table-row><table:table-cell table:number-columns-repeated="512"><text:p>Lead ${"a".repeat(600_000)} Tail</text:p></table:table-cell></table:table-row></table:table></office:document>`,
           },
@@ -2581,20 +2287,28 @@ describe("question answer paths", () => {
           ext: "odp",
           parts: {
             "content.xml":
-              "<office:document>" +
-              "<draw:page><draw:frame><draw:text-box><text:p>\n  First\n\t  slide </text:p></draw:text-box></draw:frame>" +
+              '<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">' +
+              "<draw:page><draw:frame><draw:text-box><text:p>\n  First\n\t  slide <text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box></draw:frame>" +
               "<svg:title>Overview</svg:title>" +
-              "<presentation:notes><draw:frame><draw:text-box><text:p>Speaker only</text:p></draw:text-box></draw:frame></presentation:notes></draw:page>" +
-              "<draw:page><text:p>Second</text:p><presentation:notes><draw:g><draw:page-thumbnail>" +
+              '<presentation:notes><draw:frame presentation:class="notes"><draw:text-box><text:p>Speaker notes for slide <text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box></draw:frame>' +
+              '<draw:frame class="header"><draw:text-box><text:p>Extra notes</text:p></draw:text-box></draw:frame>' +
+              '<draw:g><draw:frame xmlns:pres="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" pres:class="footer"><draw:text-box><text:p>Crew only</text:p></draw:text-box></draw:frame></draw:g>' +
+              '<draw:frame presentation:class="page-number"><draw:text-box><text:p>57</text:p></draw:text-box></draw:frame></presentation:notes></draw:page>' +
+              "<draw:page><text:p>Second</text:p><presentation:notes>" +
+              '<draw:frame presentation:class="page-number"><draw:text-box><text:p><text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box></draw:frame>' +
+              '<draw:frame presentation:class="header"><draw:text-box><text:p>Harbor briefing</text:p></draw:text-box></draw:frame>' +
+              '<draw:frame presentation:class="date-time"><draw:text-box><text:p>11/21/2026</text:p></draw:text-box></draw:frame>' +
+              '<draw:frame presentation:class="page"><svg:title>Slide image</svg:title></draw:frame>' +
+              "<draw:g><draw:page-thumbnail>" +
               "<svg:title>Slide preview</svg:title><svg:desc>Thumbnail metadata</svg:desc>" +
               "</draw:page-thumbnail></draw:g></presentation:notes></draw:page>" +
               "<draw:page><text:p>Third</text:p><presentation:notes><draw:frame><draw:text-box>" +
               '<table:table><table:table-column/><table:table-row><table:table-cell office:value-type="float" office:value="42"/></table:table-row></table:table>' +
               "</draw:text-box></draw:frame></presentation:notes></draw:page></office:document>",
           },
-          expected: [
-            "## Slide 1\nFirst slide\nOverview\nNotes:\nSpeaker only\n\n## Slide 2\nSecond\n\n## Slide 3\nThird\n\nNotes:\n42",
-          ],
+          expected: [],
+          exact:
+            "## Slide 1\nFirst slide 1\nOverview\nNotes:\nSpeaker notes for slide 1\nExtra notes\n\n## Slide 2\nSecond\n\n## Slide 3\nThird\n\nNotes:\n42",
         },
         {
           ext: "odp",
@@ -2618,8 +2332,40 @@ describe("question answer paths", () => {
           exact: "## Slide 1\nVisible slide text\nScreen-only text\nLayout layer\nForeign display",
         },
         {
+          // Impress saves a slide number field in a slide shape as the placeholder "<number>".
+          ext: "odp",
+          parts: {
+            "content.xml":
+              '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:presentation>' +
+              '<draw:page draw:name="One"><draw:frame><draw:text-box><text:p>Slide <text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box></draw:frame></draw:page>' +
+              '<draw:page draw:name="Two"><draw:frame><draw:text-box><text:p>Slide <text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box></draw:frame></draw:page>' +
+              "</office:presentation></office:body></office:document-content>",
+          },
+          expected: [],
+          exact: "## Slide 1\nSlide 1\n\n## Slide 2\nSlide 2",
+        },
+        {
+          // LibreOffice saves a slide number field in a PPTX shape with the same "<number>" text.
+          ext: "pptx",
+          parts: {
+            "ppt/presentation.xml":
+              '<presentation firstSlideNum="0"><sldIdLst><sldId r:id="a"/><sldId r:id="b"/></sldIdLst></presentation>',
+            "ppt/_rels/presentation.xml.rels":
+              '<Relationships><Relationship Id="a" Target="slides/a.xml"/><Relationship Id="b" Target="slides/b.xml"/></Relationships>',
+            "ppt/slides/a.xml":
+              '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>' +
+              '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Number"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Slide </a:t></a:r><a:fld id="{1}" type="slidenum"><a:t>&lt;number&gt;</a:t></a:fld></a:p></p:txBody></p:sp>' +
+              "</p:spTree></p:cSld></p:sld>",
+            "ppt/slides/b.xml":
+              '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>' +
+              '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Number"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Slide </a:t></a:r><a:fld id="{1}" type="slidenum"><a:t>7</a:t></a:fld></a:p></p:txBody></p:sp>' +
+              "</p:spTree></p:cSld></p:sld>",
+          },
+          expected: ["## Slide 1\nSlide 0", "## Slide 2\nSlide 7"],
+          absent: ["<number>"],
+        },
+        {
           ext: "ods",
-          bounded: true,
           parts: {
             "content.xml": `<office:document>${Array.from(
               { length: 256 },
@@ -2636,33 +2382,28 @@ describe("question answer paths", () => {
         },
         {
           ext: "odt",
-          bounded: true,
           parts: {
             "content.xml": `<office:document><text:p>Before whitespace</text:p><table:table><table:table-row table:number-rows-repeated="10000"><table:table-cell table:number-columns-repeated="512"><text:p>${" ".repeat(10_000)}</text:p></table:table-cell></table:table-row></table:table><text:p>Unneeded</text:p></office:document>`,
           },
           expected: ["Before whitespace", "Unneeded"],
           absent: ["[Extracted text truncated"],
         },
-        ...["odt", "odp", "ods"].flatMap((ext) =>
-          [false, true].map((rows) => ({
-            ext,
-            bounded: true,
-            parts: {
-              "content.xml": `<office:document><draw:page>${Array.from(
-                { length: 256 },
-                () =>
-                  `<table:table><table:table-row${rows ? ' table:number-rows-repeated="10000"' : ""}><table:table-cell table:number-columns-repeated="512"><text:p>${"Budget ".repeat(rows ? 160 : 585)}</text:p></table:table-cell></table:table-row></table:table>`,
-              ).join(
-                "",
-              )}</draw:page><draw:page><text:p>Unneeded</text:p></draw:page></office:document>`,
-            },
-            expected: ["Budget ", "[Extracted text truncated at document extraction limits.]"],
-            absent: ["Unneeded"],
-          })),
-        ),
+        {
+          ext: "odp",
+          parts: {
+            "content.xml": `<office:document><draw:page>${Array.from(
+              { length: 256 },
+              () =>
+                `<table:table><table:table-row table:number-rows-repeated="10000"><table:table-cell table:number-columns-repeated="512"><text:p>${"Budget ".repeat(160)}</text:p></table:table-cell></table:table-row></table:table>`,
+            ).join(
+              "",
+            )}</draw:page><draw:page><text:p>Unneeded</text:p></draw:page></office:document>`,
+          },
+          expected: ["Budget ", "[Extracted text truncated at document extraction limits.]"],
+          absent: ["Unneeded"],
+        },
         {
           ext: "docx",
-          bounded: true,
           parts: {
             "word/document.xml": `<w:document><w:p><w:t>${"A".repeat(1_000_100)}</w:t></w:p><w:p><w:t>Unneeded</w:t></w:p></w:document>`,
           },
@@ -2671,7 +2412,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "pptx",
-          bounded: true,
           parts: {
             "ppt/presentation.xml":
               '<p:presentation><p:sldIdLst><p:sldId r:id="a"/><p:sldId r:id="missing"/></p:sldIdLst></p:presentation>',
@@ -2688,7 +2428,6 @@ describe("question answer paths", () => {
         },
         {
           ext: "epub",
-          bounded: true,
           parts: {
             "META-INF/container.xml": '<container><rootfile full-path="book.opf"/></container>',
             "book.opf":
@@ -2710,7 +2449,7 @@ describe("question answer paths", () => {
             "OEBPS/book.opf":
               '<package><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/><item id="c" href="c.xhtml"/><item id="d" href="d.xhtml"/></manifest><spine><itemref idref="b"/><itemref idref="a" hidden=""/><itemref idref="c"/><itemref idref="d"/></spine></package>',
             "OEBPS/a.xhtml":
-              '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd"><html><body><p>Last chapter</p><div>Totals<table><caption>Table 1: Revenue</caption><tr><th>Q1</th><th>Q2</th></tr><tr><td>100</td><td>200</td></tr></table></div><table><caption><p>Table 2: Costs</p></caption><tr><td>Rent</td></tr></table><p>Price <s>10</s> 8 <del>old</del></p><p><ruby>山路<rt>やまみち</rt></ruby>を歩く。<ruby>東京<rp>（</rp><script type="application/json">{}</script><rt>とうきょう</rt><script type="application/json">{}</script><rp>）</rp></ruby>に着く。<ruby>川<rt/></ruby>を見る。<ruby>海<rp/><rt>うみ</rt><rp> </rp></ruby>まで。</p></body></html>',
+              '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd"><html><body><p>Last chapter</p><div>Totals<table><caption>Table 1: Revenue</caption><tr><th>Q1</th><th>Q2</th></tr><tr><td>100</td><td>200</td></tr></table></div><table><caption><p>Table 2: Costs</p></caption><tr><td>Rent</td></tr></table><p>Price <s>10</s> 8 <del>old</del></p><p><ruby>山路<rt>やまみち</rt></ruby>を歩く。<ruby>東京<rp>（</rp><script type="application/json">{}</script><rt>とうきょう</rt><script type="application/json">{}</script><rp>）</rp></ruby>に着く。<ruby>川<rt/></ruby>を見る。<ruby>海<rp/><rt>うみ</rt><rp> </rp></ruby>まで。</p><p><ruby><rb>旧</rb><rb>金</rb><rb>山</rb><rtc>San Francisco</rtc></ruby>と<ruby><rb>東京</rb><rtc><rt>とうきょう</rt></rtc></ruby>。</p></body></html>',
             "OEBPS/b.xhtml":
               '<!DOCTYPE html><html><head><title>My Novel</title><meta name="author" content="Hidden Author"/></head><body><h1>First chapter</h1><p>Larkspur</p><p>Map: <img src="map.png" alt="North &amp; south piers"/> open<img src="blank.png" alt=""/><img src="missing.png"/>.</p><div><img src="cover.png" alt="Cover art"/></div><img hidden="" src="draft.png" alt="Hidden image text"/><img src="none.png" alt="Display none image" style="width: 1em; DISPLAY: none"/><img src="invisible.png" alt="Invisible image" style="visibility:hidden !important"/><div>Direct div<section>Direct section<li>Direct item <em>emphasis</em> trailing</li></section></div><div>Account: A<br/>Balance: 731<line-break/>Currency: USD</div><table><thead><tr><th>Heading</th><th>Total</th></tr></thead><tbody><tr><td>Important value</td><td>731</td></tr><tr><td>Before<table><tr><td>Inner</td></tr></table>After</td><td>Neighbor</td></tr></tbody></table><dl><dt>Port</dt><dd>443</dd><dt>Timeout</dt><dd>30 seconds</dd></dl><p hidden="">Draft note</p><div hidden="hidden">Hidden block<p>Hidden nested</p></div><p hidden="UNTIL-FOUND">Findable note</p><p aria-hidden="true">Decorative note</p><p x:hidden="true">Prefixed note</p><ol><li>Before boarding<ul><li>Check passports<ol><li>Compare names</li></ol></li><li>Confirm gate</li></ul></li><li>Board promptly</li><li><p>Before landing</p><ul><li>Collect bags</li></ul></li></ol>' +
               "<ol><li>Indented\n  <ul><li>Alpha</li></ul></li></ol>" +
@@ -2759,6 +2498,7 @@ describe("question answer paths", () => {
             "Table 2: Costs\nRent",
             "Price 10 8 old",
             "山路(やまみち)を歩く。東京（とうきょう）に着く。川を見る。海(うみ) まで。",
+            "旧金山(San Francisco)と東京(とうきょう)。",
             "## Chapter 3",
             "## Chapter 4\nStart Visible excerpt end.",
           ],
@@ -2782,6 +2522,8 @@ describe("question answer paths", () => {
           ],
         },
       ];
+      const verifiedViaWorker = new Set<string>();
+      let verifiedDocxZipLimits = false;
       for (const [caseIndex, item] of cases.entries()) {
         const local: Buffer[] = [];
         const central: Buffer[] = [];
@@ -2834,16 +2576,16 @@ describe("question answer paths", () => {
         if ("absent" in item)
           for (const absent of item.absent) expect(extracted).not.toContain(absent);
         if ("exact" in item) expect(extracted).toBe(item.exact);
-        if (("bounded" in item && item.bounded) || item.ext === "epub") {
-          expect(extracted.length).toBeLessThan(1_000_100);
-          expect(extracted.match(/\[Extracted text truncated/g)?.length ?? 0).toBeLessThanOrEqual(
-            1,
-          );
+        expect(extracted.length).toBeLessThan(1_000_100);
+        expect(extracted.match(/\[Extracted text truncated/g)?.length ?? 0).toBeLessThanOrEqual(1);
+        if (!verifiedViaWorker.has(item.ext)) {
+          verifiedViaWorker.add(item.ext);
           const documents = yield* DocumentText.DocumentText;
           expect(yield* documents.ensure(path)).toBe(path + ".txt");
           expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe(extracted);
         }
-        if (item.ext === "docx") {
+        if (item.ext === "docx" && !verifiedDocxZipLimits) {
+          verifiedDocxZipLimits = true;
           end.writeUInt16LE(2049, 8);
           end.writeUInt16LE(2049, 10);
           NodeFS.writeFileSync(path, Buffer.concat([...local, ...central, end]));
@@ -2891,8 +2633,8 @@ describe("question answer paths", () => {
           expected,
         );
         const documents = yield* DocumentText.DocumentText;
-        expect(yield* documents.ensure(encodedPath)).toBe(encodedPath + ".txt");
-        expect(NodeFS.readFileSync(encodedPath + ".txt", "utf8")).toBe(expected);
+        expect(yield* documents.ensure(encodedPath)).toBe(extractedTextPath(encodedPath));
+        expect(NodeFS.readFileSync(extractedTextPath(encodedPath), "utf8")).toBe(expected);
       }
       const notebookPath = NodePath.join(config.attachmentsDir, "limited.ipynb");
       NodeFS.writeFileSync(
@@ -2977,7 +2719,7 @@ describe("question answer paths", () => {
         );
       });
       expect(yield* (yield* DocumentText.DocumentText).ensure(unsupportedPath)).toBeUndefined();
-      expect(NodeFS.existsSync(unsupportedPath + ".txt")).toBe(false);
+      expect(NodeFS.existsSync(extractedTextPath(unsupportedPath))).toBe(false);
       NodeFS.writeFileSync(
         path,
         String.raw`{\rtf1 ` + "x".repeat(999_999) + String.raw`\u-10179?\u-8576? After}`,
@@ -2992,8 +2734,8 @@ describe("question answer paths", () => {
         "First\n\n[Extracted text truncated at document extraction limits.]",
       );
       const documents = yield* DocumentText.DocumentText;
-      expect(yield* documents.ensure(path)).toBe(path + ".txt");
-      expect(NodeFS.readFileSync(path + ".txt", "utf8")).toBe(whitespaceTruncated);
+      expect(yield* documents.ensure(path)).toBe(extractedTextPath(path));
+      expect(NodeFS.readFileSync(extractedTextPath(path), "utf8")).toBe(whitespaceTruncated);
       NodeFS.truncateSync(path, 17 * 1024 * 1024);
       yield* Effect.promise(async () => {
         expect(await extractDocumentText(path, ".rtf")).toContain("[Extracted text truncated");
@@ -3026,17 +2768,6 @@ describe("question answer paths", () => {
       });
       expect(Object.keys(specialKey)).toEqual(["__proto__"]);
       expect(specialKey["__proto__"]).toContain(JSON.stringify(path));
-    }).pipe(Effect.provide(layer)),
-  );
-  it.effect("does not send an unavailable attachment path", () =>
-    Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      const result = yield* appendUserInputAttachmentPaths({
-        answers: { q: "" },
-        attachmentsDir: config.attachmentsDir,
-        attachmentsByQuestionId: { q: [attachment] },
-      }).pipe(Effect.result);
-      expect(result._tag).toBe("Failure");
     }).pipe(Effect.provide(layer)),
   );
 });

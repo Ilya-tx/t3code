@@ -46,6 +46,28 @@ Accordingly, **upstream's native per-message Read Aloud is kept 100% intact**, a
 
 ---
 
-## Merge Conflicts & Resolutions
+## Merge Conflicts & Resolutions (31 Files)
 
-*(To be filled in after merging `upstream/main`.)*
+All 31 conflicts from merging `upstream/main` (`93b0187137`) into `sync/upstream-14dec` were resolved by adopting upstream's structure and re-applying the fork's distinct behaviour on top:
+
+1. `packages/shared/src/readAloud.ts` (add/add): Kept upstream's static per-message word-offset extractor at `src/readAloud.ts` (`./read-aloud`); moved fork's streaming sentence splitter (`extractSpeakable`, `READ_ALOUD_MAX_REPLY_CHARS`) to `packages/shared/src/liveReadAloud.ts` and mapped `./readAloud` in `packages/shared/package.json` to `./src/liveReadAloud.ts`.
+2. `packages/shared/src/readAloud.test.ts` (add/add): Kept upstream's test suite at `src/readAloud.test.ts`; moved fork's streaming sentence splitter tests to `packages/shared/src/liveReadAloud.test.ts`.
+3. `packages/contracts/src/readAloud.ts` (add/add): Kept upstream's full native Read Aloud contracts and appended the fork's non-colliding live-voice schemas (`READ_ALOUD_MAX_REQUEST_CHARS`, `ReadAloudRequest`, `READ_ALOUD_PREPARE_MAX_CHARS`, `ReadAloudCleanupPromptSettings`, `ReadAloudPrepareRequest`, `ReadAloudPrepareResult`, `DEFAULT_READ_ALOUD_CLEANUP_PROMPT`, `ReadAloudStatus`, `ReadAloudError`).
+4. `packages/contracts/src/settings.ts` (content): Adopted upstream's `ClientSettingsPatch = Partial<ClientSettings>` (dropping the fork's removed struct duplication), keeping all 5 fork fields (`readAloudEnabled`, `readAloudCleanupEnabled`, `readAloudCleanupPrompt`, `readAloudHandsFree`, `readAloudHandsFreeSilenceMs`) in `ClientSettingsSchema` alongside upstream's `readAloud` preference.
+5. `packages/contracts/src/settings.test.ts` (content): Adopted upstream's pruned test structure and kept the two fork test cases (speakable cleanup defaults/bounds and hands-free silence delay defaults/bounds) updated to use `decodeClientSettings`.
+6. `packages/provider-core/src/server/orchestrationInstructions.ts` (content): Kept both upstream's `t3_theme_set` / `themeRouting` guidance and the fork's `watchdog_run` guidance bullet.
+7. `packages/client-runtime/src/voice-input/environment.ts` (content): Combined upstream's `SpeechSynthesisError`/`OpenRouterSignInError` imports & guards with the fork's `ReadAloudError` guard and `READ_ALOUD_*_TIMEOUT_MS` constants.
+8. `packages/client-runtime/src/voice-input/environment.test.ts` (content): Combined upstream's imports with fork's `prepareReadAloud` import; preserved all upstream and fork test cases.
+9. `apps/server/src/server.ts` (content): Used upstream's `OpenRouterSignIn`/`CloudSpeech` layer composition and added `Layer.provide(ReadAloud.layer.pipe(Layer.provide(ProcessRunner.layer)))` without duplicating `CloudSpeech.layer`.
+10. `apps/server/src/speech/http.ts` (content): Combined upstream's `OpenRouterSignIn`, `ServerEnvironment`, and `LocalSpeechSynthesis` imports with fork's `ReadAloud` and `ReadAloudCleanup` imports.
+11. `apps/server/src/speech/http.test.ts` (content): Adopted upstream's `makeVoiceRoutes` helper (zero `Layer.mock`), added `makeReadAloud` and optional `textGeneration` overrides, kept upstream's typed-error test, and ported both fork HTTP tests (`/api/voice/read-aloud` operator gate + `/api/voice/read-aloud/prepare` fallback) onto `makeVoiceRoutes`.
+12. `apps/server/src/orchestration-v2/Orchestrator.ts` (content): Kept both upstream's `withoutParentSpan` import and fork's `ThreadStopHooks` import.
+13. `apps/server/src/orchestration-v2/ThreadStop.test.ts` (modify/delete): Dropped the deleted mock-soup test file (upstream deleted it in `fe5a0bc67c`) in favour of clean non-mock coverage of `ThreadStopHooks` / watchdog stop hooks.
+14. `apps/server/src/provider/agentContextBudget.json` (content): Reconciled byte budgets for upstream + fork watchdog instructions/tools (tightened to exact measured values during verification).
+15. `apps/web/src/speech/requestMicrophone.test.ts` (content): Kept fork's tests matching the fork's echo-cancellation/noise-suppression constraints (`PROCESSING`) in `requestMicrophone.ts`, including `NotReadableError` and system-default fallback recovery.
+16. `apps/web/src/speech/useEnvironmentSpeechInput.ts` (content): Preserved upstream's `rawAudio` availability logic and `inlineSetup` destructuring while re-applying fork's `ready: available && grantId !== null` return field for hands-free gating.
+17. `apps/web/src/components/sidebar/mainAppLocation.ts` (content): Added `agents` into upstream's `/^\/(pull-requests|issues|workflows|agents)\/?$/` utility-page regex.
+18. `apps/web/src/components/chat/ChatComposer.tsx` (content): Adopted upstream's `speechControls` (`ComposerSpeechControls` + `ComposerSpeechNotice`), dropped the obsolete `speechInput.preview` box and `dictationTakesFooter`, wired `readsLevel: liveVoiceOn && handsFreeAllowed` so VAD and `LiveVoiceBar` receive live mic levels without adding re-renders when live voice is off, wired `onCancel={cancelDictation}` on speech controls, and rendered `<LiveVoiceBar />` and `<ReadAloudToggle />` alongside `{speechControls}`.
+19. `apps/web/src/components/settings/VoiceSettingsPanel.tsx` (content): Combined imports (`DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL` + `DEFAULT_READ_ALOUD_CLEANUP_PROMPT`) and rendered both upstream's `<ReadAloudSettingsSection />` and the fork's `<SettingsSection id="voice-read-aloud" title={gt\`Reading replies aloud\`}>` (speakable cleanup + hands-free settings).
+20. `apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx` (content): Added both `ready: true` and `rawAudio: false` to the speech hook stub, adopted upstream's test list, and kept both fork tests (speakable cleanup toggle/instructions and hands-free toggle/pause selector).
+21–31. `apps/web/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json` (11 content conflicts): Took upstream's catalog as base and merged in all 76 fork-added translation keys across all 11 locales (verified with `i18n:check`).

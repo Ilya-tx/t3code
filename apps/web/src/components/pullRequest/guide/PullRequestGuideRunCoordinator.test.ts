@@ -1,3 +1,4 @@
+import { mSource } from "gt-react";
 import type { AnyRouter } from "@tanstack/react-router";
 import {
   EnvironmentId,
@@ -49,7 +50,11 @@ function setup() {
     refresh.mock.calls.flatMap(([atom]) =>
       [1, 2].filter((number) => atom === guideAtom(`${environmentId}:${number}`)).map(String),
     );
-  const stop = startGuideRunNotifications(registry, { navigate: vi.fn() } as unknown as AnyRouter);
+  const stop = startGuideRunNotifications(
+    registry,
+    { navigate: vi.fn() } as unknown as AnyRouter,
+    mSource,
+  );
   const watch = (number: number, since = 0) =>
     useGuideRunStore.getState().watch({
       environmentId,
@@ -72,21 +77,6 @@ it("polls each watched run once, however often the watches change", () => {
   watch(2);
   vi.advanceTimersByTime(5_000);
   expect(refreshed().toSorted()).toEqual(["1", "2"]);
-  stop();
-});
-
-it("does not keep polling a run that settles on its first read", () => {
-  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
-  vi.useFakeTimers();
-  const { registry, refreshed, stop, watch } = setup();
-  // Long unseen and not running: the first read retires the watch.
-  registry.set(guideAtom(`${environmentId}:1`), AsyncResult.success(idle));
-  watch(1, 0);
-  expect(useGuideRunStore.getState().watches[guideRunKey(environmentId, reference(1))]).toBe(
-    undefined,
-  );
-  vi.advanceTimersByTime(5_000);
-  expect(refreshed()).toEqual([]);
   stop();
 });
 
