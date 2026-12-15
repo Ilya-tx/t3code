@@ -96,6 +96,10 @@ describe("ThreadStopHooks", () => {
       // Replaying the same commandId must not fire stop hooks a second time.
       yield* orchestrator.dispatch(stopCommand);
       assert.deepStrictEqual(stopped, [threadId]);
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.isDefined(projection.thread.lastStoppedAt);
+      assert.isNotNull(projection.thread.lastStoppedAt);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

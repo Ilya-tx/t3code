@@ -8,6 +8,13 @@ export interface ActiveWatchdog {
   readonly startedAtMs: number;
 }
 
+export interface DeriveActiveWatchdogsOptions {
+  /** Timestamp of the thread's latest accepted `thread.stop`; commands started at or before it were cancelled. */
+  readonly lastStoppedAt?: DateTime.Utc | null | undefined;
+  /** A departing handoff cancels background commands on this environment. */
+  readonly departing?: boolean | undefined;
+}
+
 const DEFAULT_TIMEOUT_SECONDS = 600;
 // A server restart ends its commands without a wake, so a row past its timeout is stale.
 const STALE_GRACE_MS = 60_000;
@@ -45,7 +52,11 @@ export function deriveActiveWatchdogs(
   turnItems: ReadonlyArray<ThreadStructureTurnItem>,
   nowMs: number,
   runs: ReadonlyArray<{ readonly userMessageId: string }> = [],
+  options?: DeriveActiveWatchdogsOptions,
 ): ReadonlyArray<ActiveWatchdog> {
+  if (options?.departing === true) return [];
+  const stoppedAtMs =
+    options?.lastStoppedAt != null ? DateTime.toEpochMillis(options.lastStoppedAt) : null;
   const started = new Map<string, ActiveWatchdog & { readonly expiresAtMs: number }>();
   const ended = new Set<string>();
   const notices: Array<string> = [];
@@ -86,6 +97,11 @@ export function deriveActiveWatchdogs(
     if (taskId !== undefined) ended.add(taskId);
   }
   return [...started.values()]
-    .filter((task) => !ended.has(task.taskId) && task.expiresAtMs > nowMs)
+    .filter(
+      (task) =>
+        !ended.has(task.taskId) &&
+        (stoppedAtMs === null || task.startedAtMs > stoppedAtMs) &&
+        task.expiresAtMs > nowMs,
+    )
     .map(({ taskId, label, startedAtMs }) => ({ taskId, label, startedAtMs }));
 }

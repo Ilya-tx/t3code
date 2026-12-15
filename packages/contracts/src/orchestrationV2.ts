@@ -687,6 +687,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
+  /** Set when an accepted thread.stop ends the thread's background work; absent on older records. */
+  lastStoppedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
@@ -3104,6 +3106,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
       })),
     ),
   ),
+  lastStoppedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
   deletedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
 }));
 export type OrchestrationV2AppThreadJson = typeof OrchestrationV2AppThreadJson.Type;

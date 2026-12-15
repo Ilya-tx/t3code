@@ -3793,6 +3793,10 @@ export default function ChatView(props: ChatViewProps) {
     serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
     nowMinuteMs,
     serverProjection?.runs,
+    {
+      lastStoppedAt: serverProjection?.thread.lastStoppedAt,
+      departing: serverProjection?.thread.handoff?.state === "departing",
+    },
   );
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || activeWatchdogs.length > 0;

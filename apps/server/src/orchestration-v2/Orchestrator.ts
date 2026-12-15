@@ -16366,6 +16366,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const projection = { ...records, turnItems };
     if (projection.thread.deletedAt !== null) return undefined;
+    const recordThreadStopped = Effect.fnUntraced(function* (stoppedAt: DateTime.Utc) {
+      const currentEvents = yield* Ref.get(events);
+      let latestThread = projection.thread;
+      for (const event of currentEvents) {
+        if (
+          event.threadId === command.threadId &&
+          (event.type === "thread.metadata-updated" || event.type === "thread.pull-request-synced")
+        ) {
+          latestThread = event.payload;
+        }
+      }
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        cleanup: true,
+        occurredAt: stoppedAt,
+        payload: {
+          ...latestThread,
+          lastStoppedAt: stoppedAt,
+        },
+      });
+    });
     // Queued after the interrupt, since a thread's effects run in order.
     const stopDelegatedTasks =
       command.stopDelegatedTasks === false ||
@@ -16415,6 +16440,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
         yield* cancelIdleOrphans({ command, events, projection });
+        yield* recordThreadStopped(yield* DateTime.now);
         yield* stopDelegatedTasks;
         return interrupted.value;
       }
@@ -16480,6 +16506,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
     yield* cancelIdleOrphans({ command, events, projection });
+    yield* recordThreadStopped(now);
     yield* stopDelegatedTasks;
     return undefined;
   });

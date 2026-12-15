@@ -95,4 +95,35 @@ describe("deriveActiveWatchdogs", () => {
       "watchdog:b",
     ]);
   });
+
+  it("clears commands started at or before thread.stop, keeps later ones, and clears on departure", () => {
+    const items = [
+      toolCall(
+        "watchdog_run",
+        { command: "make", label: "before" },
+        { taskId: "watchdog:a" },
+        1000,
+      ),
+      toolCall(
+        "watchdog_run",
+        { command: "make test", label: "at-stop" },
+        { taskId: "watchdog:b" },
+        5000,
+      ),
+      toolCall(
+        "watchdog_run",
+        { command: "make lint", label: "after" },
+        { taskId: "watchdog:c" },
+        8000,
+      ),
+    ];
+    expect(
+      deriveActiveWatchdogs(items, 30_000, [], { lastStoppedAt: at(5000) }).map(
+        (task) => task.taskId,
+      ),
+    ).toEqual(["watchdog:c"]);
+    expect(
+      deriveActiveWatchdogs(items, 30_000, [], { lastStoppedAt: at(5000), departing: true }),
+    ).toEqual([]);
+  });
 });
