@@ -2744,19 +2744,41 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (
       dispatchMode?: ComposerDispatchMode,
       submissionIntent?: ComposerSubmissionIntent,
-      options?: { readonly afterDictation?: boolean },
+      options?: { readonly afterDictation?: boolean; readonly automatic?: boolean },
     ) => void
   >(() => {});
+  const readDraftHasAttachments = () => {
+    const store = useComposerDraftStore.getState();
+    const liveDraft = store.getComposerDraft(composerDraftTarget);
+    const liveAttachmentDraft = store.getComposerDraft(attachmentDraftTarget);
+    return (
+      composerImagesRef.current.length > 0 ||
+      composerFilesRef.current.length > 0 ||
+      (liveDraft?.images.length ?? 0) > 0 ||
+      (liveDraft?.files.length ?? 0) > 0 ||
+      (liveDraft?.persistedAttachments.length ?? 0) > 0 ||
+      (liveAttachmentDraft?.images.length ?? 0) > 0 ||
+      (liveAttachmentDraft?.files.length ?? 0) > 0 ||
+      (liveAttachmentDraft?.persistedAttachments.length ?? 0) > 0 ||
+      countPreparingComposerImages(attachmentTargetKeyRef.current) > 0 ||
+      pendingDraftWork.has(attachmentTargetKeyRef.current)
+    );
+  };
   const submitComposer = (
     event?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
     options?: {
       readonly afterDictation?: boolean;
+      readonly automatic?: boolean;
       readonly fromShortcut?: boolean;
       readonly ctrlEnter?: boolean;
     },
   ) => {
+    if (options?.automatic && readDraftHasAttachments()) {
+      event?.preventDefault();
+      return false;
+    }
     if (voiceInputActive && !options?.afterDictation) {
       event?.preventDefault();
       const queuedOwnerKey = attachmentTargetKey;
@@ -2778,7 +2800,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         const stillLive =
           composerMountedRef.current && attachmentTargetKeyRef.current === queuedOwnerKey;
         if (stillLive) {
-          submitComposerRef.current(dispatchMode, submissionIntent, { afterDictation: true });
+          submitComposerRef.current(dispatchMode, submissionIntent, {
+            afterDictation: true,
+            ...(options?.automatic ? { automatic: true } : {}),
+          });
           return;
         }
         if (
@@ -2794,6 +2819,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           liveTarget !== null
             ? useComposerDraftStore.getState().getComposerDraft(liveTarget)
             : null;
+        if (
+          options?.automatic &&
+          ((latestDraft !== null &&
+            (latestDraft.images.length > 0 ||
+              latestDraft.files.length > 0 ||
+              latestDraft.persistedAttachments.length > 0)) ||
+            capturedSendContext.images.length > 0 ||
+            capturedSendContext.files.length > 0)
+        ) {
+          return;
+        }
         submitComposerDraft({
           resolve: m,
           prompt: transcribedText,
@@ -2923,6 +2959,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const editorText = isLiteralPendingAnswer
     ? (activePendingProgress?.customAnswer ?? prompt)
     : prompt;
+  const draftHasAttachments =
+    composerImages.length > 0 ||
+    composerFiles.length > 0 ||
+    attachmentDraft.persistedAttachments.length > 0 ||
+    composerDraft.images.length > 0 ||
+    composerDraft.files.length > 0 ||
+    composerDraft.persistedAttachments.length > 0 ||
+    countPreparingComposerImages(attachmentTargetKey) > 0 ||
+    pendingDraftWork.has(attachmentTargetKey);
   const handsFree = useHandsFreeConversation({
     liveVoiceOn,
     allowed: handsFreeAllowed,
@@ -2933,6 +2978,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     threadRunning: phase === "running" || phase === "connecting",
     sendBusy: isSendBusy,
     draftHasText: editorText.trim().length > 0,
+    draftHasAttachments,
+    hasDraftAttachments: readDraftHasAttachments,
     questionPending: incomingPendingUserInputs.length > 0,
     silenceMs: handsFreeSilenceMs,
     ownerWindow: view,
@@ -2941,7 +2988,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ready: speechInput.ready && !speechInput.setup.open && !speechMissingModel,
       start: () => speechInput.start({ transcribeOnly: true }),
     },
-    submitTurn: () => submitComposerRef.current(),
+    submitTurn: () => submitComposerRef.current(undefined, undefined, { automatic: true }),
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes hands-free's send and cancel reports to the handlers declared above it
   useLayoutEffect(() => {

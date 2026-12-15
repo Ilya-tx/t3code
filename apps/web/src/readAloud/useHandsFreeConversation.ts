@@ -59,6 +59,10 @@ interface HandsFreeInput {
   readonly sendBusy: boolean;
   /** The editor shows typed text: a spoken turn must never be merged into it and sent. */
   readonly draftHasText: boolean;
+  /** The draft holds attachments (even without a text marker): never auto-submit them. */
+  readonly draftHasAttachments?: boolean;
+  /** Live check right before automatic dispatch in case an attachment landed mid-turn. */
+  readonly hasDraftAttachments?: () => boolean;
   /** The agent asked a question; the editor answers it, so hands-free waits. */
   readonly questionPending: boolean;
   readonly silenceMs: number;
@@ -83,8 +87,18 @@ const holdFor = ({
   speech,
   questionPending,
   draftHasText,
-}: Pick<HandsFreeInput, "speech" | "questionPending" | "draftHasText">): HandsFreeHold | null =>
-  !speech.ready ? "setup" : questionPending ? "question" : draftHasText ? "draft" : null;
+  draftHasAttachments,
+}: Pick<
+  HandsFreeInput,
+  "speech" | "questionPending" | "draftHasText" | "draftHasAttachments"
+>): HandsFreeHold | null =>
+  !speech.ready
+    ? "setup"
+    : questionPending
+      ? "question"
+      : draftHasText || draftHasAttachments
+        ? "draft"
+        : null;
 
 const setArmedOwner = (ownerKey: string | null) =>
   appAtomRegistry.set(handsFreeArmedOwnerAtom, ownerKey);
@@ -163,6 +177,11 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
         queueMicrotask(() =>
           dispatch({ type: "turn-result", result: "empty", now: performance.now() }),
         );
+        continue;
+      }
+      if (read().hasDraftAttachments?.()) {
+        cancelMicrophone();
+        dispatch({ type: "hold", hold: "draft", now: performance.now() });
         continue;
       }
       sent = false;
