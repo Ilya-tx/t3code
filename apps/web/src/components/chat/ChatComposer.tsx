@@ -5064,10 +5064,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     keepFullHistory={props.keepFullHistory}
                     onToggleKeepFullHistory={props.onToggleKeepFullHistory}
                   >
-                    <ReadAloudToggle
-                      environmentId={environmentId}
-                      onTurnOn={handsFreeAllowed ? handsFree.begin : undefined}
-                    />
+                    <ReadAloudToggle onTurnOn={handsFreeAllowed ? handsFree.begin : undefined} />
                     {speechControls}
                     <VoiceInputSetup
                       environmentId={speechInput.transcriptionEnvironmentId}

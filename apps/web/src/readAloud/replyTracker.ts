@@ -1,24 +1,29 @@
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
 import type { RunId, ThreadId } from "@t3tools/contracts";
-import {
-  createSpeechBudget,
-  createSpeechTextStream,
-  type SpeechTextStream,
-} from "@t3tools/shared/readAloud";
+import { createSpeechBudget } from "@t3tools/shared/readAloud";
 import * as Option from "effect/Option";
 
 const LIVE_RUNS = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 const STOPPED_RUNS = new Set(["interrupted", "cancelled", "rolled_back"]);
 const STOPPED_ITEMS = new Set(["interrupted", "cancelled"]);
 
-/** A finished message to rewrite as speech first; its sentences then draw on the reply's budget. */
-interface ReadAloudReply {
-  readonly reply: string;
-  readonly budget: ReturnType<typeof createSpeechBudget>;
-}
+export type SpeechBudget = ReturnType<typeof createSpeechBudget>;
 
-/** A sentence to say now, or a whole message to clean up before it is said. */
-export type ReadAloudItem = string | ReadAloudReply;
+/**
+ * A message of a reply as it stands: still being written, or done. A message to clean up first
+ * comes once, whole, when it is done.
+ */
+export interface ReadAloudItem {
+  /** The message as the timeline shows it, so playback can follow it there. */
+  readonly messageId: string;
+  /** The message's markdown so far. */
+  readonly text: string;
+  readonly done: boolean;
+  /** Cleaned up first, so handed over only whole. */
+  readonly whole: boolean;
+  /** Shared by a reply's messages: what they say together is capped. */
+  readonly budget: SpeechBudget;
+}
 
 export interface ReadAloudStep {
   /** Silence everything queued so far before saying `speak`. */
@@ -39,11 +44,13 @@ export function createReplyTracker(options: {
   readonly wholeMessages?: () => boolean;
 }) {
   const seen = new Set<string>();
-  // `null` marks a message handed over whole once it finishes.
-  const speaking = new Map<string, SpeechTextStream | null>();
+  // The messages being said, with what of each was last handed over.
+  const speaking = new Map<string, { readonly whole: boolean; text: string }>();
   // One budget per reply: a run's messages share the cost cap.
   const budgets = new Map<string, ReturnType<typeof createSpeechBudget>>();
   const spokenRuns = new Set<RunId>();
+  // Runs the person stopped; nothing more of them is said.
+  const mutedRuns = new Set<RunId>();
   let liveRuns: ReadonlySet<RunId> = new Set();
   let wasLive = false;
   let fresh = options.startsEmpty;
@@ -90,36 +97,43 @@ export function createReplyTracker(options: {
       // A message that arrives already finished counts only at the end of a run still going.
       const justSaid =
         index > lastKnown && runId !== null && (nowLive.has(runId) || liveRuns.has(runId));
-      if (isNew && hearing && !STOPPED_ITEMS.has(item.status) && (item.streaming || justSaid)) {
-        speaking.set(item.id, options.wholeMessages?.() ? null : createSpeechTextStream());
+      const muted = runId !== null && mutedRuns.has(runId);
+      if (
+        isNew &&
+        hearing &&
+        !muted &&
+        !STOPPED_ITEMS.has(item.status) &&
+        (item.streaming || justSaid)
+      ) {
+        speaking.set(item.id, { whole: options.wholeMessages?.() ?? false, text: "" });
       }
-      const stream = speaking.get(item.id);
-      if (stream === undefined) return;
+      const message = speaking.get(item.id);
+      if (message === undefined) return;
       if (STOPPED_ITEMS.has(item.status)) {
         stop = true;
         speak.length = 0;
         speaking.clear();
         return;
       }
-      if (stream === null && item.streaming) return;
+      if (message.whole && item.streaming) return;
+      if (!item.streaming) speaking.delete(item.id);
+      // Nothing new, or nothing yet, to hand over.
+      if ((item.streaming && item.text === message.text) || item.text.trim() === "") return;
+      message.text = item.text;
       const replyKey = runId ?? item.id;
       let budget = budgets.get(replyKey);
       if (budget === undefined) {
         budget = createSpeechBudget();
         budgets.set(replyKey, budget);
       }
-      if (stream === null) {
-        speaking.delete(item.id);
-        if (item.text.trim() === "") return;
-        if (runId !== null) spokenRuns.add(runId);
-        speak.push({ reply: item.text, budget });
-        return;
-      }
-      const sentences = item.streaming ? stream.push(item.text) : stream.finish(item.text);
-      if (!item.streaming) speaking.delete(item.id);
-      const allowed = budget.take(sentences);
-      if (allowed.length > 0 && runId !== null) spokenRuns.add(runId);
-      speak.push(...allowed);
+      if (runId !== null) spokenRuns.add(runId);
+      speak.push({
+        messageId: item.messageId,
+        text: item.text,
+        done: !item.streaming,
+        whole: message.whole,
+        budget,
+      });
     });
 
     liveRuns = nowLive;
@@ -132,5 +146,10 @@ export function createReplyTracker(options: {
     observe,
     /** Stay quiet about the messages under way; later ones are spoken again. */
     silence: () => speaking.clear(),
+    /** The person stopped the reading: say nothing more of the runs going now. */
+    mute: () => {
+      for (const run of liveRuns) mutedRuns.add(run);
+      speaking.clear();
+    },
   };
 }

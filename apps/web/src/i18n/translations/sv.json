@@ -23459,7 +23459,6 @@
       }
     ]
   ],
-  "c68de7c9dca2aec2": "Sökväg för agenter",
   "64e2f637d6757bf7": "Visa agenter som",
   "9269c09d29f9796a": "Karta",
   "c383e0f9b5bad85d": "Lista",
@@ -23516,12 +23515,6 @@
     ["active"],
     " aktiva"
   ],
-  "5f120fa6b4899601": "Agenter",
-  "d368559162870905": "Ingen ElevenLabs-nyckel hittades",
-  "f36f0f47a33c827d": "Kontrollera att servern är ansluten och uppdaterad.",
-  "1ecdda3adb992b7f": "ElevenLabs nekade begäran. Kontrollera nyckeln och dess krediter.",
-  "fa89b1963e50f5d0": "ElevenLabs begränsar antalet begäranden. Försök igen om en stund.",
-  "08ab53d784ea04dc": "ElevenLabs kunde inte skapa ljudet.",
   "fd6f4e1ad5bdaff7": "Det gick inte att läsa upp svaret",
   "63e1e06cc6e36738": "Agentkarta",
   "8767df0e38589511": [
@@ -23576,5 +23569,320 @@
   "34df24a38eed0463": "Paus före sändning",
   "3d693f3459dc111d": "Hur länge du kan vara tyst innan det du sa skickas.",
   "5b2e0d58828648b2": "läs upp röst tala svar rensning markdown jargong elevenlabs prompt",
-  "c8059a04b15a5108": "live-röst prata lyssna mikrofon skicka automatiskt tystnad paus samtal"
+  "c8059a04b15a5108": "live-röst prata lyssna mikrofon skicka automatiskt tystnad paus samtal",
+  "c1c09613b14deb13": [
+    "Använder ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "-nyckeln som finns lagrad på ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    ". En nyckel som sparas här ersätter den."
+  ],
+  "802c680102603285": [
+    "Alla som använder ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " för diktering eller uppläsning på ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " använder i stället ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    "-nyckeln som finns lagrad på den datorn."
+  ],
+  "594a2fd83d919366": "Välj en talleverantör i Inställningar → Röst.",
+  "303f80791365a7e5": ["Ingen API-nyckel för ", ["company"], " hittades"],
+  "747c5a37471f5d29": "Kommandot misslyckades.",
+  "2dca723ed7c7dff1": [["name"], " har ingen tråd att skicka meddelanden till."],
+  "dd88aececcd49181": "Ingen miljö är ansluten.",
+  "6bea6a3beadb67fd": [["name"], " är inte inläst på den här enheten."],
+  "7b371fa78706bbfb": [["name"], " har bytt leverantör. Välj modellen igen."],
+  "12ea02b077f55d38": "Den frågan väntar inte längre på svar.",
+  "8183ccecffd4e558": "Den här datorn",
+  "5caaa98d52f10de0": "Öppna rum",
+  "fa6942f5bcbf82b6": ["Medlemmar i ", ["room"]],
+  "e33d833421eaad1d": "Sök meddelanden",
+  "0fc804153145f7a5": ["Filter: ", ["filter"]],
+  "b9f6b3327271d385": "Visa meddelanden",
+  "0f4bb2b6ee2b0bc5": "Agentvy",
+  "4fa94cde3d521d71": "Chatt",
+  "d5db20bd186cae0e": "Visuellt",
+  "e17c65c1c533e78e": "Organisation",
+  "f29996bf94047037": "Alla",
+  "81201f793de9d0f3": "Behöver dig",
+  "4749b109613bc1b6": "Verifierare",
+  "58e64e3360f8a708": "Granskningar",
+  "9574b532726ed97a": "Hänvisningar",
+  "aa141464d731269b": "Media",
+  "fe4da8603ea87d1e": "Alla agenter på alla anslutna datorer",
+  "aa4c714c35d37f5f": "Behöver dig",
+  "a148212b5856371d": "Visa organisationen som",
+  "af27d8c4ddd9d9d2": "Karta",
+  "9bc67aeb4ef2645b": "Väntar",
+  "21fc9f7ebcb87507": "Avvecklade",
+  "4dd0ee6dfdf759be": "Byt modell",
+  "dbbd2ab71fd1d402": [["name"], " kör nu ", ["model"]],
+  "e51b0cbeb3a47ad6": ["Skickat till ", ["name"]],
+  "6e68e58cf10d64ba": ["Styr om ", ["name"]],
+  "d801f5053cbc184d": ["Berätta för ", ["name"], " vad som ska göras härnäst"],
+  "9b4cee1bdf41a042": "Leveransläge",
+  "3c1b66a2c683daa3": "Skicka",
+  "e4551feb0a0ded2e": "Väntar på ditt godkännande",
+  "3855eb9761ba1485": "Väntar på ditt svar",
+  "b3b64259d6648e1d": "Avböj",
+  "2809aeaf6482b9b8": "Ditt svar",
+  "e72fde0355deef79": "Skicka svar",
+  "f709b39c4a9f08ad": "Agentprofil",
+  "7da4ddcf136d3826": "Stäng profilen",
+  "b7ff1abb68030483": "Konsult · Blind",
+  "ba8341d11497781a": "Roll",
+  "523870e1ab8d7b54": "Senaste incheckning",
+  "5903dd8a647ddb91": "Senaste kontroll",
+  "0e4ed87af19c7194": "Nuvarande mål",
+  "460ba0c7b1f41c76": "Kontroller",
+  "6ee107bf923b8496": "Direktmeddelande",
+  "b079ac8d4e7dd424": "Bekräfta stopp",
+  "b3a613904a8ad9df": "Stoppa sessionen",
+  "92cc9a502aabc284": "Åtgärden gick inte igenom",
+  "8caefd86b21dd1be": "Styr om automatiskt",
+  "92d2a877b0c3f321": "Köa",
+  "153f85e7422bd179": "Avbryt",
+  "126cbf095a74fc95": "Orkestrerare",
+  "d292ea31a8985ffd": "Underorkestrerare",
+  "eef559e1fd1b2b7a": "Ledare",
+  "403fd2ee1e2b2b26": "Hjälpare",
+  "fa2dec804958e49a": "Läsare",
+  "c72c5f52d17c1574": "Konsult",
+  "cb8584160f6940dc": "Solo",
+  "52529694f885fd27": "Ingen incheckning ännu",
+  "5058aa377648d306": ["för ", ["seconds"], " s sedan"],
+  "8764ad5f9410d0e3": ["för ", ["minutes"], " min sedan"],
+  "6c5b2e15fa6344de": ["för ", ["hours"], " h sedan"],
+  "17f64e2dadeaf41b": "Agentrum",
+  "5c60c66007e91321": "Rum",
+  "dd68ed4991628f9f": "Stäng rum",
+  "b0f9a0d08209422c": "Flöden",
+  "0a9c9f326224b5ef": "Projekt",
+  "c4b338c36c1518af": "Direkt",
+  "557302853a6fc25b": ["Visa alla ", ["count"]],
+  "04890c0ff476c109": "Du",
+  "5e41f9ed9ed1c37c": [
+    [
+      "hostCount",
+      "plural",
+      {
+        "one": [["hostCount"], " värd"],
+        "other": [["hostCount"], " värdar"]
+      }
+    ]
+  ],
+  "02fe1f7298e69466": "Tavlan är offline",
+  "6983929ceb74826f": [
+    [
+      "heartbeats",
+      "plural",
+      {
+        "one": [["heartbeats"], " rutinincheckning hopfälld"],
+        "other": [["heartbeats"], " rutinincheckningar hopfällda"]
+      }
+    ]
+  ],
+  "1c34ae0ac784e272": [
+    [
+      "handoffs",
+      "plural",
+      {
+        "one": [["handoffs"], " agent avvecklad via HANDOFF.json"],
+        "other": [["handoffs"], " agenter avvecklade via HANDOFF.json"]
+      }
+    ]
+  ],
+  "13dd8fc7f880a79b": "Inget matchar det här filtret",
+  "d49e76412796df63": ["Inga meddelanden i #", ["room"], " ännu"],
+  "f80370d9b47e5ebb": "Rensa sökningen eller välj Alla för att se varje meddelande.",
+  "1aef32de9705dd6a": "Agentomgångar, inlägg på tavlan och godkännanden visas här när de sker.",
+  "906b239c9c3e88b4": ["Meddelanden i #", ["room"]],
+  "66c20b263c2283d8": [["active"], " aktiva"],
+  "abcb865abdc5c130": [
+    [
+      "locks",
+      "plural",
+      {
+        "one": [["locks"], " lås"],
+        "other": [["locks"], " lås"]
+      }
+    ]
+  ],
+  "49c8b4cbfe0c6154": [
+    [
+      "caps",
+      "plural",
+      {
+        "one": [["caps"], " gräns nådd"],
+        "other": [["caps"], " gränser nådda"]
+      }
+    ]
+  ],
+  "0192a967188cf6c2": [["silent"], " tysta"],
+  "e075a745cd4bfc71": "Detaljer",
+  "94523bfa8e6f2ddd": "Fas",
+  "243580d175a0a261": "Fillås",
+  "ab0caf2f80ecb066": "Inga filer är låsta",
+  "4a26dc8ee97c0b76": "Tysta agenter",
+  "3d3c52d027df91ec": "Alla har checkat in",
+  "6fa5964890a76b2b": "Puffa",
+  "bb8cbc81b64b7b3c": "Gränser",
+  "927df02be5ea314d": "Inga gränser nådda",
+  "0a9ef7dafaca47dc": "Förläng 10 min",
+  "6922a2f8029025ab": "Utforska",
+  "6c580f2f8ae367ea": "Bygg",
+  "51c9b7f9eae21427": "Integrera",
+  "080fc8d7c4a3f0e5": "Granska",
+  "83555407c453b02e": "Inaktiv",
+  "e57b81a3e46adc22": "Brett",
+  "eabd9c543549c621": "Balanserat",
+  "685f4ee5b9c94495": "Smalt",
+  "52aa798b84ea6aed": "Kirurgiskt",
+  "6d61e874d849dc88": ["Tyst i ", ["minutes"], " min"],
+  "c33f889d90234042": ["Tyst i ", ["hours"], " h"],
+  "9f9eecc2d8875183": "Läs in extern bild",
+  "355a7669d2250814": "Granska och godkänn i tråden",
+  "126002ac44e1a301": "Hänvisning",
+  "d0a75b841b8090d9": ["Blindgranskning · Runda ", ["round"], "/", ["max"]],
+  "945f962646821f8b": ["Granskning · Runda ", ["round"], "/", ["max"]],
+  "83f525460703b8d6": "Tilldela rättning",
+  "b18e3e588eda37c4": "Godkänt",
+  "85029bcac900dd25": "Besvarat",
+  "df86d0973b334280": "Behöver ditt godkännande",
+  "05cc69253c973f86": "Behöver ditt svar",
+  "bec08a502893fee9": ["Gräns ", ["current"], "/", ["limit"], " ", ["unit"]],
+  "48185c270b7abe85": "Använt av gränsen",
+  "e11746369246a9c2": "Byt ut via HANDOFF.json",
+  "1bb217268582e769": "Bäst av 2",
+  "69b7ee669eb02875": "Vald",
+  "03cfbc63690f920b": ["Välj ", ["label"]],
+  "28ac1a2f6d3ef398": "Förminska förhandsvisningen",
+  "3cb28ea522e74441": "Förstora förhandsvisningen",
+  "7b0aa21dde485b57": "Öppna",
+  "34623245ee1dd5ab": [["agent"], " avvecklad, överlämnat till ", ["next"]],
+  "8131270441dde44e": [["agent"], " avvecklad"],
+  "326c9389d3bc3ad7": "Körtidsgräns",
+  "26da8766e12fc822": "Upprepat fel",
+  "d30bdbc4eaf3f0a2": "Gräns för granskningsrundor",
+  "a96e9ba377ccd279": "Kontextgräns",
+  "420495e182c8f41c": ["Meddelande till ", ["name"]],
+  "f583faac7f4ea901": ["Meddelande i #", ["room"], ", @ för att nämna en agent"],
+  "80f8f9bc69ab11d6": "Agenter att nämna",
+  "00a6e65365b74026": ["Leverans: ", ["mode"]],
+  "11fe6a4e7b1163a1": "Hamnar i den pågående omgången eller startar en ny.",
+  "4f5f2386d1746b01": "Väntar tills den aktuella omgången är klar.",
+  "a522c23cc0fda3ca": "Stoppar den aktuella omgången och skickar sedan.",
+  "d8f3b79d0c00079d": "Nämn en agent",
+  "c374f94670e02629": "Enter för att skicka, Shift+Enter för ny rad",
+  "bdb88ca922a5b77c": [["handles"], " matchar fler än en agent. Välj rätt agent i @-menyn."],
+  "e6ab8007382cf43b": ["Vidarebefordrat till ", ["target"]],
+  "b6faea6713740d14": ["Öppna profilen för ", ["name"]],
+  "921c92f57e23ee1d": [["role"], " · Blind"],
+  "bb1e647ee84ab0ba": "Svara i tråden",
+  "2d73953823ca7484": [["position"], " av ", ["total"]],
+  "8a117cb4645fbc88": "Det här beviset saknar förhandsvisning. Öppna filen för att se det.",
+  "aebd68fbfb2b8a2d": "Föregående bevis",
+  "44214fda980fa6b7": "Nästa bevis",
+  "ed095bcf11feaebd": "Tråd",
+  "97ef817cf428fd96": "Stäng tråden",
+  "f61468b177b2655c": "Skicka svar",
+  "8e385a7bd993491b": "Inga svar ännu",
+  "80abcce837137bd1": ["Öppna bevis: ", ["title"]],
+  "604b0f7efaf88e08": ["Öppna profilen för ", ["name"]],
+  "52cd1e1128c44e39": "Inga visuella bevis i det här rummet ännu.",
+  "667ef3049a26913d": "Skärmbilder, diffar och artefakter som agenter publicerar visas här.",
+  "e90ad52833043c13": "Visuellt bevis",
+  "52035cdbb209681a": "Chefsorkestrerare",
+  "5936dc16dedb5f5f": "Senior ledare",
+  "2fbf5b9398b37e22": "Läsare",
+  "6eefa0482d204a5b": "Konsult",
+  "96cc8dc6628482bc": "Soloagent",
+  "ffa8fb0b937b12d6": "Väntar på ditt godkännande",
+  "cc1757e88a8e6d3a": "Har en fråga till dig",
+  "7c33c9dff857eeef": "Väntar på att du ska fortsätta",
+  "b1d6670f7c4ff280": ["Pull request #", ["number"], " i ", ["repository"]],
+  "9686eb9012f8c019": "live",
+  "f3a50a3973c8b3ff": [["count"], " aktiva på ", ["hosts"], " värdar"],
+  "e3381a7d49de2c44": "behöver-dig",
+  "3f3d43d4d8f7c4c6": "Inget väntar på dig",
+  "6d6b72a4d8c3eac4": [["count"], " agenter"],
+  "e2b1c5a9c5decf32": [["count"], " agenter, ", ["active"], " aktiva"],
+  "5c14a0a1842011a5": [
+    "Agentkarta (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " behöver dig"],
+        "other": [["needsYou"], " behöver dig"]
+      }
+    ],
+    ", ",
+    [
+      "running",
+      "plural",
+      {
+        "one": [["running"], " pågår"],
+        "other": [["running"], " pågår"]
+      }
+    ],
+    ")"
+  ],
+  "0efbf5f128c212d0": [
+    "Agentkarta (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " behöver dig"],
+        "other": [["needsYou"], " behöver dig"]
+      }
+    ],
+    ")"
+  ],
+  "1eb5e9a3244a68b8": "Det gick inte att byta reception",
+  "7fcae7407598a194": "Platser",
+  "a6a835c2fc7bd3c2": ["Ska köras på ", ["model"]],
+  "1a2f535652bdbbdf": "reservmodell",
+  "060591114311910b": "reserv",
+  "719fb3b4ef33c0f7": "Välj reception",
+  "37ff92a3214a5d92": "Byt reception",
+  "fa8ed6d36377717b": "Mer än en chatt är markerad som reception. Här visas den som användes senast.",
+  "78702e05d8543a0d": "Ta bort markering",
+  "11f3865dc5e48cb9": "Delad tavla",
+  "4ee7939839a2cc15": "Alla platser skriver här. Receptionen läser här.",
+  "2566a7f671bbf0f4": "Du",
+  "ff6ab77e99f8dec5": "Reception",
+  "3e5991290edea561": "Den enda chatt du pratar med",
+  "867b87ef1baf1d1a": "Löpare",
+  "98c259b5786074ae": "Slår upp saker i bakgrunden",
+  "db9ce0da25d2f3a3": "Kontroll",
+  "2892c5a24e89b7ff": "Granskar och kontrollerar arbetet",
+  "f9ba88a48199c953": "Samordnare",
+  "79773e1a168dcef1": "Leder ett uppdrag",
+  "a4a226269dfd3dbd": "Arbetare",
+  "3c63fb56c26e3bbd": "Gör en del av uppdraget",
+  "e9c08d952be88d1f": "Hjälpare",
+  "13a5052fb0fc0f1a": "Hjälper en arbetare",
+  "84d69954a00f0bdb": "Inaktiv"
 }

@@ -23730,7 +23730,6 @@
       }
     ]
   ],
-  "c68de7c9dca2aec2": "Fil d’Ariane des agents",
   "64e2f637d6757bf7": "Afficher les agents en",
   "9269c09d29f9796a": "Carte",
   "c383e0f9b5bad85d": "Liste",
@@ -23787,12 +23786,6 @@
     ["active"],
     " actifs"
   ],
-  "5f120fa6b4899601": "Agents",
-  "d368559162870905": "Aucune clé ElevenLabs trouvée",
-  "f36f0f47a33c827d": "Vérifiez que le serveur est connecté et à jour.",
-  "1ecdda3adb992b7f": "ElevenLabs a refusé la requête. Vérifiez la clé et ses crédits.",
-  "fa89b1963e50f5d0": "ElevenLabs limite les requêtes. Réessayez dans un instant.",
-  "08ab53d784ea04dc": "ElevenLabs n'a pas pu générer l'audio.",
   "fd6f4e1ad5bdaff7": "Impossible de lire la réponse à voix haute",
   "63e1e06cc6e36738": "Carte des agents",
   "8767df0e38589511": [
@@ -23847,5 +23840,323 @@
   "34df24a38eed0463": "Pause avant l’envoi",
   "3d693f3459dc111d": "Durée pendant laquelle vous pouvez vous taire avant que vos paroles soient envoyées.",
   "5b2e0d58828648b2": "lecture à voix haute voix parler réponses nettoyage markdown jargon elevenlabs prompt",
-  "c8059a04b15a5108": "voix en direct parler écouter micro envoi automatique silence pause conversation"
+  "c8059a04b15a5108": "voix en direct parler écouter micro envoi automatique silence pause conversation",
+  "c1c09613b14deb13": [
+    "Utilise la clé ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " enregistrée sur ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " même. Une clé enregistrée ici la remplace."
+  ],
+  "802c680102603285": [
+    "Toutes les personnes qui utilisent ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " pour la dictée ou la lecture à voix haute sur ",
+    {
+      "c": {
+        "i": 3,
+        "v": "v"
+      },
+      "i": 2,
+      "t": "strong"
+    },
+    " utiliseront à la place la clé ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " enregistrée sur cette machine."
+  ],
+  "594a2fd83d919366": "Choisissez un fournisseur vocal dans Paramètres → Voix.",
+  "303f80791365a7e5": ["Aucune clé d’API ", ["company"], " trouvée"],
+  "747c5a37471f5d29": "La commande a échoué.",
+  "2dca723ed7c7dff1": [["name"], " n’a aucun fil auquel écrire."],
+  "dd88aececcd49181": "Aucun environnement connecté.",
+  "6bea6a3beadb67fd": [["name"], " n’est pas chargé sur cet appareil."],
+  "7b371fa78706bbfb": [["name"], " a changé de fournisseur. Choisissez à nouveau le modèle."],
+  "12ea02b077f55d38": "Cette question n’attend plus de réponse.",
+  "8183ccecffd4e558": "Cette machine",
+  "5caaa98d52f10de0": "Ouvrir les salons",
+  "fa6942f5bcbf82b6": ["Membres de ", ["room"]],
+  "e33d833421eaad1d": "Rechercher des messages",
+  "0fc804153145f7a5": ["Filtre : ", ["filter"]],
+  "b9f6b3327271d385": "Afficher les messages",
+  "0f4bb2b6ee2b0bc5": "Vue des agents",
+  "4fa94cde3d521d71": "Discussion",
+  "d5db20bd186cae0e": "Visuels",
+  "e17c65c1c533e78e": "Organigramme",
+  "f29996bf94047037": "Tout",
+  "81201f793de9d0f3": "Vous attend",
+  "4749b109613bc1b6": "Vérificateurs",
+  "58e64e3360f8a708": "Audits",
+  "9574b532726ed97a": "Renvois",
+  "aa141464d731269b": "Médias",
+  "fe4da8603ea87d1e": "Tous les agents de toutes les machines connectées",
+  "aa4c714c35d37f5f": "Vous attend",
+  "a148212b5856371d": "Afficher l’organisation en",
+  "af27d8c4ddd9d9d2": "Carte",
+  "9bc67aeb4ef2645b": "En attente",
+  "21fc9f7ebcb87507": "Retirés",
+  "4dd0ee6dfdf759be": "Changer de modèle",
+  "dbbd2ab71fd1d402": [["name"], " utilise maintenant ", ["model"]],
+  "e51b0cbeb3a47ad6": ["Envoyé à ", ["name"]],
+  "6e68e58cf10d64ba": ["Réorienter ", ["name"]],
+  "d801f5053cbc184d": ["Dites à ", ["name"], " quoi faire ensuite"],
+  "9b4cee1bdf41a042": "Mode de remise",
+  "3c1b66a2c683daa3": "Envoyer",
+  "e4551feb0a0ded2e": "En attente de votre approbation",
+  "3855eb9761ba1485": "En attente de votre réponse",
+  "b3b64259d6648e1d": "Refuser",
+  "2809aeaf6482b9b8": "Votre réponse",
+  "e72fde0355deef79": "Envoyer la réponse",
+  "f709b39c4a9f08ad": "Profil de l’agent",
+  "7da4ddcf136d3826": "Fermer le profil",
+  "b7ff1abb68030483": "Prestataire · À l’aveugle",
+  "ba8341d11497781a": "Rôle",
+  "523870e1ab8d7b54": "Dernier signalement",
+  "5903dd8a647ddb91": "Dernière vérification",
+  "0e4ed87af19c7194": "Objectif actuel",
+  "460ba0c7b1f41c76": "Commandes",
+  "6ee107bf923b8496": "Message privé",
+  "b079ac8d4e7dd424": "Confirmer l’arrêt",
+  "b3a613904a8ad9df": "Arrêter la session",
+  "92cc9a502aabc284": "L’action n’a pas abouti",
+  "8caefd86b21dd1be": "Réorientation auto",
+  "92d2a877b0c3f321": "File d’attente",
+  "153f85e7422bd179": "Interrompre",
+  "126cbf095a74fc95": "Orchestrateur",
+  "d292ea31a8985ffd": "Sous-orchestrateur",
+  "eef559e1fd1b2b7a": "Responsable",
+  "403fd2ee1e2b2b26": "Assistant",
+  "fa2dec804958e49a": "Lecteur",
+  "c72c5f52d17c1574": "Prestataire",
+  "cb8584160f6940dc": "Solo",
+  "52529694f885fd27": "Aucun signalement pour l’instant",
+  "5058aa377648d306": ["il y a ", ["seconds"], " s"],
+  "8764ad5f9410d0e3": ["il y a ", ["minutes"], " min"],
+  "6c5b2e15fa6344de": ["il y a ", ["hours"], " h"],
+  "17f64e2dadeaf41b": "Salons d’agents",
+  "5c60c66007e91321": "Salons",
+  "dd68ed4991628f9f": "Fermer les salons",
+  "b0f9a0d08209422c": "Flux",
+  "0a9c9f326224b5ef": "Projets",
+  "c4b338c36c1518af": "Direct",
+  "557302853a6fc25b": ["Tout afficher (", ["count"], ")"],
+  "04890c0ff476c109": "Vous",
+  "5e41f9ed9ed1c37c": [
+    [
+      "hostCount",
+      "plural",
+      {
+        "one": [["hostCount"], " hôte"],
+        "other": [["hostCount"], " hôtes"]
+      }
+    ]
+  ],
+  "02fe1f7298e69466": "Tableau hors ligne",
+  "6983929ceb74826f": [
+    [
+      "heartbeats",
+      "plural",
+      {
+        "one": [["heartbeats"], " signalement de routine replié"],
+        "other": [["heartbeats"], " signalements de routine repliés"]
+      }
+    ]
+  ],
+  "1c34ae0ac784e272": [
+    [
+      "handoffs",
+      "plural",
+      {
+        "one": [["handoffs"], " agent retiré via HANDOFF.json"],
+        "other": [["handoffs"], " agents retirés via HANDOFF.json"]
+      }
+    ]
+  ],
+  "13dd8fc7f880a79b": "Aucun résultat pour ce filtre",
+  "d49e76412796df63": ["Aucun message dans #", ["room"], " pour l’instant"],
+  "f80370d9b47e5ebb": "Effacez la recherche ou choisissez Tout pour voir tous les messages.",
+  "1aef32de9705dd6a": "Les tours des agents, les messages du tableau et les approbations s’affichent ici en direct.",
+  "906b239c9c3e88b4": ["Messages dans #", ["room"]],
+  "66c20b263c2283d8": [["active"], " actifs"],
+  "abcb865abdc5c130": [
+    [
+      "locks",
+      "plural",
+      {
+        "one": [["locks"], " verrou"],
+        "other": [["locks"], " verrous"]
+      }
+    ]
+  ],
+  "49c8b4cbfe0c6154": [
+    [
+      "caps",
+      "plural",
+      {
+        "one": [["caps"], " limite atteinte"],
+        "other": [["caps"], " limites atteintes"]
+      }
+    ]
+  ],
+  "0192a967188cf6c2": [["silent"], " sans nouvelles"],
+  "e075a745cd4bfc71": "Détails",
+  "94523bfa8e6f2ddd": "Phase",
+  "243580d175a0a261": "Fichiers verrouillés",
+  "ab0caf2f80ecb066": "Aucun fichier verrouillé",
+  "4a26dc8ee97c0b76": "Agents silencieux",
+  "3d3c52d027df91ec": "Tout le monde s’est signalé",
+  "6fa5964890a76b2b": "Relancer",
+  "bb8cbc81b64b7b3c": "Limites",
+  "927df02be5ea314d": "Aucune limite atteinte",
+  "0a9ef7dafaca47dc": "Prolonger de 10 min",
+  "6922a2f8029025ab": "Exploration",
+  "6c580f2f8ae367ea": "Construction",
+  "51c9b7f9eae21427": "Intégration",
+  "080fc8d7c4a3f0e5": "Audit",
+  "83555407c453b02e": "Inactif",
+  "e57b81a3e46adc22": "Large",
+  "eabd9c543549c621": "Équilibré",
+  "685f4ee5b9c94495": "Resserré",
+  "52aa798b84ea6aed": "Chirurgical",
+  "6d61e874d849dc88": ["Silencieux depuis ", ["minutes"], " min"],
+  "c33f889d90234042": ["Silencieux depuis ", ["hours"], " h"],
+  "9f9eecc2d8875183": "Charger l’image externe",
+  "355a7669d2250814": "Vérifier et approuver dans le fil",
+  "126002ac44e1a301": "Renvoi",
+  "d0a75b841b8090d9": ["Audit à l’aveugle · Tour ", ["round"], "/", ["max"]],
+  "945f962646821f8b": ["Audit · Tour ", ["round"], "/", ["max"]],
+  "83f525460703b8d6": "Confier la correction",
+  "b18e3e588eda37c4": "Approuvé",
+  "85029bcac900dd25": "Répondu",
+  "df86d0973b334280": "Votre approbation est requise",
+  "05cc69253c973f86": "Votre réponse est requise",
+  "bec08a502893fee9": ["Limite ", ["current"], "/", ["limit"], " ", ["unit"]],
+  "48185c270b7abe85": "Limite consommée",
+  "e11746369246a9c2": "Remplacer via HANDOFF.json",
+  "1bb217268582e769": "Meilleur des 2",
+  "69b7ee669eb02875": "Retenu",
+  "03cfbc63690f920b": ["Sélectionner ", ["label"]],
+  "28ac1a2f6d3ef398": "Réduire l’aperçu",
+  "3cb28ea522e74441": "Agrandir l’aperçu",
+  "7b0aa21dde485b57": "Ouvrir",
+  "34623245ee1dd5ab": [["agent"], " retiré, relais passé à ", ["next"]],
+  "8131270441dde44e": [["agent"], " retiré"],
+  "326c9389d3bc3ad7": "Limite de durée",
+  "26da8766e12fc822": "Échec répété",
+  "d30bdbc4eaf3f0a2": "Limite de tours d’audit",
+  "a96e9ba377ccd279": "Limite de contexte",
+  "420495e182c8f41c": ["Message à ", ["name"]],
+  "f583faac7f4ea901": ["Message dans #", ["room"], ", @ pour mentionner un agent"],
+  "80f8f9bc69ab11d6": "Agents à mentionner",
+  "00a6e65365b74026": ["Remise : ", ["mode"]],
+  "11fe6a4e7b1163a1": "Arrive dans le tour en cours, ou en démarre un.",
+  "4f5f2386d1746b01": "Attend la fin du tour en cours.",
+  "a522c23cc0fda3ca": "Arrête le tour en cours, puis envoie.",
+  "d8f3b79d0c00079d": "Mentionner un agent",
+  "c374f94670e02629": "Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " correspond à plusieurs agents. Choisissez l’agent exact dans le menu @."
+  ],
+  "e6ab8007382cf43b": ["Transmis à ", ["target"]],
+  "b6faea6713740d14": ["Ouvrir le profil de ", ["name"]],
+  "921c92f57e23ee1d": [["role"], " · À l’aveugle"],
+  "bb1e647ee84ab0ba": "Répondre dans le fil",
+  "2d73953823ca7484": [["position"], " sur ", ["total"]],
+  "8a117cb4645fbc88": "Cette preuve n’a pas d’aperçu. Ouvrez son fichier pour la voir.",
+  "aebd68fbfb2b8a2d": "Preuve précédente",
+  "44214fda980fa6b7": "Preuve suivante",
+  "ed095bcf11feaebd": "Fil",
+  "97ef817cf428fd96": "Fermer le fil",
+  "f61468b177b2655c": "Envoyer la réponse",
+  "8e385a7bd993491b": "Aucune réponse pour l’instant",
+  "80abcce837137bd1": ["Ouvrir la preuve : ", ["title"]],
+  "604b0f7efaf88e08": ["Ouvrir le profil de ", ["name"]],
+  "52cd1e1128c44e39": "Aucune preuve visuelle dans ce salon pour l’instant.",
+  "667ef3049a26913d": "Les captures d’écran, diffs et artefacts publiés par les agents s’affichent ici.",
+  "e90ad52833043c13": "Preuve visuelle",
+  "52035cdbb209681a": "Orchestrateur en chef",
+  "5936dc16dedb5f5f": "Responsable senior",
+  "2fbf5b9398b37e22": "Lecteur",
+  "6eefa0482d204a5b": "Prestataire",
+  "96cc8dc6628482bc": "Agent solo",
+  "ffa8fb0b937b12d6": "En attente de votre approbation",
+  "cc1757e88a8e6d3a": "A une question pour vous",
+  "7c33c9dff857eeef": "Attend que vous continuiez",
+  "b1d6670f7c4ff280": ["Pull request #", ["number"], " dans ", ["repository"]],
+  "9686eb9012f8c019": "en-direct",
+  "f3a50a3973c8b3ff": [["count"], " actifs sur ", ["hosts"], " hôtes"],
+  "e3381a7d49de2c44": "pour-vous",
+  "3f3d43d4d8f7c4c6": "Rien ne vous attend",
+  "6d6b72a4d8c3eac4": [["count"], " agents"],
+  "e2b1c5a9c5decf32": [["count"], " agents, ", ["active"], " actifs"],
+  "5c14a0a1842011a5": [
+    "Carte des agents (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " vous attend"],
+        "other": [["needsYou"], " vous attendent"]
+      }
+    ],
+    ", ",
+    [
+      "running",
+      "plural",
+      {
+        "one": [["running"], " en cours"],
+        "other": [["running"], " en cours"]
+      }
+    ],
+    ")"
+  ],
+  "0efbf5f128c212d0": [
+    "Carte des agents (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " vous attend"],
+        "other": [["needsYou"], " vous attendent"]
+      }
+    ],
+    ")"
+  ],
+  "1eb5e9a3244a68b8": "Impossible de changer l’accueil",
+  "7fcae7407598a194": "Postes",
+  "a6a835c2fc7bd3c2": ["Devrait utiliser ", ["model"]],
+  "1a2f535652bdbbdf": "modèle de repli",
+  "060591114311910b": "repli",
+  "719fb3b4ef33c0f7": "Choisir l’accueil",
+  "37ff92a3214a5d92": "Changer d’accueil",
+  "fa8ed6d36377717b": "Plusieurs chats sont marqués comme accueil. Le dernier utilisé est affiché ici.",
+  "78702e05d8543a0d": "Retirer la marque",
+  "11f3865dc5e48cb9": "Tableau partagé",
+  "4ee7939839a2cc15": "Chaque poste écrit ici. L’accueil lit ici.",
+  "2566a7f671bbf0f4": "Vous",
+  "ff6ab77e99f8dec5": "Accueil",
+  "3e5991290edea561": "Le seul chat auquel vous parlez",
+  "867b87ef1baf1d1a": "Coursier",
+  "98c259b5786074ae": "Fait des recherches en arrière-plan",
+  "db9ce0da25d2f3a3": "Contrôle",
+  "2892c5a24e89b7ff": "Relit et vérifie le travail",
+  "f9ba88a48199c953": "Orchestrateur",
+  "79773e1a168dcef1": "Dirige une mission",
+  "a4a226269dfd3dbd": "Exécutant",
+  "3c63fb56c26e3bbd": "Réalise une partie de la mission",
+  "e9c08d952be88d1f": "Assistant",
+  "13a5052fb0fc0f1a": "Aide un exécutant",
+  "84d69954a00f0bdb": "Inactif"
 }

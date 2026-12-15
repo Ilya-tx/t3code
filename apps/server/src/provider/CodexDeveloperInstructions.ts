@@ -1,5 +1,6 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
+import { guardInstructionParts } from "@t3tools/provider-core/server/guard";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
 import {
@@ -37,6 +38,19 @@ export interface CodexRuntimeInfo {
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
 }
+
+/** The guard's instructions, keyed to follow T3 Code's own. */
+export const buildCodexGuardContext = (
+  instructions: string,
+): Record<string, V2TurnStartParams__AdditionalContextEntry> =>
+  Object.fromEntries(
+    guardInstructionParts(instructions, CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES).map(
+      (value, index) => [
+        `t3_guard_${String(index + 1).padStart(2, "0")}`,
+        { kind: "application" as const, value },
+      ],
+    ),
+  );
 
 /** Keep this outside collaboration mode; model-catalog mode text overrides client developer_instructions. */
 export function buildCodexAdditionalContext(

@@ -4,13 +4,13 @@ import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { useEffect } from "react";
 
-import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import {
   readAloudProblemAtom,
   readAloudSpeakingAtom,
-  silenceReadAloud,
   startReadAloud,
+  stopReadAloud,
   watchReadAloudThread,
 } from "../../readAloud/readAloud";
 import { Button } from "../ui/button";
@@ -43,11 +43,12 @@ export function ReadAloudThreadWatch({
 
 /** The live voice button beside the composer's microphone. */
 export function ReadAloudToggle({
-  environmentId,
   onTurnOn,
 }: {
-  environmentId: EnvironmentId;
-  /** Hands-free listening starts here too, inside the press that turns live voice on. */
+  /**
+   * Hands-free listening starts here too, inside the press that turns live voice on, or once its
+   * provider's key is confirmed.
+   */
   onTurnOn?: (() => void) | undefined;
 }) {
   const gt = useGT();
@@ -71,13 +72,14 @@ export function ReadAloudToggle({
           // Like the microphone, a press leaves the caret in the editor.
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
-            if (enabled) {
-              silenceReadAloud();
-              void updateClientSettings({ readAloudEnabled: false });
-            } else {
-              void startReadAloud(environmentId, ownerWindow);
-              onTurnOn?.();
-            }
+            if (enabled) return stopReadAloud();
+            // Listening follows only once live voice is on: never after it refused to start.
+            const started = startReadAloud(ownerWindow);
+            if (started === true) onTurnOn?.();
+            else if (started !== false)
+              void started.then((confirmed) => {
+                if (confirmed) onTurnOn?.();
+              });
           }}
           className="shrink-0"
         >
@@ -88,8 +90,8 @@ export function ReadAloudToggle({
         </Button>
       }
       label={
-        problem === "missing-key"
-          ? gt`No ElevenLabs key found`
+        problem !== null && !enabled
+          ? problem
           : enabled
             ? label
             : onTurnOn

@@ -306,6 +306,7 @@ export const CodexDriver: ProviderDriver<
           Effect.map((value) => value.models),
         ),
         compatibility: installation.compatibility,
+        ...(host.guard === undefined ? {} : { guard: host.guard }),
       },
     ).pipe(
       Effect.mapError(

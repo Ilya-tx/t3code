@@ -1,4 +1,15 @@
 import {
+  BOARD_POST_PATH,
+  BOARD_REGISTER_PATH,
+  BOARD_SNAPSHOT_PATH,
+  BoardPostRequest,
+  BoardPostResponse,
+  BoardRegisterSourceRequest,
+  BoardRegisterSourceResponse,
+  BoardSnapshotQuery,
+  BoardSnapshotResponse,
+} from "./agentChat.ts";
+import {
   SpeechSynthesisProvider,
   SpeechSynthesisRequest,
   SpeechSynthesisCatalog,
@@ -91,13 +102,7 @@ import {
   EnvironmentSpeechStatus,
   EnvironmentSpeechTranscriptionResult,
 } from "./speech.ts";
-import {
-  ReadAloudError,
-  ReadAloudPrepareRequest,
-  ReadAloudPrepareResult,
-  ReadAloudRequest,
-  ReadAloudStatus,
-} from "./readAloud.ts";
+import { ReadAloudPrepareRequest, ReadAloudPrepareResult } from "./liveVoiceReadAloud.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -1157,22 +1162,6 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
       .middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
-    HttpApiEndpoint.get("readAloudStatus", "/api/voice/read-aloud", {
-      headers: OptionalBearerHeaders,
-      success: ReadAloudStatus,
-      error: EnvironmentScopedOperationErrors,
-    }).middleware(EnvironmentAuthenticatedAuth),
-  )
-  .add(
-    // The answer is MP3 audio; the key that pays for it never leaves the environment.
-    HttpApiEndpoint.post("readAloud", "/api/voice/read-aloud", {
-      headers: OptionalBearerHeaders,
-      payload: ReadAloudRequest,
-      success: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
-      error: [...EnvironmentScopedOperationErrors, ReadAloudError],
-    }).middleware(EnvironmentAuthenticatedAuth),
-  )
-  .add(
     // Never fails over the model: the deterministic text is the fallback.
     HttpApiEndpoint.post("prepareReadAloud", "/api/voice/read-aloud/prepare", {
       headers: OptionalBearerHeaders,
@@ -1297,6 +1286,32 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint))
   .annotate(HttpApi.RedactedNames, { params: ["token"] }) {}
 
+class EnvironmentBoardHttpApi extends HttpApiGroup.make("board")
+  .add(
+    HttpApiEndpoint.get("snapshot", BOARD_SNAPSHOT_PATH, {
+      headers: OptionalBearerHeaders,
+      query: BoardSnapshotQuery,
+      success: BoardSnapshotResponse,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("post", BOARD_POST_PATH, {
+      headers: OptionalBearerHeaders,
+      payload: BoardPostRequest,
+      success: BoardPostResponse,
+      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("register", BOARD_REGISTER_PATH, {
+      headers: OptionalBearerHeaders,
+      payload: BoardRegisterSourceRequest,
+      success: BoardRegisterSourceResponse,
+      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
@@ -1305,6 +1320,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)
+  .add(EnvironmentBoardHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi)
   .add(EnvironmentPeerLinkHttpApi) {}

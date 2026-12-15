@@ -35,6 +35,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import type { ProviderGuard } from "@t3tools/provider-core/server/guard";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
@@ -3283,5 +3284,225 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
       );
       assert.deepEqual(ops, [...expectedOps]);
     }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapter guard", () => {
+  it.effect.each([
+    ["ask first", "allow"],
+    ["ask too late", "deny"],
+  ] as const)(
+    "lets the guard decide a full-access permission request: %s",
+    ([commandLine, expected]) =>
+      Effect.gen(function* () {
+        const seen: Array<unknown> = [];
+        const guard: ProviderGuard = {
+          active: Effect.succeed(true),
+          instructions: () => Effect.succeed("House rules."),
+          check: ({ threadId, provider, turn, call }) =>
+            Effect.sync(() => {
+              seen.push({ threadId, provider, turn, kind: call.kind, cwd: call.cwd });
+              if (call.command === "refuse it")
+                return { verdict: "deny", ruleId: "no", reason: "Not here." };
+              if (call.command?.startsWith("ask"))
+                return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
+              return { verdict: "allow" };
+            }),
+          answered: ({ approved, decision, call }) =>
+            Effect.sync(() => {
+              seen.push({ approved, verdict: decision.verdict });
+              return call.command === "ask first"
+                ? { verdict: "allow" }
+                : { verdict: "deny", ruleId: "new", reason: "Not any more." };
+            }),
+        };
+        const host = yield* ProviderHost.ProviderHost;
+        const agy = yield* openRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, { ...host, guard }),
+        );
+        const request = (cmd: string) =>
+          agy.controller().requestPermission({
+            sessionId: SESSION_ID,
+            toolCall: {
+              toolCallId: `call_${cmd}`,
+              kind: "execute",
+              title: cmd,
+              rawInput: { CommandLine: cmd },
+            },
+            options: [
+              { optionId: "always", name: "Always", kind: "allow_always" },
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          });
+        const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
+
+        const turn1 = yield* agy.thread.startTurn("first");
+        yield* agy.awaitPromptSettled();
+        assert.deepEqual(yield* request("run it"), selected("allow"));
+        assert.deepEqual(yield* request("refuse it"), selected("deny"));
+
+        const asked = yield* request(commandLine).pipe(
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const pending = yield* turn1.awaitRequest();
+        const cardEvent = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "approval_request" && event.turnItem.requestId === pending.id,
+          "guard approval card",
+        );
+        const card = cardEvent.turnItem;
+        if (card.type !== "approval_request") {
+          return yield* Effect.die("the guard's ask must show an approval card");
+        }
+        assert.equal(card.reason, "Needs the owner.");
+        assert.deepEqual(
+          card.options?.map(({ decision }) => decision),
+          ["accept", "decline"],
+        );
+        yield* turn1
+          .respond({ requestId: pending.id, decision: "acceptForSession" })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        assert.deepEqual(yield* Fiber.join(asked), selected(expected));
+
+        const call = {
+          threadId: agy.threadId,
+          provider: "antigravity",
+          turn: String(turn1.runId),
+          kind: "command",
+          cwd: process.cwd(),
+        };
+        assert.deepEqual(seen, [call, call, call, { approved: true, verdict: "ask" }]);
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* TestClock.adjust("10 seconds");
+        yield* agy.send(u.msg("Done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        yield* turn1.awaitTerminal();
+
+        yield* agy.releaseSteer;
+        const turn2 = yield* agy.thread.startTurn("second");
+        yield* agy.harness.awaitEventOf(
+          "provider_turn.updated",
+          (event) => event.providerTurn.ordinal === 2,
+        );
+        yield* TestClock.adjust("3 seconds");
+        yield* turn2.awaitTerminal();
+        assert.isTrue(
+          agy.prompts
+            .at(-1)
+            ?.prompt.some(
+              (block) =>
+                block.type === "text" &&
+                block.text ===
+                  [
+                    "T3 guard refused this call (no): Not here. Do not retry it another way.",
+                    ...(expected === "deny"
+                      ? [
+                          "T3 guard refused this call (new): Not any more. Do not retry it another way.",
+                        ]
+                      : []),
+                  ].join("\n"),
+            ),
+        );
+        assert.isTrue(
+          agy.prompts[0]?.prompt.some(
+            (block) => block.type === "text" && block.text.endsWith("House rules."),
+          ),
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    ["accept", undefined],
+    ["decline", "The person declined it."],
+    ["accept", "Not any more."],
+  ] as const)(
+    "lets the guard decide a file the agent has T3 read: %s, refused: %s",
+    ([answer, refusal]) =>
+      Effect.gen(function* () {
+        const seen: Array<unknown> = [];
+        const guard: ProviderGuard = {
+          active: Effect.succeed(true),
+          instructions: () => Effect.succeed(""),
+          check: ({ threadId, turn, call }) =>
+            Effect.sync(() => {
+              seen.push({ threadId, turn, kind: call.kind, paths: call.paths });
+              if (call.paths?.[0]?.endsWith("tsconfig.json"))
+                return { verdict: "deny", ruleId: "no", reason: "Not here." };
+              if (call.paths?.[0]?.endsWith("README.md"))
+                return { verdict: "ask", ruleId: "maybe", reason: "Needs the owner." };
+              return { verdict: "allow" };
+            }),
+          answered: ({ approved }) =>
+            Effect.sync(() => {
+              seen.push({ approved });
+              return refusal === undefined
+                ? { verdict: "allow" }
+                : { verdict: "deny", ruleId: "new", reason: refusal };
+            }),
+        };
+        const host = yield* ProviderHost.ProviderHost;
+        const agy = yield* openRunningCommand({ WaitMsBeforeAsync: 10000 }).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, { ...host, guard }),
+        );
+        const read = (name: string) =>
+          agy.controller().readTextFile({
+            sessionId: SESSION_ID,
+            path: `${process.cwd()}/${name}`,
+            limit: 1,
+          });
+        const turn1 = yield* agy.thread.startTurn("first");
+        yield* agy.awaitPromptSettled();
+        assert.property(yield* read("package.json"), "content");
+        const refused = yield* Effect.flip(read("tsconfig.json"));
+        assert.include(refused.message, "T3 guard refused this call (no): Not here.");
+
+        const asked = yield* read("README.md").pipe(
+          Effect.result,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const pending = yield* turn1.awaitRequest();
+        const cardEvent = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "approval_request" && event.turnItem.requestId === pending.id,
+          "guard approval card",
+        );
+        const card = cardEvent.turnItem;
+        if (card.type !== "approval_request") {
+          return yield* Effect.die("the guard's ask must show an approval card");
+        }
+        assert.equal(card.reason, "Needs the owner.");
+        assert.equal(card.requestKind, "file-read");
+        yield* turn1
+          .respond({ requestId: pending.id, decision: answer })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        const result = yield* Fiber.join(asked);
+        assert.equal(result._tag, refusal === undefined ? "Success" : "Failure");
+        if (result._tag === "Failure") assert.include(result.failure.message, refusal ?? "");
+
+        const call = (name: string) => ({
+          threadId: agy.threadId,
+          turn: String(turn1.runId),
+          kind: "read",
+          paths: [`${process.cwd()}/${name}`],
+        });
+        assert.deepEqual(seen, [
+          call("package.json"),
+          call("tsconfig.json"),
+          call("README.md"),
+          { approved: answer === "accept" },
+        ]);
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* TestClock.adjust("10 seconds");
+        yield* agy.send(u.msg("Done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        yield* turn1.awaitTerminal();
+      }).pipe(Effect.provide(layerSession)),
   );
 });

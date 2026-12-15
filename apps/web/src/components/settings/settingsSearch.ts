@@ -784,12 +784,15 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "read-aloud-cleanup",
     title: msg("Make replies speakable"),
     to: "/settings/voice",
+    // In the one Read aloud card, which shows it only while read aloud is on.
+    targetId: "read-aloud-section",
     searchTerms: [msg("read aloud voice speak replies cleanup markdown jargon elevenlabs prompt")],
   },
   {
     id: "read-aloud-hands-free",
     title: msg("Hands-free conversation"),
     to: "/settings/voice",
+    targetId: "read-aloud-section",
     searchTerms: [
       msg("live voice talk listen microphone automatic send silence pause conversation"),
     ],

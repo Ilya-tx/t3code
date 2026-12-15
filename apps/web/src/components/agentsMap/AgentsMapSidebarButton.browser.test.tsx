@@ -3,7 +3,14 @@ import {
   scopeThreadShell,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
-import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
@@ -27,6 +34,7 @@ function makeShell(
     readonly parentThreadId?: ThreadId | null;
     readonly archived?: boolean;
     readonly deleted?: boolean;
+    readonly pendingApproval?: boolean;
   } = {},
 ): EnvironmentThreadShell {
   const id = ThreadId.make(name);
@@ -54,7 +62,9 @@ function makeShell(
     latestRunId: RunId.make(`${name}-run-0`),
     activeRunId: status === "running" ? RunId.make(`${name}-run-0`) : null,
     status,
-    pendingRuntimeRequest: null,
+    pendingRuntimeRequest: options.pendingApproval
+      ? { id: RuntimeRequestId.make(`${name}-req`), kind: "command", createdAt: AT }
+      : null,
     latestVisibleMessage: null,
     latestUserMessageAt: AT,
     hasActionableProposedPlan: false,
@@ -99,12 +109,42 @@ describe("AgentsMapSidebarButton", () => {
     const open = screen.getByRole("button", { name: "Agents map (2 running)" });
     await expect.element(open).toHaveAttribute("data-active", "false");
     await expect.element(screen.getByTestId("agents-running-dot")).toBeInTheDocument();
+    await expect.element(screen.getByTestId("agents-needs-you-badge")).not.toBeInTheDocument();
     await userEvent.click(open);
     await expect.poll(() => screen.router?.state.location.pathname).toBe("/agents");
     await expect.element(open).toHaveAttribute("data-active", "true");
   });
 
-  it("shows no running dot when only excluded threads such as side chats are running", async () => {
+  it("counts agents that need you ahead of the running dot", async () => {
+    const waiting = [
+      makeShell("need-1", { pendingApproval: true }),
+      makeShell("need-2", { pendingApproval: true }),
+      makeShell("need-3", { pendingApproval: true }),
+    ];
+    await using screen = await render(button(waiting));
+    await expect
+      .element(screen.getByRole("button", { name: "Agents map (3 need you)" }))
+      .toBeInTheDocument();
+    await expect.element(screen.getByTestId("agents-needs-you-badge")).toHaveTextContent("3");
+    await expect.element(screen.getByTestId("agents-running-dot")).not.toBeInTheDocument();
+  });
+
+  it("caps the needs-you count and keeps the running dot beside it", async () => {
+    const mixed = [
+      ...Array.from({ length: 12 }, (_, index) =>
+        makeShell(`need-${index}`, { pendingApproval: true }),
+      ),
+      makeShell("active-1", { status: "running" }),
+    ];
+    await using screen = await render(button(mixed));
+    await expect
+      .element(screen.getByRole("button", { name: "Agents map (12 need you, 1 running)" }))
+      .toBeInTheDocument();
+    await expect.element(screen.getByTestId("agents-needs-you-badge")).toHaveTextContent("9+");
+    await expect.element(screen.getByTestId("agents-running-dot")).toBeInTheDocument();
+  });
+
+  it("shows no running dot or badge when only excluded threads such as side chats are running", async () => {
     const excluded = [
       makeShell("side-chat", { status: "running", sideChat: true }),
       makeShell("deleted-running", { status: "running", deleted: true }),
@@ -115,5 +155,6 @@ describe("AgentsMapSidebarButton", () => {
       .element(screen.getByRole("button", { name: "Agents map" }))
       .toHaveAttribute("aria-current", "page");
     await expect.element(screen.getByTestId("agents-running-dot")).not.toBeInTheDocument();
+    await expect.element(screen.getByTestId("agents-needs-you-badge")).not.toBeInTheDocument();
   });
 });

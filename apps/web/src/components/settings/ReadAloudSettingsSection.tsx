@@ -69,6 +69,7 @@ import { languageLabel } from "./SpeechLanguageSelect";
 import { preferredSpeechLanguages } from "../../speech/preferredSpeechLanguages";
 import { ReadAloudKeyDialog } from "./ReadAloudKeyDialog";
 import { SpeechProviderIcon } from "./SpeechProviderIcon";
+import { HandsFreeRows, SpeakableRepliesRows } from "./ReadAloudLiveVoiceRows";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const formatSize = (bytes: number) => `${Math.round(bytes / 1024 / 1024)} MB`;
@@ -535,6 +536,8 @@ export function ReadAloudSettingsSection() {
   const gt = useGT();
   const speedFormat = new Intl.NumberFormat(useFormattingLocale());
   const settings = useClientSettings((value) => value.readAloud);
+  // Speakable replies already leave out code, paths and links; the stored choice comes back with it off.
+  const speakable = useClientSettings((value) => value.readAloudCleanupEnabled);
   const { environments } = useEnvironments();
 
   const prepared = Option.getOrNull(usePreparedConnection(settings.environmentId));
@@ -934,17 +937,30 @@ export function ReadAloudSettingsSection() {
               onChanged={refreshCatalog}
             />
           )}
-          <SettingsRow
-            title={gt`Skip code blocks`}
-            description={gt`Read the prose and inline identifiers without narrating fenced code blocks.`}
-            control={
-              <Switch
-                aria-label={gt`Skip code blocks when reading`}
-                checked={settings.skipCodeBlocks}
-                onCheckedChange={(skipCodeBlocks) => change({ skipCodeBlocks })}
-              />
-            }
-          />
+        </>
+      )}
+      {/* Live voice's own switches; with no provider picked it uses this machine's ElevenLabs. */}
+      <SpeakableRepliesRows />
+      {settings.provider === "off" ? null : (
+        <>
+          {speakable ? null : (
+            <SettingsRow
+              title={gt`Skip code blocks`}
+              description={gt`Read the prose and inline identifiers without narrating fenced code blocks.`}
+              control={
+                <Switch
+                  aria-label={gt`Skip code blocks when reading`}
+                  checked={settings.skipCodeBlocks}
+                  onCheckedChange={(skipCodeBlocks) => change({ skipCodeBlocks })}
+                />
+              }
+            />
+          )}
+        </>
+      )}
+      <HandsFreeRows />
+      {settings.provider === "off" ? null : (
+        <>
           <SettingsRow
             title={gt({ context: "noun, a sample of the voice" })`Preview`}
             description={

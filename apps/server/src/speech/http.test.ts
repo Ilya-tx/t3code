@@ -16,8 +16,6 @@ import {
   EMPTY_SPEECH_SYNTHESIS_CATALOG,
   type SpeechSynthesisCatalog,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-  READ_ALOUD_MAX_REQUEST_CHARS,
-  ReadAloudError,
   SPEECH_SYNTHESIS_MAX_TEXT,
   TextGenerationError,
   EnvironmentAuthenticatedAuth,
@@ -40,7 +38,6 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as SpeechService from "./SpeechService.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
-import * as ReadAloud from "./ReadAloud.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -81,16 +78,6 @@ const makeCloudSpeech = (overrides: Partial<CloudSpeech.CloudSpeech["Service"]> 
       models: Effect.succeed([]),
       setKey: () => Effect.void,
       transcribe: () => Effect.succeed(""),
-      ...overrides,
-    }),
-  );
-
-const makeReadAloud = (overrides: Partial<ReadAloud.ReadAloud["Service"]> = {}) =>
-  Layer.succeed(
-    ReadAloud.ReadAloud,
-    ReadAloud.ReadAloud.of({
-      available: Effect.succeed(false),
-      synthesize: () => Effect.fail(new ReadAloudError({ reason: "missing-key" })),
       ...overrides,
     }),
   );
@@ -180,7 +167,6 @@ const baseDependencies = Layer.mergeAll(
 const makeVoiceRoutes = (options: {
   readonly auth: Layer.Layer<EnvironmentAuthenticatedAuth>;
   readonly cloud?: Partial<CloudSpeech.CloudSpeech["Service"]>;
-  readonly readAloud?: Partial<ReadAloud.ReadAloud["Service"]>;
   readonly local?: Partial<LocalSpeechSynthesis.LocalSpeechSynthesis["Service"]>;
   readonly streams?: Partial<SpeechSynthesisStreams.SpeechSynthesisStreams["Service"]>;
   readonly speech?: Partial<SpeechService.SpeechService["Service"]>;
@@ -197,7 +183,6 @@ const makeVoiceRoutes = (options: {
       ),
     ),
     Layer.provide(cloudLayer),
-    Layer.provide(makeReadAloud(options.readAloud)),
     Layer.provide(makeLocalSpeechSynthesis(options.local)),
     Layer.provide(makeSpeechSynthesisStreams(options.streams)),
     Layer.provide(makeSpeechService(options.speech)),
@@ -481,6 +466,16 @@ effectIt.effect(
       expect(save).toHaveBeenLastCalledWith("xai", reference);
       expect((yield* setReference(reference.reference)).status).toBe(400);
       expect(save).toHaveBeenCalledTimes(2);
+      // The settings marker for a stored secret, or any other masked text, is never saved as a key.
+      for (const masked of ["\u2022".repeat(6), "\u25cf".repeat(8), "sk_fake masked"]) {
+        const refusedMask = yield* call("elevenlabs/key", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ key: masked }),
+        });
+        expect(refusedMask.status).toBe(400);
+      }
+      expect(save).toHaveBeenCalledTimes(2);
       const failed = yield* call("openai/transcribe", {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },
@@ -598,58 +593,6 @@ effectIt.effect.each([
       code: "invalid_request",
       reason,
     });
-  }),
-);
-
-effectIt.effect("serves read-aloud audio to operators only", () =>
-  Effect.gen(function* () {
-    const scopes = new Set<AuthEnvironmentScope>();
-    const synthesize = vi.fn((text: string) =>
-      text === "no key"
-        ? Effect.fail(new ReadAloudError({ reason: "missing-key" }))
-        : Effect.succeed(new Uint8Array([73, 68, 51])),
-    );
-    const { handler, dispose } = HttpRouter.toWebHandler(
-      makeVoiceRoutes({
-        auth: principalWith(scopes),
-        readAloud: { available: Effect.succeed(true), synthesize },
-      }).pipe(Layer.provide(HttpServer.layerServices), Layer.provide(NodeServices.layer)),
-      { disableLogger: true },
-    );
-    yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const context = yield* Layer.build(NodeServices.layer);
-    const call = (init?: RequestInit) =>
-      Effect.promise(() =>
-        handler(new Request("http://localhost/api/voice/read-aloud", init), context),
-      );
-    const say = (text: string) =>
-      call({
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-    expect((yield* call()).status).toBe(403);
-    expect((yield* say("Hello.")).status).toBe(403);
-    expect(synthesize).not.toHaveBeenCalled();
-
-    scopes.add(AuthOrchestrationOperateScope);
-    const status = yield* call();
-    expect(yield* Effect.promise(() => status.json())).toEqual({ available: true });
-    const audio = yield* say("Hello.");
-    expect(audio.status).toBe(200);
-    expect(new Uint8Array(yield* Effect.promise(() => audio.arrayBuffer()))).toEqual(
-      new Uint8Array([73, 68, 51]),
-    );
-    const refused = yield* say("no key");
-    expect(refused.status).toBe(422);
-    expect(yield* Effect.promise(() => refused.json())).toEqual({
-      _tag: "ReadAloudError",
-      reason: "missing-key",
-    });
-    // An oversized or empty request never reaches the paid service.
-    expect((yield* say("a".repeat(READ_ALOUD_MAX_REQUEST_CHARS + 1))).status).toBe(400);
-    expect((yield* say("")).status).toBe(400);
-    expect(synthesize).toHaveBeenCalledTimes(2);
   }),
 );
 

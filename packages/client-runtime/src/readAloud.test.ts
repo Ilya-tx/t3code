@@ -651,3 +651,126 @@ it("toggles a reply's reading: read, cancel while speech is made, stop, and resu
   await controller.toggle("1", "reply", settings);
   expect(controller.getSnapshot().status).toBe("idle");
 });
+
+/** A controller whose audio plays until the test ends it; it records what it was asked to say. */
+function recordingController() {
+  const texts: string[] = [];
+  const froms: Array<number | undefined> = [];
+  const finished: Array<ReturnType<typeof deferred<void>>> = [];
+  const seeks: number[] = [];
+  let emit: ((word: SpokenWord | null) => void) | undefined;
+  const controller = createReadAloudController(async (text, _settings, _signal, from) => {
+    texts.push(text);
+    froms.push(from);
+    const done = deferred<void>();
+    finished.push(done);
+    return {
+      play: async () => {},
+      pause: () => {},
+      stop: () => done.resolve(),
+      finished: done.promise,
+      seek: (at) => {
+        seeks.push(at);
+        return true;
+      },
+      words: (listener) => {
+        emit = listener;
+        return () => {
+          emit = undefined;
+        };
+      },
+    };
+  });
+  return {
+    controller,
+    texts,
+    froms,
+    seeks,
+    speak: (word: SpokenWord | null) => emit?.(word),
+    finish: () => finished.at(-1)?.resolve(),
+  };
+}
+
+it("reads only the finished sentences of a reply still being written, then on from there", async () => {
+  const { controller, texts, froms, finish } = recordingController();
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
+  const sofar = "**Done.** Next one. Thi";
+  const until = sofar.indexOf(" Thi");
+  const first = controller.start("1", sofar, settings, undefined, false, false, { until });
+  await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
+  // The bold mark is read as the reply shows it, not cut in half.
+  expect(texts).toEqual(["Done. Next one."]);
+  expect(controller.getReadingMarkdown("1")).toBe(sofar);
+  finish();
+  await first;
+  expect(controller.getSnapshot().status).toBe("idle");
+
+  const whole = "**Done.** Next one. Third and last.";
+  const rest = controller.start("1", whole, settings, until, true, false, {
+    until: whole.length,
+  });
+  await vi.waitFor(() => expect(texts).toHaveLength(2));
+  expect(texts[1]).toBe("Third and last.");
+  expect(froms).toEqual([undefined, undefined]);
+  finish();
+  await rest;
+
+  // Nothing is read past the end of what is finished.
+  await controller.start("1", whole, settings, whole.length, true, false, { until: whole.length });
+  expect(texts).toHaveLength(2);
+});
+
+it("follows a rewrite's words in the reply as shown, and reads from a place picked there", async () => {
+  const { controller, texts, seeks, speak } = recordingController();
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
+  const shown = "## Done\n\nI fixed `speech.ts` today.";
+  const prose = "I fixed the speech file today.";
+  void controller.start("1", prose, settings, undefined, false, false, { shown });
+  await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
+  expect(texts).toEqual([prose]);
+  // Renderers align what they show with the reply, not with the words heard.
+  expect(controller.getReadingMarkdown("1")).toBe(shown);
+
+  speak({ start: prose.indexOf("fixed"), end: prose.indexOf("fixed") + 5 });
+  const fixed = shown.indexOf("fixed");
+  expect(controller.getHighlight()).toMatchObject({
+    id: "1",
+    word: { start: fixed, end: fixed + 5, cue: { text: "fixed" } },
+    block: { start: shown.indexOf("I fixed") },
+  });
+  // A word only the rewrite says keeps the last word lit.
+  speak({ start: prose.indexOf("the"), end: prose.indexOf("the") + 3 });
+  expect(controller.getHighlight()?.word.start).toBe(fixed);
+  speak({ start: prose.indexOf("today."), end: prose.length });
+  expect(controller.getHighlight()?.word).toMatchObject({
+    start: shown.indexOf("today."),
+    cue: { text: "today." },
+  });
+
+  // A word picked in the reply is found in the rewrite's audio.
+  await controller.seek("1", shown.indexOf("today"));
+  expect(seeks).toEqual([prose.indexOf("today")]);
+  controller.stop();
+});
+
+it("tells its stop listeners about each stop, not about a reading that ends or is replaced", async () => {
+  const { controller, finish } = recordingController();
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
+  const stops = vi.fn();
+  const unsubscribe = controller.subscribeStop(stops);
+  const ending = controller.start("1", "Ends by itself.", settings);
+  await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
+  finish();
+  await ending;
+  const replaced = controller.start("2", "Replaced.", settings);
+  await vi.waitFor(() => expect(controller.getSnapshot().id).toBe("2"));
+  void controller.start("3", "The newer one.", settings);
+  await replaced;
+  expect(stops).not.toHaveBeenCalled();
+  controller.stop();
+  expect(stops).toHaveBeenCalledOnce();
+  expect(controller.getSnapshot().status).toBe("idle");
+  unsubscribe();
+  controller.stop();
+  expect(stops).toHaveBeenCalledOnce();
+});

@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { AgentsMapPage } from "../components/AgentsMap";
+import { AgentChatPage } from "../components/agentChat/AgentChatPage";
 
 export const Route = createFileRoute("/_chat/agents")({
-  component: AgentsMapPage,
+  component: AgentChatPage,
 });

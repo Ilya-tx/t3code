@@ -44,6 +44,7 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import { antigravityGuardCall } from "../../provider/acp/antigravityGuardCall.ts";
 import {
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
@@ -370,6 +371,7 @@ export function makeAntigravityAcpAdapterFlavor(
     permissionDisposition: antigravityPermissionDisposition,
     approvalOptions: antigravityApprovalOptions,
     approvalPresentation: antigravityApprovalPresentation,
+    guardCall: antigravityGuardCall,
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
       if (question === undefined) return undefined;

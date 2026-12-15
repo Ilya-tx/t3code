@@ -3,15 +3,35 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, SecretProviderId } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Inspectable from "effect/Inspectable";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as MachineSpeechKey from "./machineSpeechKey.ts";
+
+const unusedSecretResolver = Layer.succeed(
+  SecretResolver.SecretResolver,
+  SecretResolver.SecretResolver.of({
+    read: () => Effect.die("unused secret resolver"),
+    label: () => Effect.succeed("unused"),
+    invalidate: () => Effect.void,
+  }),
+);
 
 // ElevenLabs takes its key in its own header; the others take a bearer token.
 const sentKey = (init: RequestInit | undefined) => {
@@ -72,6 +92,7 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
         xai: provider !== "elevenlabs",
         openrouter: false,
         elevenlabs: provider === "elevenlabs",
+        elevenlabsKey: { saved: provider === "elevenlabs", machine: false },
       });
       yield* Effect.flip(transcribe(new Uint8Array(3)));
       expect(upstream).not.toHaveBeenCalled();
@@ -291,3 +312,312 @@ it.effect("uploads to OpenRouter only for a listed exact model, as zero-retentio
     expect(wav.readInt16LE(46)).toBe(16384);
   }),
 );
+
+const MACHINE_KEY = "sk_fake_machine_0123456789";
+const STORED_SECRET_MARKER = "•".repeat(6);
+const MARK = "UgBBYS2sOqTuMpoF3BR0";
+
+/** CloudSpeech whose machine key is `machine.key`, with ElevenLabs faked by `upstream`. */
+const withMachineKey = (machine: { key: string | undefined }) => {
+  const forget = vi.fn();
+  const upstream = vi.fn<typeof fetch>(async (input) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === "/v1/models")
+      return Response.json([{ model_id: "eleven_multilingual_v2", name: "Multilingual v2" }]);
+    if (pathname === "/v2/voices")
+      return Response.json({ voices: [{ voice_id: MARK, name: "Mark" }] });
+    return Response.json({ text: "hello" });
+  });
+  const service = CloudSpeech.CloudSpeech.pipe(
+    Effect.provide(
+      CloudSpeech.layer.pipe(
+        Layer.provide(NodeServices.layer),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+        Layer.provide(unusedSecretResolver),
+        Layer.provide(
+          Layer.succeed(
+            MachineSpeechKey.MachineSpeechKey,
+            MachineSpeechKey.MachineSpeechKey.of({
+              elevenlabs: Effect.sync(() =>
+                machine.key === undefined ? Option.none() : Option.some(Redacted.make(machine.key)),
+              ),
+              forgetElevenLabs: Effect.sync(forget),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+  return { service, upstream, forget };
+};
+
+it.effect("uses this machine's ElevenLabs key until a key is saved in settings", () =>
+  Effect.gen(function* () {
+    const fake = withMachineKey({ key: MACHINE_KEY });
+    const service = yield* fake.service;
+    const catalog = () =>
+      service
+        .synthesisModels("elevenlabs")
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    const lastKeys = (count: number) =>
+      fake.upstream.mock.calls.slice(-count).map(([, init]) => sentKey(init));
+
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    const ready = yield* catalog();
+    expect(ready.error).toBeUndefined();
+    expect(ready.defaultModel).toBe("eleven_multilingual_v2");
+    // An empty voice setting reads with the provider's default; Mark is offered by name.
+    expect(ready.models[0]?.voiceNames?.[MARK]).toBe("Mark");
+    expect(lastKeys(2)).toEqual([MACHINE_KEY, MACHINE_KEY]);
+
+    // A key typed in settings wins over the machine's.
+    yield* service.setKey("elevenlabs", Redacted.make("sk_fake_saved_key"));
+    yield* catalog();
+    expect(lastKeys(2)).toEqual(["sk_fake_saved_key", "sk_fake_saved_key"]);
+
+    // Removing it goes back to the machine's key.
+    yield* service.setKey("elevenlabs", null);
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    yield* catalog();
+    expect(lastKeys(2)).toEqual([MACHINE_KEY, MACHINE_KEY]);
+    // Other providers never use it.
+    expect((yield* service.configured).xai).toBe(false);
+  }),
+);
+
+it.effect("reads the machine key again after ElevenLabs refuses it", () =>
+  Effect.gen(function* () {
+    const fake = withMachineKey({ key: MACHINE_KEY });
+    const service = yield* fake.service;
+    fake.upstream.mockResolvedValue(new Response("refused", { status: 401 }));
+    const catalog = yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(catalog.models).toEqual([]);
+    expect(catalog.error).toContain("rejected the API key");
+    expect(fake.forget).toHaveBeenCalled();
+  }),
+);
+
+it.effect("never sends the stored-secret marker as a key", () =>
+  Effect.gen(function* () {
+    const machine = { key: undefined as string | undefined };
+    const fake = withMachineKey(machine);
+    const service = yield* fake.service;
+    // A settings value still holding the marker never reached the secret store.
+    yield* service.setKey("elevenlabs", Redacted.make(STORED_SECRET_MARKER));
+    expect((yield* service.configured).elevenlabs).toBe(false);
+    const catalog = yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(catalog.error).toContain("Add your ElevenLabs API key");
+    const spoken = yield* service
+      .stream("elevenlabs", { text: "Hello.", model: "", voice: "", speed: 1, language: "en" })
+      .pipe(
+        Stream.runDrain,
+        Effect.flip,
+        Effect.provideService(FetchHttpClient.Fetch, fake.upstream),
+      );
+    expect(spoken).toMatchObject({ provider: "elevenlabs", reason: "missing-key" });
+    const transcribed = yield* service
+      .transcribe(
+        "elevenlabs",
+        new Uint8Array(new Float32Array([0, 0.5]).buffer),
+        DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      )
+      .pipe(Effect.flip, Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    expect(transcribed).toMatchObject({ provider: "elevenlabs", reason: "missing-key" });
+    expect(fake.upstream).not.toHaveBeenCalled();
+
+    // With a machine key, that key is sent instead, never the marker.
+    machine.key = MACHINE_KEY;
+    expect((yield* service.configured).elevenlabs).toBe(true);
+    yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
+    const sent = fake.upstream.mock.calls.map(([, init]) => sentKey(init));
+    expect(sent).toEqual([MACHINE_KEY, MACHINE_KEY]);
+  }),
+);
+
+/** ElevenLabs faked at its catalog, voices and timed speech; `speech` answers the reading. */
+const fakeElevenLabs = (speech: () => Response | Promise<Response>) =>
+  vi.fn<typeof fetch>(async (input) => {
+    const { pathname } = new URL(String(input));
+    if (pathname === "/v1/models")
+      return Response.json([{ model_id: "eleven_multilingual_v2", name: "Multilingual v2" }]);
+    if (pathname === "/v2/voices")
+      return Response.json({ voices: [{ voice_id: MARK, name: "Mark" }] });
+    return speech();
+  });
+
+const timedSpeech = () =>
+  new Response(
+    `${JSON.stringify({ audio_base64: Buffer.from([73, 68, 51, 1]).toString("base64"), alignment: null })}\n`,
+    { headers: { "content-type": "application/json" } },
+  );
+
+const keychainResult = (code: number, stdout: string): ProcessRunner.ProcessRunOutput => ({
+  stdout,
+  stderr: "",
+  code: ChildProcessSpawner.ExitCode(code),
+  timedOut: false,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  stdoutInvalidUtf8: false,
+  stderrInvalidUtf8: false,
+});
+
+/**
+ * CloudSpeech on a Mac whose Keychain holds `MACHINE_KEY`, read through the real machine-key
+ * service; `keychain` counts the lookups and `lookup` is how long each one takes.
+ */
+const onMacWithKeychain = (lookup: Effect.Effect<void> = Effect.void) => {
+  const keychain = vi.fn(() => keychainResult(0, `${MACHINE_KEY}\n`));
+  const run = vi.fn((_input: ProcessRunner.ProcessRunInput) =>
+    lookup.pipe(Effect.andThen(Effect.sync(keychain))),
+  );
+  const layer = CloudSpeech.layer.pipe(
+    Layer.provide(NodeServices.layer),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+    Layer.provide(unusedSecretResolver),
+    Layer.provide(
+      MachineSpeechKey.layer.pipe(
+        Layer.provide(
+          Layer.succeed(ProcessRunner.ProcessRunner, ProcessRunner.ProcessRunner.of({ run })),
+        ),
+        Layer.provide(Layer.succeed(HostProcess.Platform, "darwin")),
+      ),
+    ),
+  );
+  return { keychain, service: CloudSpeech.CloudSpeech.pipe(Effect.provide(layer)) };
+};
+
+const READING = { text: "Hello there.", model: "", voice: "", speed: 1, language: "en" };
+
+it.effect("reads ElevenLabs with Mark when no voice is picked", () =>
+  Effect.gen(function* () {
+    const upstream = fakeElevenLabs(timedSpeech);
+    const service = yield* onMacWithKeychain().service;
+    yield* service
+      .stream("elevenlabs", READING)
+      .pipe(Stream.runDrain, Effect.provideService(FetchHttpClient.Fetch, upstream));
+    const [url] = upstream.mock.calls.at(-1)!;
+    expect(String(url)).toContain(`/v1/text-to-speech/${MARK}/stream/with-timestamps`);
+  }),
+);
+
+it.effect("waits for a Keychain prompt beyond the catalog's network deadline", () =>
+  Effect.gen(function* () {
+    // The person takes 20 seconds to answer the macOS Keychain prompt.
+    const fake = onMacWithKeychain(Effect.sleep("20 seconds"));
+    const upstream = fakeElevenLabs(timedSpeech);
+    const service = yield* fake.service;
+    // A presence check holds the one lookup while the catalog waits for it.
+    const presence = yield* Effect.forkChild(service.configured);
+    const catalog = yield* service
+      .synthesisModels("elevenlabs")
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream), Effect.forkChild);
+    yield* TestClock.adjust("25 seconds");
+    expect((yield* Fiber.join(presence)).elevenlabs).toBe(true);
+    const ready = yield* Fiber.join(catalog);
+    expect(ready.error).toBeUndefined();
+    expect(ready.models.map((model) => model.id)).toEqual(["eleven_multilingual_v2"]);
+    expect(fake.keychain).toHaveBeenCalledTimes(1);
+  }),
+);
+
+it.effect("says where the ElevenLabs key comes from", () =>
+  Effect.gen(function* () {
+    const machine = { key: MACHINE_KEY as string | undefined };
+    const service = yield* withMachineKey(machine).service;
+    expect(yield* service.configured).toMatchObject({
+      elevenlabs: true,
+      elevenlabsKey: { saved: false, machine: true },
+    });
+    yield* service.setKey("elevenlabs", Redacted.make("sk_fake_saved_key"));
+    expect(yield* service.configured).toMatchObject({
+      elevenlabs: true,
+      elevenlabsKey: { saved: true, machine: true },
+    });
+    machine.key = undefined;
+    expect(yield* service.configured).toMatchObject({
+      elevenlabs: true,
+      elevenlabsKey: { saved: true, machine: false },
+    });
+    yield* service.setKey("elevenlabs", null);
+    expect(yield* service.configured).toMatchObject({
+      elevenlabs: false,
+      elevenlabsKey: { saved: false, machine: false },
+    });
+  }),
+);
+
+it.effect.each([
+  [401, "rejected-key"],
+  [403, "rejected-key"],
+  [429, "rate-limit"],
+  [500, "unavailable"],
+] as const)(
+  "maps an ElevenLabs %i reading to %s without its body or the machine key",
+  ([status, reason]) =>
+    Effect.gen(function* () {
+      const fake = onMacWithKeychain();
+      const upstream = fakeElevenLabs(
+        () => new Response(`upstream detail ${MACHINE_KEY}`, { status }),
+      );
+      const service = yield* fake.service;
+      const read = service
+        .stream("elevenlabs", READING)
+        .pipe(Stream.runDrain, Effect.provideService(FetchHttpClient.Fetch, upstream));
+      const cause = yield* read.pipe(Effect.sandbox, Effect.flip);
+      expect(Cause.squash(cause)).toMatchObject({ provider: "elevenlabs", reason });
+      expect(Cause.pretty(cause) + Inspectable.toStringUnknown(cause)).not.toMatch(
+        /sk_fake|upstream detail/,
+      );
+      // A refused key is read from the Keychain again; any other failure keeps it.
+      yield* Effect.flip(read);
+      expect(fake.keychain).toHaveBeenCalledTimes(reason === "rejected-key" ? 2 : 1);
+    }),
+);
+
+it.effect("keeps the machine key out of traces and network errors", () => {
+  const spans: Tracer.NativeSpan[] = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      spans.push(span);
+      return span;
+    },
+  });
+  let fail = false;
+  const upstream = fakeElevenLabs(() => {
+    if (fail) throw new TypeError(`connect failed for ${MACHINE_KEY}`);
+    return timedSpeech();
+  });
+  return Effect.gen(function* () {
+    const service = yield* onMacWithKeychain().service;
+    const read = service
+      .stream("elevenlabs", READING)
+      .pipe(Stream.runDrain, Effect.provideService(FetchHttpClient.Fetch, upstream));
+    yield* read;
+    fail = true;
+    const cause = yield* read.pipe(Effect.sandbox, Effect.flip);
+    expect(Cause.squash(cause)).toMatchObject({ provider: "elevenlabs", reason: "unavailable" });
+    // The key went out in its header, so the spans saw requests that carried it.
+    expect(upstream.mock.calls.map(([, init]) => sentKey(init))).toContain(MACHINE_KEY);
+    expect(spans.length).toBeGreaterThan(0);
+    const recorded = spans.map((span) =>
+      Inspectable.toStringUnknown([
+        [...span.attributes],
+        span.events,
+        span.status._tag === "Ended" && Exit.isFailure(span.status.exit)
+          ? Cause.pretty(span.status.exit.cause)
+          : "",
+      ]),
+    );
+    expect(recorded.join() + Cause.pretty(cause)).not.toContain("sk_fake");
+  }).pipe(Effect.provideService(Tracer.Tracer, tracer));
+});

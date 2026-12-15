@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Codex PreToolUse hook guard test posts over the Unix domain socket via node:http.
+import * as NodeHttp from "node:http";
+import type { GuardDecision, ProviderGuard } from "@t3tools/provider-core/server/guard";
 import * as Path from "effect/Path";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import { ServerConfig } from "../../config.ts";
@@ -655,6 +658,8 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly attachmentsDir?: string;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly ensureThread?: boolean;
+    readonly guard?: CodexAdapter.CodexAdapterOptions["guard"];
+    readonly onOpenExtraArgs?: (extraArgs: ReadonlyArray<string> | undefined) => void;
   } = {},
 ) {
   const scenario = options.scenario ?? "codex-test";
@@ -674,13 +679,16 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     settings: DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
-      open: () =>
-        Effect.succeed(
+      open: ({ extraArgs }) => {
+        options.onOpenExtraArgs?.(extraArgs);
+        return Effect.succeed(
           options.windowsShellThreads === undefined
             ? fake.client
             : { ...fake.client, windowsShellThreads: options.windowsShellThreads },
-        ),
+        );
+      },
     },
+    ...(options.guard === undefined ? {} : { guard: options.guard }),
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
     ...(options.models === undefined ? {} : { models: options.models }),
@@ -6596,5 +6604,181 @@ describe("CodexAdapter file-change approval paths", () => {
         assert.equal(seen[0]?.kind, "file-change");
         assert.equal(seen[4]?.kind, "file-read");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+});
+
+describe("CodexAdapter guard", () => {
+  it.effect("answers Codex's hook for a full-access thread", () =>
+    Effect.gen(function* () {
+      let hookArgs = "";
+      const threadConfigs: Array<unknown> = [];
+      const turnContexts: Array<unknown> = [];
+      const commandOf = () => JSON.parse(/command=(".*")\}/u.exec(hookArgs)?.[1] ?? '""') as string;
+      const answers: Array<boolean> = [];
+      const turns: Array<string | null> = [];
+      const guard: ProviderGuard = {
+        active: Effect.succeed(true),
+        instructions: () => Effect.succeed("House rules."),
+        answered: ({ approved, call }) =>
+          Effect.sync((): GuardDecision => {
+            answers.push(approved);
+            if (!approved) return { verdict: "deny", ruleId: "maybe", reason: "It was declined." };
+            return call.command === "ask"
+              ? { verdict: "allow" }
+              : { verdict: "deny", ruleId: "new", reason: "Not any more." };
+          }),
+        check: ({ call, turn }) =>
+          Effect.sync((): GuardDecision => {
+            turns.push(turn);
+            if (call.command === "refuse") {
+              return { verdict: "deny", ruleId: "no", reason: "Not that." };
+            }
+            return call.command?.startsWith("ask")
+              ? { verdict: "ask", ruleId: "maybe", reason: "Needs a person." }
+              : { verdict: "allow" };
+          }),
+      };
+
+      const { harness, thread, nativeThreadId } = yield* openCodexHarness({
+        scenario: "guard-hook",
+        guard,
+        onOpenExtraArgs: (extraArgs) => {
+          hookArgs = extraArgs?.[1] ?? "";
+        },
+        client: {
+          onRequest: (method, params, _controller, defaultHandle) => {
+            if (method === "hooks/list") {
+              return Effect.succeed({
+                data: [
+                  {
+                    cwd: "/",
+                    errors: [],
+                    hooks: [
+                      {
+                        command: commandOf(),
+                        currentHash: "sha256:hook",
+                        displayOrder: 0,
+                        enabled: true,
+                        eventName: "preToolUse",
+                        handlerType: "command",
+                        isManaged: false,
+                        key: "session:pre_tool_use:0:0",
+                        source: "sessionFlags",
+                        sourcePath: "/session/config.toml",
+                        timeoutSec: 86_400,
+                        trustStatus: "untrusted",
+                      },
+                    ],
+                    warnings: [],
+                  },
+                ],
+              });
+            }
+            if (method === "thread/start") {
+              threadConfigs.push((params as { readonly config?: unknown })?.config);
+            }
+            if (method === "turn/start") {
+              turnContexts.push(
+                (params as { readonly additionalContext?: unknown })?.additionalContext,
+              );
+            }
+            return defaultHandle();
+          },
+          onTurnStart: () => Effect.void,
+        },
+      });
+
+      assert.deepInclude(threadConfigs[0], {
+        web_search: "disabled",
+        hooks: {
+          PreToolUse: [{ hooks: [{ type: "command", timeout: 86_400, command: commandOf() }] }],
+          state: { "session:pre_tool_use:0:0": { trusted_hash: "sha256:hook" } },
+        },
+      });
+
+      const turn = yield* thread.startTurn("work");
+      yield* harness.awaitEventOf("provider_turn.updated");
+      assert.deepEqual(turnContexts, [
+        { t3_guard_01: { kind: "application", value: "House rules." } },
+      ]);
+
+      const socketPath = /--unix-socket '(.+?)'/u.exec(commandOf())?.[1];
+      const runHook = (command: string) =>
+        Effect.callback<{ readonly status: number | undefined; readonly body: string }>(
+          (resume) => {
+            const request = NodeHttp.request(
+              { socketPath, method: "POST", path: "/" },
+              (response) => {
+                let body = "";
+                response.setEncoding("utf8");
+                response.on("data", (chunk: string) => (body += chunk));
+                response.on("end", () =>
+                  resume(Effect.succeed({ status: response.statusCode, body })),
+                );
+              },
+            );
+            request.on("error", () => resume(Effect.succeed({ status: undefined, body: "" })));
+            request.end(
+              JSON.stringify({
+                session_id: nativeThreadId(),
+                turn_id: "fake-codex-turn-1",
+                cwd: "/workspace",
+                tool_name: "Bash",
+                tool_input: { command },
+                tool_use_id: `call-${command}`,
+              }),
+            );
+            return Effect.sync(() => request.destroy());
+          },
+        );
+      const reasonOf = ({ body }: { readonly body: string }) =>
+        (
+          JSON.parse(body) as {
+            readonly hookSpecificOutput: { readonly permissionDecisionReason: string };
+          }
+        ).hookSpecificOutput.permissionDecisionReason;
+
+      assert.deepEqual(yield* runHook("ls"), { status: 204, body: "" });
+      assert.include(reasonOf(yield* runHook("refuse")), "Not that.");
+
+      const seenRequests = new Set<string>();
+      for (const [command, decision, refusal] of [
+        ["ask", "accept", undefined],
+        ["ask", "decline", "declined"],
+        ["ask too late", "accept", "Not any more."],
+      ] as const) {
+        const asked = yield* Effect.forkChild(runHook(command));
+        const request = yield* turn.awaitRequest((req) => !seenRequests.has(String(req.id)));
+        seenRequests.add(String(request.id));
+        const card = harness
+          .turnItems(turn)
+          .findLast((item) => item.type === "approval_request" && item.requestId === request.id);
+        assert.deepInclude(card, {
+          prompt: command,
+          reason: "Needs a person.",
+          requestId: request.id,
+        });
+        yield* turn.respond({ requestId: request.id, decision });
+        const answer = yield* Fiber.join(asked);
+        if (refusal === undefined) assert.deepEqual(answer, { status: 204, body: "" });
+        else assert.include(reasonOf(answer), refusal);
+      }
+      assert.deepEqual(answers, [true, false, true]);
+
+      const dropped = yield* Effect.forkChild(runHook("ask"));
+      const droppedRequest = yield* turn.awaitRequest((req) => !seenRequests.has(String(req.id)));
+      seenRequests.add(String(droppedRequest.id));
+      yield* Fiber.interrupt(dropped);
+      yield* harness.awaitEventOf(
+        "runtime_request.updated",
+        (event) =>
+          event.runtimeRequest.id === droppedRequest.id &&
+          event.runtimeRequest.status === "cancelled",
+      );
+      // Left waiting, so closing the session has to drop it.
+      yield* Effect.forkScoped(runHook("ask"));
+      yield* turn.awaitRequest((req) => !seenRequests.has(String(req.id)));
+      assert.deepEqual([...new Set(turns)], [String(turn.runId)]);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 });

@@ -23318,7 +23318,6 @@
       }
     ]
   ],
-  "c68de7c9dca2aec2": "Agents breadcrumb",
   "64e2f637d6757bf7": "Show agents as",
   "9269c09d29f9796a": "Map",
   "c383e0f9b5bad85d": "List",
@@ -23375,12 +23374,6 @@
     ["active"],
     " active"
   ],
-  "5f120fa6b4899601": "Agents",
-  "d368559162870905": "No ElevenLabs key found",
-  "f36f0f47a33c827d": "Check that the server is connected and up to date.",
-  "1ecdda3adb992b7f": "ElevenLabs refused the request. Check the key and its credits.",
-  "fa89b1963e50f5d0": "ElevenLabs is limiting requests. Try again shortly.",
-  "08ab53d784ea04dc": "ElevenLabs could not make the audio.",
   "fd6f4e1ad5bdaff7": "Could not read the reply aloud",
   "63e1e06cc6e36738": "Agents map",
   "8767df0e38589511": [
@@ -23436,5 +23429,325 @@
   "34df24a38eed0463": "Pause before sending",
   "3d693f3459dc111d": "How long you can stop talking before what you said is sent.",
   "5b2e0d58828648b2": "read aloud voice speak replies cleanup markdown jargon elevenlabs prompt",
-  "c8059a04b15a5108": "live voice talk listen microphone automatic send silence pause conversation"
+  "c8059a04b15a5108": "live voice talk listen microphone automatic send silence pause conversation",
+  "c1c09613b14deb13": [
+    "Uses the ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " key stored on ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " itself. A key saved here takes its place."
+  ],
+  "802c680102603285": [
+    "Everyone using ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " for dictation or read aloud on",
+    " ",
+    {
+      "t": "strong",
+      "i": 2,
+      "c": {
+        "i": 3,
+        "v": "v"
+      }
+    },
+    " ",
+    "will use the ",
+    {
+      "i": 4,
+      "v": "v"
+    },
+    " key stored on that machine instead."
+  ],
+  "594a2fd83d919366": "Choose a speech provider in Settings → Voice.",
+  "303f80791365a7e5": ["No ", ["company"], " API key found"],
+  "747c5a37471f5d29": "The command failed.",
+  "2dca723ed7c7dff1": [["name"], " has no thread to message."],
+  "dd88aececcd49181": "No environment is connected.",
+  "6bea6a3beadb67fd": [["name"], " is not loaded on this device."],
+  "7b371fa78706bbfb": [["name"], " changed provider. Pick the model again."],
+  "12ea02b077f55d38": "That question is no longer waiting for an answer.",
+  "8183ccecffd4e558": "This machine",
+  "5caaa98d52f10de0": "Open rooms",
+  "fa6942f5bcbf82b6": ["Members of ", ["room"]],
+  "e33d833421eaad1d": "Search messages",
+  "0fc804153145f7a5": ["Filter: ", ["filter"]],
+  "b9f6b3327271d385": "Show messages",
+  "0f4bb2b6ee2b0bc5": "Agent view",
+  "4fa94cde3d521d71": "Chat",
+  "d5db20bd186cae0e": "Visuals",
+  "e17c65c1c533e78e": "Org",
+  "f29996bf94047037": "All",
+  "81201f793de9d0f3": "Needs you",
+  "4749b109613bc1b6": "Verifiers",
+  "58e64e3360f8a708": "Audits",
+  "9574b532726ed97a": "Pointers",
+  "aa141464d731269b": "Media",
+  "fe4da8603ea87d1e": "Every agent on every connected machine",
+  "aa4c714c35d37f5f": "Needs you",
+  "a148212b5856371d": "Show the org as",
+  "af27d8c4ddd9d9d2": "Map",
+  "9bc67aeb4ef2645b": "Waiting",
+  "21fc9f7ebcb87507": "Retired",
+  "4dd0ee6dfdf759be": "Switch model",
+  "dbbd2ab71fd1d402": [["name"], " now runs ", ["model"]],
+  "e51b0cbeb3a47ad6": ["Sent to ", ["name"]],
+  "6e68e58cf10d64ba": ["Steer ", ["name"]],
+  "d801f5053cbc184d": ["Tell ", ["name"], " what to do next"],
+  "9b4cee1bdf41a042": "Delivery mode",
+  "3c1b66a2c683daa3": "Send",
+  "e4551feb0a0ded2e": "Waiting on your approval",
+  "3855eb9761ba1485": "Waiting on your answer",
+  "b3b64259d6648e1d": "Decline",
+  "2809aeaf6482b9b8": "Your answer",
+  "e72fde0355deef79": "Send answer",
+  "f709b39c4a9f08ad": "Agent profile",
+  "7da4ddcf136d3826": "Close profile",
+  "b7ff1abb68030483": "Contractor · Blind",
+  "ba8341d11497781a": "Role",
+  "523870e1ab8d7b54": "Last check-in",
+  "5903dd8a647ddb91": "Last check",
+  "0e4ed87af19c7194": "Current goal",
+  "460ba0c7b1f41c76": "Controls",
+  "6ee107bf923b8496": "1:1 message",
+  "b079ac8d4e7dd424": "Confirm stop",
+  "b3a613904a8ad9df": "Stop session",
+  "92cc9a502aabc284": "That action did not go through",
+  "8caefd86b21dd1be": "Auto steer",
+  "92d2a877b0c3f321": "Queue",
+  "153f85e7422bd179": "Interrupt",
+  "126cbf095a74fc95": "Orchestrator",
+  "d292ea31a8985ffd": "Sub-orchestrator",
+  "eef559e1fd1b2b7a": "Lead",
+  "403fd2ee1e2b2b26": "Helper",
+  "fa2dec804958e49a": "Reader",
+  "c72c5f52d17c1574": "Contractor",
+  "cb8584160f6940dc": "Solo",
+  "52529694f885fd27": "No check-in yet",
+  "5058aa377648d306": [["seconds"], "s ago"],
+  "8764ad5f9410d0e3": [["minutes"], "m ago"],
+  "6c5b2e15fa6344de": [["hours"], "h ago"],
+  "17f64e2dadeaf41b": "Agent rooms",
+  "5c60c66007e91321": "Rooms",
+  "dd68ed4991628f9f": "Close rooms",
+  "b0f9a0d08209422c": "Feeds",
+  "0a9c9f326224b5ef": "Projects",
+  "c4b338c36c1518af": "Direct",
+  "557302853a6fc25b": ["Show all ", ["count"]],
+  "04890c0ff476c109": "You",
+  "5e41f9ed9ed1c37c": [
+    [
+      "hostCount",
+      "plural",
+      {
+        "one": [["hostCount"], " host"],
+        "other": [["hostCount"], " hosts"]
+      }
+    ]
+  ],
+  "02fe1f7298e69466": "Board offline",
+  "6983929ceb74826f": [
+    [
+      "heartbeats",
+      "plural",
+      {
+        "one": [["heartbeats"], " routine check-in folded"],
+        "other": [["heartbeats"], " routine check-ins folded"]
+      }
+    ]
+  ],
+  "1c34ae0ac784e272": [
+    [
+      "handoffs",
+      "plural",
+      {
+        "one": [["handoffs"], " agent retired via HANDOFF.json"],
+        "other": [["handoffs"], " agents retired via HANDOFF.json"]
+      }
+    ]
+  ],
+  "13dd8fc7f880a79b": "Nothing matches this filter",
+  "d49e76412796df63": ["No messages in #", ["room"], " yet"],
+  "f80370d9b47e5ebb": "Clear the search or pick All to see every message.",
+  "1aef32de9705dd6a": "Agent turns, board posts, and approvals show up here as they happen.",
+  "906b239c9c3e88b4": ["Messages in #", ["room"]],
+  "66c20b263c2283d8": [["active"], " active"],
+  "abcb865abdc5c130": [
+    [
+      "locks",
+      "plural",
+      {
+        "one": [["locks"], " lock"],
+        "other": [["locks"], " locks"]
+      }
+    ]
+  ],
+  "49c8b4cbfe0c6154": [
+    [
+      "caps",
+      "plural",
+      {
+        "one": [["caps"], " cap hit"],
+        "other": [["caps"], " caps hit"]
+      }
+    ]
+  ],
+  "0192a967188cf6c2": [["silent"], " silent"],
+  "e075a745cd4bfc71": "Details",
+  "94523bfa8e6f2ddd": "Phase",
+  "243580d175a0a261": "File locks",
+  "ab0caf2f80ecb066": "No files locked",
+  "4a26dc8ee97c0b76": "Silent agents",
+  "3d3c52d027df91ec": "Everyone checked in",
+  "6fa5964890a76b2b": "Nudge",
+  "bb8cbc81b64b7b3c": "Caps",
+  "927df02be5ea314d": "No caps hit",
+  "0a9ef7dafaca47dc": "Extend 10m",
+  "6922a2f8029025ab": "Explore",
+  "6c580f2f8ae367ea": "Build",
+  "51c9b7f9eae21427": "Integrate",
+  "080fc8d7c4a3f0e5": "Audit",
+  "83555407c453b02e": "Idle",
+  "e57b81a3e46adc22": "Wide",
+  "eabd9c543549c621": "Balanced",
+  "685f4ee5b9c94495": "Narrow",
+  "52aa798b84ea6aed": "Surgical",
+  "6d61e874d849dc88": [["minutes"], "m silent"],
+  "c33f889d90234042": [["hours"], "h silent"],
+  "9f9eecc2d8875183": "Load external image",
+  "355a7669d2250814": "Review & approve in thread",
+  "126002ac44e1a301": "Pointer",
+  "d0a75b841b8090d9": ["Blind audit · Round ", ["round"], "/", ["max"]],
+  "945f962646821f8b": ["Audit · Round ", ["round"], "/", ["max"]],
+  "83f525460703b8d6": "Assign fix",
+  "b18e3e588eda37c4": "Approved",
+  "85029bcac900dd25": "Answered",
+  "df86d0973b334280": "Needs your approval",
+  "05cc69253c973f86": "Needs your answer",
+  "bec08a502893fee9": ["Cap ", ["current"], "/", ["limit"], " ", ["unit"]],
+  "48185c270b7abe85": "Cap used",
+  "e11746369246a9c2": "Swap via HANDOFF.json",
+  "1bb217268582e769": "Best of 2",
+  "69b7ee669eb02875": "Picked",
+  "03cfbc63690f920b": ["Select ", ["label"]],
+  "28ac1a2f6d3ef398": "Shrink preview",
+  "3cb28ea522e74441": "Enlarge preview",
+  "7b0aa21dde485b57": "Open",
+  "34623245ee1dd5ab": [["agent"], " retired, handed to ", ["next"]],
+  "8131270441dde44e": [["agent"], " retired"],
+  "326c9389d3bc3ad7": "Runtime cap",
+  "26da8766e12fc822": "Repeated failure",
+  "d30bdbc4eaf3f0a2": "Audit round cap",
+  "a96e9ba377ccd279": "Context cap",
+  "420495e182c8f41c": ["Message ", ["name"]],
+  "f583faac7f4ea901": ["Message #", ["room"], ", @mention any agent"],
+  "80f8f9bc69ab11d6": "Agents to mention",
+  "00a6e65365b74026": ["Delivery: ", ["mode"]],
+  "11fe6a4e7b1163a1": "Lands in the running turn, or starts one.",
+  "4f5f2386d1746b01": "Waits until the current turn ends.",
+  "a522c23cc0fda3ca": "Stops the current turn, then sends.",
+  "d8f3b79d0c00079d": "Mention an agent",
+  "c374f94670e02629": "Enter to send, Shift+Enter for a new line",
+  "bdb88ca922a5b77c": [
+    ["handles"],
+    " matches more than one agent. Pick the exact agent from the @ menu."
+  ],
+  "e6ab8007382cf43b": ["Routed to ", ["target"]],
+  "b6faea6713740d14": ["Open profile of ", ["name"]],
+  "921c92f57e23ee1d": [["role"], " · Blind"],
+  "bb1e647ee84ab0ba": "Reply in thread",
+  "2d73953823ca7484": [["position"], " of ", ["total"]],
+  "8a117cb4645fbc88": "This proof has no preview. Open its file to see it.",
+  "aebd68fbfb2b8a2d": "Previous proof",
+  "44214fda980fa6b7": "Next proof",
+  "ed095bcf11feaebd": "Thread",
+  "97ef817cf428fd96": "Close thread",
+  "f61468b177b2655c": "Send reply",
+  "8e385a7bd993491b": "No replies yet",
+  "80abcce837137bd1": ["Open proof: ", ["title"]],
+  "604b0f7efaf88e08": ["Open ", ["name"], "'s profile"],
+  "52cd1e1128c44e39": "No visual proof in this room yet.",
+  "667ef3049a26913d": "Screenshots, diffs, and artifacts agents post show up here.",
+  "e90ad52833043c13": "Visual proof",
+  "52035cdbb209681a": "Chief orchestrator",
+  "5936dc16dedb5f5f": "Senior lead",
+  "2fbf5b9398b37e22": "Reader",
+  "6eefa0482d204a5b": "Contractor",
+  "96cc8dc6628482bc": "Solo agent",
+  "ffa8fb0b937b12d6": "Waiting for your approval",
+  "cc1757e88a8e6d3a": "Has a question for you",
+  "7c33c9dff857eeef": "Waiting on you to continue",
+  "b1d6670f7c4ff280": ["Pull request #", ["number"], " in ", ["repository"]],
+  "9686eb9012f8c019": "live",
+  "f3a50a3973c8b3ff": [["count"], " active across ", ["hosts"], " hosts"],
+  "e3381a7d49de2c44": "needs-you",
+  "3f3d43d4d8f7c4c6": "Nothing is waiting on you",
+  "6d6b72a4d8c3eac4": [["count"], " agents"],
+  "e2b1c5a9c5decf32": [["count"], " agents, ", ["active"], " active"],
+  "5c14a0a1842011a5": [
+    "Agents map (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " needs you"],
+        "other": [["needsYou"], " need you"]
+      }
+    ],
+    ", ",
+    [
+      "running",
+      "plural",
+      {
+        "one": [["running"], " running"],
+        "other": [["running"], " running"]
+      }
+    ],
+    ")"
+  ],
+  "0efbf5f128c212d0": [
+    "Agents map (",
+    [
+      "needsYou",
+      "plural",
+      {
+        "one": [["needsYou"], " needs you"],
+        "other": [["needsYou"], " need you"]
+      }
+    ],
+    ")"
+  ],
+  "1eb5e9a3244a68b8": "The front door could not be changed",
+  "7fcae7407598a194": "Seats",
+  "a6a835c2fc7bd3c2": ["Meant to run on ", ["model"]],
+  "1a2f535652bdbbdf": "fallback model",
+  "060591114311910b": "fallback",
+  "719fb3b4ef33c0f7": "Choose front door",
+  "37ff92a3214a5d92": "Change front door",
+  "fa8ed6d36377717b": "More than one chat is marked as the front door. The one used last is shown here.",
+  "78702e05d8543a0d": "Unmark",
+  "11f3865dc5e48cb9": "Shared board",
+  "4ee7939839a2cc15": "Every seat writes here. The front door reads here.",
+  "2566a7f671bbf0f4": "You",
+  "ff6ab77e99f8dec5": "Front door",
+  "3e5991290edea561": "The one chat you talk to",
+  "867b87ef1baf1d1a": "Runner",
+  "98c259b5786074ae": "Looks things up in the background",
+  "db9ce0da25d2f3a3": "Gate",
+  "2892c5a24e89b7ff": "Reviews and checks the work",
+  "f9ba88a48199c953": "Orchestrator",
+  "79773e1a168dcef1": "Leads one job",
+  "a4a226269dfd3dbd": "Worker",
+  "3c63fb56c26e3bbd": "Does one piece of the job",
+  "e9c08d952be88d1f": "Helper",
+  "13a5052fb0fc0f1a": "Assists a worker",
+  "84d69954a00f0bdb": "Idle"
 }

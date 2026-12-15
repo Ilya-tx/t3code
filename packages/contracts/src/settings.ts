@@ -63,7 +63,7 @@ import {
   ProviderDriverKind,
 } from "./providerInstance.ts";
 import { PullRequestMergeMethod } from "./pullRequest.ts";
-import { ReadAloudCleanupPromptSettings } from "./readAloud.ts";
+import { ReadAloudCleanupPromptSettings } from "./liveVoiceReadAloud.ts";
 import {
   CloudSpeechModelId,
   SpeechAcceleration,

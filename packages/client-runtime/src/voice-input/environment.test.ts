@@ -138,6 +138,43 @@ describe("startSpeechSynthesis", () => {
   );
 });
 
+describe("prepareReadAloud", () => {
+  it.effect("sends the whole reply and cleanup instructions in one request", () =>
+    Effect.gen(function* () {
+      const requests: Array<{ path: string; body: unknown }> = [];
+      const client = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const body =
+            request.body._tag === "Uint8Array"
+              ? JSON.parse(new TextDecoder().decode(request.body.body))
+              : null;
+          requests.push({ path: new URL(request.url).pathname, body });
+          return HttpClientResponse.fromWeb(
+            request,
+            Response.json({ text: "All tests passed.", cleaned: true }),
+          );
+        }),
+      );
+      const result = yield* prepareReadAloud(PREPARED, "**All** tests passed.", {
+        mode: "custom",
+        customInstructions: "Be brief.",
+      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+      expect(result).toEqual({ text: "All tests passed.", cleaned: true });
+      expect(requests).toEqual([
+        {
+          path: "/api/voice/read-aloud/prepare",
+          body: {
+            text: "**All** tests passed.",
+            options: {
+              readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
+            },
+          },
+        },
+      ]);
+    }),
+  );
+});
+
 describe("transcribeEnvironmentPcm", () => {
   const s16le = new Uint8Array(new Int16Array([16384, -32768]).buffer);
   it.effect.each([
@@ -197,43 +234,6 @@ describe("finishOpenRouterSignIn", () => {
       );
       expect(error._tag).toBe("OpenRouterSignInError");
       expect(error.message).toBe("OpenRouter didn’t accept this sign-in. Sign in again.");
-    }),
-  );
-});
-
-describe("prepareReadAloud", () => {
-  it.effect("sends the whole reply and cleanup instructions in one request", () =>
-    Effect.gen(function* () {
-      const requests: Array<{ path: string; body: unknown }> = [];
-      const client = HttpClient.make((request) =>
-        Effect.sync(() => {
-          const body =
-            request.body._tag === "Uint8Array"
-              ? JSON.parse(new TextDecoder().decode(request.body.body))
-              : null;
-          requests.push({ path: new URL(request.url).pathname, body });
-          return HttpClientResponse.fromWeb(
-            request,
-            Response.json({ text: "All tests passed.", cleaned: true }),
-          );
-        }),
-      );
-      const result = yield* prepareReadAloud(PREPARED, "**All** tests passed.", {
-        mode: "custom",
-        customInstructions: "Be brief.",
-      }).pipe(Effect.provideService(HttpClient.HttpClient, client));
-      expect(result).toEqual({ text: "All tests passed.", cleaned: true });
-      expect(requests).toEqual([
-        {
-          path: "/api/voice/read-aloud/prepare",
-          body: {
-            text: "**All** tests passed.",
-            options: {
-              readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
-            },
-          },
-        },
-      ]);
     }),
   );
 });

@@ -59,13 +59,15 @@ it("puts the live voice button beside the composer microphone, with or without o
   const microphone = page.getByRole("button", { name: "Start voice input" });
   await expect.element(microphone).toBeVisible();
   await expect.element(liveVoice).toHaveAttribute("aria-pressed", "false");
-  expect(liveVoice.element().nextElementSibling).toBe(microphone.element());
+  // The microphone shares one pill with Send, so the pill is what sits beside live voice.
+  const pill = microphone.element().closest("[data-composer-joined-actions]");
+  expect(liveVoice.element().nextElementSibling).toBe(pill);
   expect(liveVoice.element().closest("[data-chat-composer-footer]")).not.toBeNull();
-  const box = (element: Element) => {
-    const { width, height, top } = element.getBoundingClientRect();
-    return { width, height, top };
+  const middle = (element: Element) => {
+    const { top, height } = element.getBoundingClientRect();
+    return top + height / 2;
   };
-  expect(box(liveVoice.element())).toEqual(box(microphone.element()));
+  expect(middle(liveVoice.element())).toBe(middle(microphone.element()));
 
   // A browser that cannot record has no microphone button.
   using _devices = vi.spyOn(navigator, "mediaDevices", "get").mockReturnValue(undefined as never);

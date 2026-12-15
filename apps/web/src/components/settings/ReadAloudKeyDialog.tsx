@@ -71,6 +71,14 @@ export function ReadAloudKeyDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
+  // An ElevenLabs key can also live on the machine itself, outside settings; only one saved in
+  // settings can be removed here, and the machine's own takes over when it is.
+  const keySources =
+    provider === "elevenlabs" && AsyncResult.isSuccess(presence)
+      ? presence.value?.elevenlabsKey
+      : undefined;
+  const savedInSettings = keySources ? keySources.saved : saved;
+  const machineKey = keySources?.machine ?? false;
   const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
   const sources =
     hasFeatureFlag(environment.serverConfig, "secretProviders") &&
@@ -125,7 +133,15 @@ export function ReadAloudKeyDialog({
                 : gt`Read replies aloud with ${{ name }}?`}
           </DialogTitle>
           <DialogDescription>
-            {remove ? (
+            {remove && machineKey ? (
+              <T>
+                Everyone using <Var>{company}</Var> for dictation or read aloud on{" "}
+                <strong className="font-medium text-foreground">
+                  <Var>{environment.label}</Var>
+                </strong>{" "}
+                will use the <Var>{company}</Var> key stored on that machine instead.
+              </T>
+            ) : remove ? (
               <T>
                 Everyone using <Var>{company}</Var> for dictation or read aloud on{" "}
                 <strong className="font-medium text-foreground">
@@ -222,7 +238,7 @@ export function ReadAloudKeyDialog({
                           autoFocus
                           placeholder={gt`Enter API key`}
                           value={draft}
-                          configured={saved}
+                          configured={savedInSettings ?? false}
                           disabled={busy}
                           maxLength={4096}
                           onChange={(event) => setDraft(event.target.value)}
@@ -240,6 +256,9 @@ export function ReadAloudKeyDialog({
                       {gt`Updating the key keeps read aloud on.`}
                     </p>
                   ) : null}
+                  {machineKey && !savedInSettings && (
+                    <MachineKeyNote company={company} environment={environment.label} />
+                  )}
                 </form>
               </div>
             ) : !saved ? (
@@ -248,6 +267,8 @@ export function ReadAloudKeyDialog({
                   Ask an administrator on <Var>{environment.label}</Var> to add an API key.
                 </T>
               </p>
+            ) : machineKey && !savedInSettings ? (
+              <MachineKeyNote company={company} environment={environment.label} />
             ) : (
               <p className="text-sm text-muted-foreground">
                 <T>
@@ -264,7 +285,7 @@ export function ReadAloudKeyDialog({
           </p>
         )}
         <DialogFooter>
-          {connected && canManage && saved && active && !remove && (
+          {connected && canManage && savedInSettings && active && !remove && (
             <div className="sm:mr-auto">
               <Button
                 type="button"
@@ -312,5 +333,17 @@ export function ReadAloudKeyDialog({
         </DialogFooter>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+/** The key in use is the machine's own, kept outside settings, so there is none to remove here. */
+function MachineKeyNote({ company, environment }: { company: string; environment: string }) {
+  return (
+    <p className="text-sm text-muted-foreground">
+      <T>
+        Uses the <Var>{company}</Var> key stored on <Var>{environment}</Var> itself. A key saved
+        here takes its place.
+      </T>
+    </p>
   );
 }

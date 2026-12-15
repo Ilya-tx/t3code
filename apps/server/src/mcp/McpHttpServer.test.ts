@@ -58,6 +58,7 @@ import * as PullRequestProviderRegistry from "../pullRequest/PullRequestProvider
 import * as PullRequestReadCache from "../pullRequest/PullRequestReadCache.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
@@ -548,6 +549,48 @@ it.effect("checks each preview_act action against that action's own input", () =
     }),
   ).pipe(Effect.provide(layerTest)),
 );
+
+it.effect("runs no tool the guard refuses a thread", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const refused = yield* callTool("t3_thread_list", { limit: 3 });
+    expect(refused).toMatchObject({
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "T3 guard refused this call (no): Not here. Do not retry it another way.",
+        },
+      ],
+    });
+    expect(calls).toEqual([]);
+
+    yield* callTool("t3_thread_read", { threadId: "thread-guarded" });
+    expect(calls).toHaveLength(1);
+  }).pipe(
+    Effect.provide(
+      layerRecordingTools(calls).pipe(
+        Layer.provide(
+          Layer.succeed(
+            Guard.Guard,
+            Guard.Guard.of({
+              active: Effect.succeed(true),
+              instructions: () => Effect.succeed(""),
+              check: () => Effect.succeed({ verdict: "allow" }),
+              answered: () => Effect.succeed({ verdict: "allow" }),
+              checkMcp: ({ server, tool }) =>
+                Effect.succeed(
+                  `${server}/${tool}` === "t3-code/t3_thread_list"
+                    ? { verdict: "deny", ruleId: "no", reason: "Not here." }
+                    : { verdict: "allow" },
+                ),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("decodes null optional arguments the way it decodes omitted ones", () => {
   const calls: Array<unknown> = [];

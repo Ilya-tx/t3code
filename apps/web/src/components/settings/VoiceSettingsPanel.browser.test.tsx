@@ -532,69 +532,6 @@ it.each([{ tier: "cpu", legacy: false }] as const)(
   },
 );
 
-it("makes replies speakable by default and edits its own instructions", async () => {
-  const previous = getClientSettings();
-  using cleanup = new DisposableStack();
-  cleanup.defer(() => __setClientSettingsForTests(previous));
-  __setClientSettingsForTests({
-    ...previous,
-    readAloudCleanupEnabled: true,
-    readAloudCleanupPrompt: { mode: "default", customInstructions: "" },
-  });
-  await using screen = await render(
-    <SettingsScopeProvider search={{}} onChange={() => {}}>
-      <VoiceSettingsPanel />
-    </SettingsScopeProvider>,
-  );
-  const toggle = screen.getByRole("switch", { name: "Make replies speakable" });
-  await expect.element(toggle).toBeChecked();
-  const instructions = screen.getByRole("combobox", { name: "Read-aloud cleanup instructions" });
-  await expect.element(instructions).toHaveTextContent("Built-in");
-  // This file renders without the stylesheet, so the empty switch has no size to click on.
-  const flip = () => act(() => (toggle.element() as HTMLElement).click());
-  await flip();
-  await expect.element(toggle).not.toBeChecked();
-  await expect.element(instructions).not.toBeInTheDocument();
-  expect(getClientSettings().readAloudCleanupEnabled).toBe(false);
-
-  await flip();
-  await instructions.click();
-  await screen.getByRole("option", { name: "Custom" }).click();
-  const custom = screen.getByRole("textbox", { name: "Custom read-aloud cleanup instructions" });
-  await expect.element(custom).toHaveValue(DEFAULT_READ_ALOUD_CLEANUP_PROMPT);
-  expect(getClientSettings().readAloudCleanupPrompt.mode).toBe("custom");
-});
-
-it("talks hands-free by default, with a pause that can be lengthened or turned off", async () => {
-  const previous = getClientSettings();
-  using cleanup = new DisposableStack();
-  cleanup.defer(() => __setClientSettingsForTests(previous));
-  __setClientSettingsForTests({
-    ...previous,
-    readAloudHandsFree: true,
-    readAloudHandsFreeSilenceMs: 1_400,
-  });
-  await using screen = await render(
-    <SettingsScopeProvider search={{}} onChange={() => {}}>
-      <VoiceSettingsPanel />
-    </SettingsScopeProvider>,
-  );
-  const toggle = screen.getByRole("switch", { name: "Hands-free conversation" });
-  await expect.element(toggle).toBeChecked();
-  const pause = screen.getByRole("combobox", { name: "Pause before sending" });
-  await expect.element(pause).toHaveTextContent("Normal");
-  await pause.click();
-  await screen.getByRole("option", { name: "Long" }).click();
-  await expect.element(pause).toHaveTextContent("Long");
-  expect(getClientSettings().readAloudHandsFreeSilenceMs).toBe(2_200);
-
-  // This file renders without the stylesheet, so the empty switch has no size to click on.
-  await act(() => (toggle.element() as HTMLElement).click());
-  await expect.element(toggle).not.toBeChecked();
-  await expect.element(pause).not.toBeInTheDocument();
-  expect(getClientSettings().readAloudHandsFree).toBe(false);
-});
-
 it("keeps punctuation in a saved dictionary term and its alias", async () => {
   const previous = getClientSettings();
   using cleanup = new DisposableStack();
@@ -666,4 +603,158 @@ it("records from the first connected microphone in the saved order", async () =>
   await expect
     .element(screen.getByRole("button", { name: "Forget System default" }))
     .not.toBeInTheDocument();
+});
+
+it("makes replies speakable by default and edits its own instructions", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "system" },
+    readAloudCleanupEnabled: true,
+    readAloudCleanupPrompt: { mode: "default", customInstructions: "" },
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  const toggle = screen.getByRole("switch", { name: "Make replies speakable" });
+  await expect.element(toggle).toBeChecked();
+  const instructions = screen.getByRole("combobox", { name: "Read-aloud cleanup instructions" });
+  await expect.element(instructions).toHaveTextContent("Built-in");
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  const flip = () => act(() => (toggle.element() as HTMLElement).click());
+  await flip();
+  await expect.element(toggle).not.toBeChecked();
+  await expect.element(instructions).not.toBeInTheDocument();
+  expect(getClientSettings().readAloudCleanupEnabled).toBe(false);
+
+  await flip();
+  await instructions.click();
+  await screen.getByRole("option", { name: "Custom" }).click();
+  const custom = screen.getByRole("textbox", { name: "Custom read-aloud cleanup instructions" });
+  await expect.element(custom).toHaveValue(DEFAULT_READ_ALOUD_CLEANUP_PROMPT);
+  expect(getClientSettings().readAloudCleanupPrompt.mode).toBe("custom");
+});
+
+it("talks hands-free by default, with a pause that can be lengthened or turned off", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "system" },
+    readAloudHandsFree: true,
+    readAloudHandsFreeSilenceMs: 1_400,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  const toggle = screen.getByRole("switch", { name: "Hands-free conversation" });
+  await expect.element(toggle).toBeChecked();
+  const pause = screen.getByRole("combobox", { name: "Pause before sending" });
+  await expect.element(pause).toHaveTextContent("Normal");
+  await pause.click();
+  await screen.getByRole("option", { name: "Long" }).click();
+  await expect.element(pause).toHaveTextContent("Long");
+  expect(getClientSettings().readAloudHandsFreeSilenceMs).toBe(2_200);
+
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  await act(() => (toggle.element() as HTMLElement).click());
+  await expect.element(toggle).not.toBeChecked();
+  await expect.element(pause).not.toBeInTheDocument();
+  expect(getClientSettings().readAloudHandsFree).toBe(false);
+});
+
+it("keeps read aloud in one card: speakable replies hide Skip code blocks without losing it", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "system", skipCodeBlocks: false },
+    readAloudCleanupEnabled: true,
+    readAloudHandsFree: true,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await expect
+    .element(screen.getByRole("switch", { name: "Make replies speakable" }))
+    .toBeInTheDocument();
+  expect(document.querySelectorAll("#voice-read-aloud")).toHaveLength(0);
+  const cards = document.querySelectorAll("#read-aloud-section");
+  expect(cards).toHaveLength(1);
+  const rows = () =>
+    [...cards[0]!.querySelectorAll("h3")].map((title) => title.textContent?.trim() ?? "");
+  expect(rows()).toEqual([
+    "Speech provider",
+    "Voice",
+    "Speed",
+    "Make replies speakable",
+    "Instructions",
+    "Hands-free conversation",
+    "Pause before sending",
+    "Preview",
+  ]);
+
+  // This file renders without the stylesheet, so the empty switch has no size to click on.
+  const speakable = screen.getByRole("switch", { name: "Make replies speakable" });
+  await act(() => (speakable.element() as HTMLElement).click());
+  const skip = screen.getByRole("switch", { name: "Skip code blocks when reading" });
+  // The stored choice comes back as it was.
+  await expect.element(skip).not.toBeChecked();
+  expect(rows()).toEqual([
+    "Speech provider",
+    "Voice",
+    "Speed",
+    "Make replies speakable",
+    "Skip code blocks",
+    "Hands-free conversation",
+    "Pause before sending",
+    "Preview",
+  ]);
+  await act(() => (skip.element() as HTMLElement).click());
+  expect(getClientSettings().readAloud.skipCodeBlocks).toBe(true);
+  await act(() => (speakable.element() as HTMLElement).click());
+  await expect.element(skip).not.toBeInTheDocument();
+  expect(getClientSettings().readAloud.skipCodeBlocks).toBe(true);
+});
+
+it("shows live voice's own switches before a speech provider is picked", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({
+    ...previous,
+    readAloud: { ...previous.readAloud, provider: "off" },
+    readAloudCleanupEnabled: true,
+    readAloudHandsFree: true,
+  });
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  // Live voice reads with this machine's ElevenLabs key when no provider is picked.
+  await expect
+    .element(screen.getByRole("switch", { name: "Make replies speakable" }))
+    .toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("switch", { name: "Hands-free conversation" }))
+    .toBeInTheDocument();
+  const card = document.querySelector("#read-aloud-section")!;
+  expect([...card.querySelectorAll("h3")].map((title) => title.textContent?.trim())).toEqual([
+    "Speech provider",
+    "Make replies speakable",
+    "Instructions",
+    "Hands-free conversation",
+    "Pause before sending",
+  ]);
 });

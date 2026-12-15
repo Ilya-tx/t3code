@@ -308,43 +308,6 @@ describe("requiredScopesForProjectMutation", () => {
   });
 });
 
-describe("live voice read-aloud settings", () => {
-  it("makes replies speakable by default with the built-in prompt", () => {
-    const decoded = decodeClientSettings({});
-    expect(decoded.readAloudEnabled).toBe(false);
-    expect(decoded.readAloudCleanupEnabled).toBe(true);
-    expect(decoded.readAloudCleanupPrompt).toEqual({ mode: "default", customInstructions: "" });
-    const updated = decodeClientSettings({
-      readAloudCleanupEnabled: false,
-      readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
-    });
-    expect(updated.readAloudCleanupEnabled).toBe(false);
-    expect(updated.readAloudCleanupPrompt).toEqual({
-      mode: "custom",
-      customInstructions: "Be brief.",
-    });
-    expect(() =>
-      decodeClientSettings({
-        readAloudCleanupPrompt: { mode: "custom", customInstructions: "x".repeat(10_001) },
-      }),
-    ).toThrow();
-  });
-
-  it("turns on hands-free live voice by default with a bounded silence delay", () => {
-    const decoded = decodeClientSettings({});
-    expect(decoded.readAloudHandsFree).toBe(true);
-    expect(decoded.readAloudHandsFreeSilenceMs).toBe(1_400);
-    const updated = decodeClientSettings({
-      readAloudHandsFree: false,
-      readAloudHandsFreeSilenceMs: 2_200,
-    });
-    expect(updated.readAloudHandsFree).toBe(false);
-    expect(updated.readAloudHandsFreeSilenceMs).toBe(2_200);
-    expect(() => decodeClientSettings({ readAloudHandsFreeSilenceMs: 300 })).toThrow();
-    expect(() => decodeClientSettings({ readAloudHandsFreeSilenceMs: 9_000 })).toThrow();
-  });
-});
-
 describe("server model preferences", () => {
   it("distinguishes unmigrated lists from deliberately cleared lists", () => {
     expect(decodeServerSettings({})).toMatchObject({
@@ -378,3 +341,37 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("live voice read-aloud settings", () => {
+  it("makes replies speakable by default with the built-in prompt", () => {
+    const decoded = decodeClientSettings({});
+    expect(decoded.readAloudEnabled).toBe(false);
+    expect(decoded.readAloudCleanupEnabled).toBe(true);
+    expect(decoded.readAloudCleanupPrompt).toEqual({ mode: "default", customInstructions: "" });
+    expect(
+      decodeClientSettings({
+        readAloudCleanupEnabled: false,
+        readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
+      }),
+    ).toMatchObject({
+      readAloudCleanupEnabled: false,
+      readAloudCleanupPrompt: { mode: "custom", customInstructions: "Be brief." },
+    });
+    expect(() =>
+      decodeClientSettings({
+        readAloudCleanupPrompt: { mode: "custom", customInstructions: "x".repeat(10_001) },
+      }),
+    ).toThrow();
+  });
+
+  it("turns on hands-free live voice by default with a bounded silence delay", () => {
+    const decoded = decodeClientSettings({});
+    expect(decoded.readAloudHandsFree).toBe(true);
+    expect(decoded.readAloudHandsFreeSilenceMs).toBe(1_400);
+    expect(
+      decodeClientSettings({ readAloudHandsFree: false, readAloudHandsFreeSilenceMs: 2_200 }),
+    ).toMatchObject({ readAloudHandsFree: false, readAloudHandsFreeSilenceMs: 2_200 });
+    expect(() => decodeClientSettings({ readAloudHandsFreeSilenceMs: 300 })).toThrow();
+    expect(() => decodeClientSettings({ readAloudHandsFreeSilenceMs: 9_000 })).toThrow();
+  });
+});

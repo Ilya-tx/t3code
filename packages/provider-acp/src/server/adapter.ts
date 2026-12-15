@@ -90,6 +90,12 @@ import {
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
+import {
+  guardRefusal,
+  type GuardCall,
+  type GuardDecision,
+  type ProviderGuard,
+} from "@t3tools/provider-core/server/guard";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -644,6 +650,12 @@ export interface AcpAdapterFlavor {
     parsed: AcpPermissionRequest,
     tracked?: AcpToolCallState,
   ) => AcpApprovalPresentation | undefined;
+  /** The call the server's guard decides on; agents without it are not guarded. */
+  readonly guardCall?: (
+    request: EffectAcpSchema.RequestPermissionRequest,
+    parsed: AcpPermissionRequest,
+    tracked?: AcpToolCallState,
+  ) => GuardCall;
   /** Options T3 may answer with; the rest (e.g. Devin's bypass-permissions plan exit) are never sent. */
   readonly answerablePermissionOptions?: (
     request: EffectAcpSchema.RequestPermissionRequest,
@@ -3198,6 +3210,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         >(null);
         const promptInstructionStates = yield* Ref.make(new Map<string, T3AcpInstructionState>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
+        /** A refused permission carries no reason over ACP, so the next prompt tells the agent. */
+        const guardRefusals = yield* Ref.make<ReadonlyArray<string>>([]);
         const deliveredAppContext = yield* Ref.make(new Map<string, ReadonlyMap<string, string>>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
@@ -8852,11 +8866,69 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           return context;
         });
 
+        // The guard asks about each call, so its cards offer no answer that covers later ones.
+        const approvalOptionsFor = (
+          params: EffectAcpSchema.RequestPermissionRequest,
+          guardDecision: GuardDecision,
+        ) => {
+          const options = flavor.approvalOptions?.(params);
+          return guardDecision.verdict === "ask"
+            ? options?.filter(({ decision }) => decision === "accept" || decision === "decline")
+            : options;
+        };
+
+        const checkGuard = Effect.fnUntraced(function* (guard: ProviderGuard, call: GuardCall) {
+          const turn = yield* Ref.get(activeTurn);
+          const cwd = (turn?.input.runtimePolicy ?? latestRuntimePolicy).cwd;
+          const subject = {
+            threadId: turn?.input.threadId ?? input.threadId,
+            provider: String(driver),
+            call: cwd === null ? call : { cwd, ...call },
+          };
+          const decision = yield* guard.check({
+            ...subject,
+            turn: turn === null ? null : String(turn.input.runId),
+          });
+          return {
+            decision,
+            answered: (approved: boolean) => guard.answered({ ...subject, decision, approved }),
+          };
+        });
+
+        const guardPermission = Effect.fnUntraced(function* (
+          params: EffectAcpSchema.RequestPermissionRequest,
+          policyRequest: (
+            knownTool: AcpToolCallState | undefined,
+          ) => EffectAcpSchema.RequestPermissionRequest,
+        ) {
+          const guard = host.guard;
+          if (guard === undefined || flavor.guardCall === undefined) {
+            const decision: GuardDecision = { verdict: "allow" };
+            return { decision, answered: (_approved: boolean) => Effect.succeed(decision) };
+          }
+          const turn = yield* Ref.get(activeTurn);
+          const tracked =
+            params.sessionId === (yield* Ref.get(activeSessionId))
+              ? turn?.tools.get(params.toolCall.toolCallId)
+              : undefined;
+          const request = policyRequest(tracked);
+          const guarded = yield* checkGuard(
+            guard,
+            flavor.guardCall(request, parsePermissionRequest(request), tracked),
+          );
+          const { decision } = guarded;
+          if (decision.verdict === "deny") {
+            yield* Ref.update(guardRefusals, (refusals) => [...refusals, guardRefusal(decision)]);
+          }
+          return guarded;
+        });
+
         const beginApprovalRequest = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           params: EffectAcpSchema.RequestPermissionRequest,
           generation: number,
           transportRequestId: string,
+          guardDecision: GuardDecision,
         ) {
           yield* closeTextStreams(context);
           const parsed = parsePermissionRequest(params);
@@ -8865,7 +8937,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ? context.tools.get(params.toolCall.toolCallId)
               : undefined;
           const presentation = flavor.approvalPresentation?.(params, parsed, tracked);
-          const approvalOptions = flavor.approvalOptions?.(params);
+          const approvalOptions = approvalOptionsFor(params, guardDecision);
           const nativeRequestId = params.toolCall.toolCallId;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
             driver,
@@ -8941,6 +9013,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             requestId,
             requestKind,
             ...(prompt === undefined ? {} : { prompt }),
+            ...(guardDecision.verdict === "ask" ? { reason: guardDecision.reason } : {}),
             ...(approvalOptions === undefined ? {} : { options: approvalOptions }),
           };
           yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -9756,6 +9829,81 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ),
           );
 
+        /** Fails a file request the guard refuses, with the reason for the agent to read. */
+        const guardFileRequest = Effect.fnUntraced(
+          function* (
+            kind: "read" | "write",
+            request: { readonly sessionId: string; readonly path: string },
+            generation: number,
+            transportRequestId: string,
+          ) {
+            const { guard } = host;
+            if (guard === undefined || flavor.guardCall === undefined) return;
+            const guarded = yield* checkGuard(guard, {
+              kind,
+              tool: kind === "read" ? "fs/read_text_file" : "fs/write_text_file",
+              ...(kind === "read" ? { paths: [request.path] } : { writePaths: [request.path] }),
+              raw: { path: request.path },
+            });
+            const { decision } = guarded;
+            if (decision.verdict === "allow") return;
+            const refuse = (refusal: { readonly ruleId: string; readonly reason: string }) =>
+              EffectAcpErrors.AcpRequestError.internalError(guardRefusal(refusal));
+            if (decision.verdict === "deny") return yield* refuse(decision);
+            if (!(yield* awaitRequestTurn(generation))) return yield* refuse(decision);
+            const pending = yield* runRuntimeCallbackAtGeneration(
+              generation,
+              Effect.gen(function* () {
+                return yield* beginApprovalRequest(
+                  yield* activeContext,
+                  {
+                    sessionId: request.sessionId,
+                    toolCall: {
+                      toolCallId: `file:${transportRequestId}`,
+                      title: `${kind === "read" ? "Read" : "Write"} ${request.path}`,
+                      kind: kind === "read" ? "read" : "edit",
+                      locations: [{ path: request.path }],
+                    },
+                    options: [
+                      { optionId: "allow", name: "Allow once", kind: "allow_once" },
+                      { optionId: "deny", name: "Deny", kind: "reject_once" },
+                    ],
+                  },
+                  generation,
+                  transportRequestId,
+                  decision,
+                );
+              }),
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new EffectAcpErrors.AcpTransportError({
+                    detail: "Failed to ask about a file request",
+                    cause,
+                  }),
+              ),
+            );
+            if (Option.isNone(pending)) return yield* Effect.never;
+            const answer = yield* Deferred.await(pending.value.decision).pipe(
+              Effect.ensuring(
+                runRuntimeCallbackAtGeneration(
+                  generation,
+                  Ref.update(pendingRuntimeRequests, (current) => {
+                    const updated = new Map(current);
+                    updated.delete(String(pending.value.requestId));
+                    return updated;
+                  }),
+                ).pipe(Effect.asVoid),
+              ),
+            );
+            const approved = answer === "accept" || answer === "acceptForSession";
+            const outcome = yield* guarded.answered(approved);
+            yield* acknowledgeNativeResponse(generation, transportRequestId);
+            if (outcome.verdict === "deny") return yield* refuse(outcome);
+          },
+          (effect, _kind, _request, generation) => holdingAgentRequest(generation)(effect),
+        );
+
         const guardClientTerminalCreate = clientPolicyContext.pipe(
           Effect.flatMap(({ policy, turnKey }) => {
             const disposition = acpClientExecuteDisposition(policy);
@@ -9889,8 +10037,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
           const clientFileSystem = flavor.clientFileSystem;
           if (clientFileSystem !== undefined) {
-            yield* targetRuntime.handleReadTextFile((request) =>
-              clientPolicyContext.pipe(
+            yield* targetRuntime.handleReadTextFile((request, { requestId }) =>
+              guardFileRequest("read", request, handlerGeneration, requestId).pipe(
+                Effect.andThen(clientPolicyContext),
                 Effect.flatMap(({ policy }) =>
                   clientFileSystem.readTextFile(
                     request,
@@ -9902,8 +10051,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             const writeTextFile = clientFileSystem.writeTextFile;
             if (writeTextFile !== undefined) {
-              yield* targetRuntime.handleWriteTextFile((request) =>
-                clientPolicyContext.pipe(
+              yield* targetRuntime.handleWriteTextFile((request, { requestId }) =>
+                guardFileRequest("write", request, handlerGeneration, requestId).pipe(
+                  Effect.andThen(clientPolicyContext),
                   Effect.flatMap(({ policy }) => writeTextFile(request, policy.cwd)),
                 ),
               );
@@ -9996,13 +10146,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
                   return { outcome: { outcome: "cancelled" } } as const;
               }
+              const guarded = yield* guardPermission(params, policyRequest);
+              const guardDecision = guarded.decision;
               const admitted = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
                 Effect.gen(function* () {
                   const context = followsAgentWorkState
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
-                  const disposition = dispositionFor(
+                  const policyDisposition = dispositionFor(
                     context?.input.runtimePolicy ?? latestRuntimePolicy,
                     policyRequest(
                       params.sessionId === (yield* Ref.get(activeSessionId))
@@ -10010,6 +10162,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         : undefined,
                     ),
                   );
+                  const disposition =
+                    policyDisposition === "deny" || guardDecision.verdict === "allow"
+                      ? policyDisposition
+                      : guardDecision.verdict;
                   if (disposition === "allow") {
                     const optionId = selectAutoApprovedPermissionOption(answerableParams);
                     return {
@@ -10041,6 +10197,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       params,
                       handlerGeneration,
                       transportRequestId,
+                      guardDecision,
                     ),
                   };
                 }),
@@ -10089,13 +10246,24 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               // A card that never offered "this session" (Kiro's, whose
               // allow_always saves a workspace rule) cannot be answered with
               // it by a stale client or a hand-made respond call.
-              const offeredOptions = flavor.approvalOptions?.(params);
-              const decision =
+              const offeredOptions = approvalOptionsFor(params, guardDecision);
+              const chosen =
                 answered === "acceptForSession" &&
                 offeredOptions !== undefined &&
                 !offeredOptions.some((option) => option.decision === "acceptForSession")
                   ? "accept"
                   : answered;
+              const approved = chosen === "accept" || chosen === "acceptForSession";
+              const outcome =
+                guardDecision.verdict === "ask" ? yield* guarded.answered(approved) : guardDecision;
+              const refused = approved && outcome.verdict === "deny";
+              if (refused) {
+                yield* Ref.update(guardRefusals, (refusals) => [
+                  ...refusals,
+                  guardRefusal(outcome),
+                ]);
+              }
+              const decision = refused ? "decline" : chosen;
               if (decision === "accept" || decision === "acceptForSession") {
                 clientPolicyGrants.recordApproval({
                   toolKind: parsedPermission.kind,
@@ -12156,7 +12324,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               : { previousState: previousInstructionState }),
           });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
-          const runtimeInstructions = buildRuntimeInstructions({
+          const t3Instructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
@@ -12165,6 +12333,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
           });
+          const guardInstructions =
+            host.guard === undefined || flavor.guardCall === undefined
+              ? ""
+              : yield* host.guard.instructions(turnInput.threadId);
+          const runtimeInstructions =
+            guardInstructions === "" ? t3Instructions : `${t3Instructions}\n\n${guardInstructions}`;
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
@@ -12190,6 +12364,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
+          }
+          if (!isNativeSlashCommand) {
+            const refusals = yield* Ref.getAndSet(guardRefusals, []);
+            if (refusals.length > 0) prompt.push({ type: "text", text: refusals.join("\n") });
           }
           return {
             prompt,

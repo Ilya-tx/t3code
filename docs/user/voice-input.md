@@ -57,15 +57,22 @@ The **Model** line downloads the selected model. To pick another, open **Advance
 ## Read replies aloud
 
 On web and desktop, the live voice button beside the composer microphone reads
-new replies aloud while they are written. It is off until you turn it on, and
-each device remembers its choice. Code, links, and tool activity are not read,
-and neither are replies in a side chat. Sending a message, stopping the reply,
-or opening another thread silences it. A long reply stops being read after about
-3,000 characters.
+new replies aloud. It is off until you turn it on, and each device remembers its
+choice. Tool activity is not read, and neither are replies in a side chat;
+fenced code is skipped unless **Skip code blocks** is off.
+Sending a message, stopping the reply, pressing **Stop** on the player, or
+opening another thread silences it; after **Stop**, the next reply is read
+again. A long reply stops being read after about 3,000 characters.
 
-Speech comes from ElevenLabs, which receives the text being read and bills your
-account for it. Add your API key on the computer that runs T3 Code. On a Mac,
-run this and paste the key when asked:
+With **Make replies speakable** on (the default), each finished reply is first
+rewritten into plain speech, then read while its words light up in the message.
+Turn it off to hear each sentence as it is written.
+
+Speech uses the provider picked under **Settings → Voice → Read aloud**. With
+none picked, live voice uses ElevenLabs on the computer that runs T3 Code, with
+the voice Mark, and saves that choice. ElevenLabs receives the text being read
+and bills your account for it. Add your API key on the computer that runs T3
+Code. On a Mac, run this and paste the key when asked:
 
 ```sh
 security add-generic-password -a "$USER" -s elevenlabs-api-key -w
@@ -73,8 +80,9 @@ security add-generic-password -a "$USER" -s elevenlabs-api-key -w
 
 On other systems, set `ELEVENLABS_API_KEY` for the T3 Code server.
 
-If speech starts only when a reply is finished, open **Settings → Threads** and set
-**Response streaming** to **Show finished paragraphs**.
+If speech starts only when a reply is finished with **Make replies speakable**
+off, open **Settings → Threads** and set **Response streaming** to **Show
+finished paragraphs**.
 
 ## Talk hands-free
 

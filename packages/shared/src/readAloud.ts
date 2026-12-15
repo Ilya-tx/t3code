@@ -638,6 +638,42 @@ function alignWords(spoken: ReadonlyArray<ComparedWord>, shown: ReadonlyArray<Co
   return anchors;
 }
 
+/**
+ * Matches the words of a rewrite of a reply, such as one made to be heard, to the words of the
+ * reply as shown, so playback of the rewrite can follow along in the reply. Offsets are in each
+ * speech's text; words the rewrite adds or changes match nothing.
+ */
+export function readAloudRewriteMap(rewrite: ReadAloudSpeech, shown: ReadAloudSpeech) {
+  const said = comparedWords(rewrite.text);
+  const shownWords = comparedWords(shown.text);
+  const anchors = alignWords(said, shownWords);
+  const matchOf = (index: number) => shownWords[anchors[index] ?? -1];
+  const range = (word: ReadAloudTextRange | undefined) =>
+    word ? { start: word.start, end: word.end } : null;
+  return {
+    /** The shown word the rewrite's word at offset `at` matched, or null. */
+    shownWord(at: number): ReadAloudTextRange | null {
+      const index = said.findIndex((word) => word.end > at);
+      const word = said[index];
+      return word && word.start <= at ? range(matchOf(index)) : null;
+    },
+    /** The first shown word matched by a rewrite word at or after offset `at`, or null. */
+    shownFrom(at: number): ReadAloudTextRange | null {
+      for (const [index, word] of said.entries())
+        if (word.end > at && matchOf(index)) return range(matchOf(index));
+      return null;
+    },
+    /** Where the rewrite says the first matched word shown at or after offset `at`. */
+    rewriteAt(at: number): number | undefined {
+      for (const [index, word] of said.entries()) {
+        const match = matchOf(index);
+        if (match && match.end > at) return word.start;
+      }
+      return undefined;
+    },
+  };
+}
+
 /** How a renderer shows the reply: `math` when it draws formulas rather than their TeX. */
 export interface ReadAloudShownOptions {
   readonly math?: boolean;

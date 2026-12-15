@@ -12,12 +12,25 @@ import {
   revertCodexThreadAfterTurn,
   revertCodexThreadFromKnownTurns,
 } from "../../provider/CodexThreadRevert.ts";
+import {
+  guardRefusal,
+  type GuardCall,
+  type ProviderGuard,
+} from "@t3tools/provider-core/server/guard";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   offerablePromptSuggestion,
   PROMPT_SUGGESTION_INSTRUCTION,
 } from "@t3tools/provider-core/server/promptSuggestion";
+import { codexGuardCall } from "./codexGuardCall.ts";
+import {
+  codexGuardHookArgs,
+  codexGuardHookCommand,
+  codexGuardThreadConfig,
+  serveCodexGuardHook,
+  type CodexGuardHookInput,
+} from "./CodexGuardHook.ts";
 import {
   mcpToolPresentation,
   type McpToolPresentation,
@@ -146,7 +159,10 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { codexAudioExtensions, isCodexAudio } from "../../provider/CodexAudio.ts";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import {
+  buildCodexAdditionalContext,
+  buildCodexGuardContext,
+} from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -1040,6 +1056,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly deviceToolsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
+    readonly guardInstructions?: string;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -1092,12 +1109,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const guardContext = buildCodexGuardContext(input.guardInstructions ?? "");
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      Object.keys(guardContext).length === 0 &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...t3Context, ...workspaceContext, ...guardContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1811,6 +1830,8 @@ export interface CodexAppServerClientFactoryShape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
+    /** Added after the settings' launch arguments. */
+    readonly extraArgs?: ReadonlyArray<string> | undefined;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"] & {
       readonly windowsShellThreads?: Effect.Effect<ReadonlyArray<string>>;
@@ -1879,6 +1900,24 @@ function codexMcpServerNames(mcpServers: unknown): CodexMcpServerNames {
   };
 }
 
+/** The guard asks about each call, so its card offers no answer that covers later ones. */
+const GUARD_APPROVAL_OPTIONS = [
+  { decision: "decline", label: "Decline" },
+  { decision: "accept", label: "Approve" },
+] satisfies ReadonlyArray<ProviderApprovalOption>;
+
+const GUARD_REQUEST_KINDS = {
+  command: "command",
+  write: "file-change",
+  read: "file-read",
+  mcp: "permission",
+  other: "permission",
+} satisfies Record<GuardCall["kind"], ProviderRequestKind>;
+
+interface CodexThreadConfig {
+  readonly config: Readonly<Record<string, Schema.Json>>;
+}
+
 function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
@@ -1887,10 +1926,9 @@ function codexThreadRuntimeParams(input: {
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy;
   readonly reasoningEffort?: string | undefined;
   readonly backgroundCompaction: boolean;
-}): {
+}): CodexThreadConfig & {
   readonly cwd?: string;
   readonly model?: string;
-  readonly config: Readonly<Record<string, Schema.Json>>;
 } {
   const { mcpSession } = input;
   const t3Server =
@@ -2258,7 +2296,7 @@ export const layerAppServerClientFactory: Layer.Layer<
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
         const { command, unit } = yield* makeCodexAppServerSpawnCommand({
           command: binaryPath,
-          args,
+          args: [...args, ...(input.extraArgs ?? [])],
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
@@ -2340,7 +2378,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     Pick<CodexAdapterOptions, "viewedIdlePolicy">,
   hooks: Pick<
     CodexAdapterOptions,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models" | "guard"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2406,6 +2444,8 @@ export interface CodexAdapterOptions {
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
+  /** The server's guard, which a hook of Codex's own asks before each tool call. */
+  readonly guard?: ProviderGuard;
   readonly compatibility?: (
     version: string,
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
@@ -2471,6 +2511,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+        const { guard } = adapterOptions;
+        const guardSocket =
+          guard !== undefined && (yield* guard.active)
+            ? `${yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-guard-" })}/hook.sock`
+            : undefined;
+        const guardCommand =
+          guardSocket === undefined ? undefined : codexGuardHookCommand(guardSocket);
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
@@ -2478,6 +2525,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           runtimePolicy: input.runtimePolicy,
           settings: resolvedRuntime?.config ?? adapterOptions.settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          ...(guardCommand === undefined ? {} : { extraArgs: codexGuardHookArgs(guardCommand) }),
         });
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
@@ -8774,6 +8822,129 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           );
         });
 
+        const guardToolUse = Effect.fnUntraced(function* (
+          activeGuard: ProviderGuard,
+          hook: CodexGuardHookInput,
+        ) {
+          const context = yield* awaitRegisteredTurn(
+            Ref.get(activeTurns).pipe(
+              Effect.flatMap((turns) => {
+                const active = turns.get(hook.turn_id);
+                return active === undefined
+                  ? findActiveTurnByNativeThreadId(hook.session_id)
+                  : Effect.succeed(active);
+              }),
+            ),
+          );
+          const turnInput = context && rootCodexTurn(context).owner.input;
+          const threadId = turnInput?.threadId ?? appThreadByNativeThread.get(hook.session_id);
+          if (threadId === undefined) {
+            return yield* toProtocolError(`No T3 thread for Codex thread ${hook.session_id}.`);
+          }
+          const mcpSession = yield* mcpSessions.read(threadId);
+          const call = codexGuardCall(hook, [
+            CODEX_T3_MCP_SERVER,
+            ...(mcpSession?.tools?.servers ?? []).map(({ name }) => name),
+          ]);
+          const subject = { threadId, provider: CODEX_PROVIDER, call };
+          const decision = yield* activeGuard.check({
+            ...subject,
+            turn: turnInput?.runId ?? hook.turn_id,
+          });
+          if (decision.verdict === "allow") return undefined;
+          if (decision.verdict === "deny") return guardRefusal(decision);
+          if (context === undefined) {
+            return yield* toProtocolError(
+              `No active Codex turn for tool call ${hook.tool_use_id}.`,
+            );
+          }
+          const requestKind = GUARD_REQUEST_KINDS[call.kind];
+          const artifacts = yield* buildApprovalRequestArtifacts({
+            context,
+            nativeItemId: hook.tool_use_id,
+            nativeRequestId: `guard:${hook.tool_use_id}`,
+            requestKind,
+            prompt:
+              call.command ??
+              (call.kind === "mcp"
+                ? [call.mcpServer, call.mcpTool].filter(Boolean).join(": ")
+                : [call.tool, ...(call.writePaths ?? call.paths ?? [])].join(" ")),
+            reason: decision.reason,
+            options: GUARD_APPROVAL_OPTIONS,
+          });
+          const requestId = String(artifacts.request.id);
+          const answer = yield* Deferred.make<ProviderApprovalDecision, never>();
+          yield* Ref.update(pendingRuntimeRequests, (current) =>
+            new Map(current).set(requestId, { type: "approval", requestKind, decision: answer }),
+          );
+          const emitCard = (card: typeof artifacts) =>
+            Effect.forEach(
+              [
+                { type: "node.updated", driver: CODEX_PROVIDER, node: card.node },
+                { type: "turn_item.updated", driver: CODEX_PROVIDER, turnItem: card.turnItem },
+                {
+                  type: "runtime_request.updated",
+                  driver: CODEX_PROVIDER,
+                  threadId: card.node.threadId,
+                  runtimeRequest: card.request,
+                },
+              ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+              emitProviderEvent,
+              { discard: true },
+            );
+          yield* emitCard(artifacts);
+          const answered = yield* Deferred.await(answer).pipe(
+            // Codex drops the hook when the turn is stopped, and the card with it.
+            Effect.onInterrupt(() =>
+              DateTime.now.pipe(
+                Effect.flatMap((now) =>
+                  emitCard({
+                    node: { ...artifacts.node, status: "cancelled", completedAt: now },
+                    turnItem: {
+                      ...artifacts.turnItem,
+                      status: "cancelled",
+                      completedAt: now,
+                      updatedAt: now,
+                    },
+                    request: { ...artifacts.request, status: "cancelled", resolvedAt: now },
+                  }),
+                ),
+              ),
+            ),
+            Effect.ensuring(
+              Ref.update(pendingRuntimeRequests, (current) => {
+                const updated = new Map(current);
+                updated.delete(requestId);
+                return updated;
+              }),
+            ),
+          );
+          const approved = answered !== "decline" && answered !== "cancel";
+          const outcome = yield* activeGuard.answered({ ...subject, decision, approved });
+          return outcome.verdict === "deny" ? guardRefusal(outcome) : undefined;
+        });
+        if (guard !== undefined && guardSocket !== undefined) {
+          yield* serveCodexGuardHook(guardSocket, (hook) => guardToolUse(guard, hook));
+        }
+
+        let guardConfig: CodexThreadConfig["config"] | undefined;
+        /** Codex must not load a thread it cannot guard, so a missing hook fails the load. */
+        const withGuardHook = Effect.fn("CodexAdapterV2.withGuardHook")(function* <
+          Params extends CodexThreadConfig,
+        >(params: Params) {
+          if (guardCommand === undefined) return params;
+          guardConfig ??= codexGuardThreadConfig(
+            guardCommand,
+            yield* client.request("hooks/list", {}).pipe(withAppServerDeadline("hooks/list")),
+          );
+          if (guardConfig === undefined) {
+            return yield* toProtocolError(
+              "This Codex version cannot run T3's guard, so T3 did not start the conversation. Update Codex.",
+            );
+          }
+          return { ...params, config: { ...params.config, ...guardConfig } };
+        });
+
         // Codex refuses to resume a session archived elsewhere until it is unarchived, and
         // one it is still unloading after thread/unsubscribe until it emits thread/closed.
         const resumeNativeThread = Effect.fn("CodexAdapter.resumeNativeThread")(function* (
@@ -8781,7 +8952,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           mcpServerNames: CodexMcpServerNames,
           params: Record<string, unknown> & ReturnType<typeof codexThreadRuntimeParams>,
         ) {
-          const resume = client.raw.request("thread/resume", { threadId, ...params });
+          const resume = client.raw.request("thread/resume", {
+            threadId,
+            ...(yield* withGuardHook(params)),
+          });
           return yield* resume.pipe(
             Effect.catchTags({
               CodexAppServerRequestError: (cause) => {
@@ -8929,6 +9103,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
+              ...(guard === undefined
+                ? {}
+                : { guardInstructions: yield* guard.instructions(turnInput.threadId) }),
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
@@ -9553,28 +9730,31 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ]),
               ),
               Effect.flatMap(([mcpSession, mcpServerNames, models, backgroundCompaction]) =>
-                client
-                  .request("thread/start", {
-                    ...codexThreadRuntimeParams({
-                      backgroundCompaction,
-                      threadId: threadInput.threadId,
-                      mcpSession,
-                      mcpServerNames,
-                      modelSelection: threadInput.modelSelection,
-                      runtimePolicy: threadInput.runtimePolicy,
-                      reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                withGuardHook(
+                  codexThreadRuntimeParams({
+                    backgroundCompaction,
+                    threadId: threadInput.threadId,
+                    mcpSession,
+                    mcpServerNames,
+                    modelSelection: threadInput.modelSelection,
+                    runtimePolicy: threadInput.runtimePolicy,
+                    reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                  }),
+                ).pipe(
+                  Effect.flatMap((params) =>
+                    client.request("thread/start", {
+                      ...params,
+                      threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                        ? "subagent"
+                        : "user",
                     }),
-                    threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                      ? "subagent"
-                      : "user",
-                  })
-                  .pipe(
-                    Effect.tap((response) =>
-                      Effect.sync(() => {
-                        recordLoad(response.thread.id, mcpServerNames, backgroundCompaction);
-                      }),
-                    ),
                   ),
+                  Effect.tap((response) =>
+                    Effect.sync(() => {
+                      recordLoad(response.thread.id, mcpServerNames, backgroundCompaction);
+                    }),
+                  ),
+                ),
               ),
               Effect.tap((response) => {
                 appThreadByNativeThread.set(response.thread.id, threadInput.threadId);
@@ -10904,11 +11084,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const mcpServerNames = yield* readMcpServerNames(threadInput.runtimePolicy?.cwd);
               const forkBackgroundCompaction = yield* backgroundCompactionEnabled;
-              const fork = client.request("thread/fork", {
-                threadId,
-                excludeTurns: true,
-                ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
-                ...codexThreadRuntimeParams({
+              const fork = withGuardHook(
+                codexThreadRuntimeParams({
                   backgroundCompaction: forkBackgroundCompaction,
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
@@ -10926,7 +11103,18 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
                 }),
-              });
+              ).pipe(
+                Effect.flatMap((params) =>
+                  client.request("thread/fork", {
+                    threadId,
+                    excludeTurns: true,
+                    ...(boundary.lastTurnId === undefined
+                      ? {}
+                      : { lastTurnId: boundary.lastTurnId }),
+                    ...params,
+                  }),
+                ),
+              );
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
                   fork.pipe(

@@ -344,6 +344,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     onUsageLimits: (update) => snapshot.applyUsageLimits(update),
     models,
     resolveRuntime: runtime.resolve,
+    ...(host.guard === undefined ? {} : { guard: host.guard }),
   }).pipe(
     Effect.mapError(
       (cause) =>
