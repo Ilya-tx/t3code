@@ -34,6 +34,10 @@ interface Play {
  * the test finishes it or the player stops it. Readings the player was asked for are in `starts`.
  */
 const fake = vi.hoisted(() => ({
+  disconnected: false,
+  keyError: false,
+  expandMath: false,
+  preparing: vi.fn(),
   keys: { elevenlabs: true } as Record<string, boolean>,
   /** While set, the next key check waits for it. */
   keyGate: null as Gate<Record<string, boolean>> | null,
@@ -95,7 +99,13 @@ vi.mock(import("../../speech/readAloud"), async () => {
       };
     },
     undefined,
-    (markdown) => (fake.mathGate && markdown.includes("$") ? fake.mathGate.promise : undefined),
+    (markdown) => {
+      if (fake.mathGate && markdown.includes("$")) {
+        fake.preparing(markdown);
+        return fake.mathGate.promise;
+      }
+      return fake.expandMath ? () => "x squared" : undefined;
+    },
   );
   // Records what anyone asks the player to read, as the reply's own button or live voice does.
   const start = controller.start;
@@ -124,7 +134,7 @@ vi.mock(import("../../state/threads"), () => ({
 }));
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
-  readPreparedConnection: () => ({}) as never,
+  readPreparedConnection: () => (fake.disconnected ? null : {}) as never,
 }));
 vi.mock(import("../../state/environments"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -137,6 +147,7 @@ vi.mock(import("../../speech/runEnvironmentSpeech"), () => ({
 vi.mock(import("@t3tools/client-runtime/voice-input"), async (importOriginal) => ({
   ...(await importOriginal()),
   getCloudSpeechKeys: (() => {
+    if (fake.keyError) return Promise.reject(new Error("Connection lost"));
     const gate = fake.keyGate;
     fake.keyGate = null;
     return gate ? gate.promise : Promise.resolve(fake.keys);
@@ -147,17 +158,27 @@ vi.mock(import("@t3tools/client-runtime/voice-input"), async (importOriginal) =>
   }) as never,
 }));
 
-import { render } from "../../../test/render";
-import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
+import { act, render } from "../../../test/render";
+import {
+  __setClientSettingsForTests,
+  getClientSettings,
+  useClientSettings,
+} from "../../hooks/useSettings";
 import stylesheet from "../../index.css?inline";
 import {
   handsFreeArmedOwnerAtom,
+  foregroundReadAloudWindowAtom,
+  trackReadAloudWindow,
   readAloudActiveAtom,
   silenceReadAloud,
 } from "../../readAloud/readAloud";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { readAloudController } from "../../speech/readAloud";
 import { toastManager } from "../ui/toast";
+import { ReadAloudBar } from "./ReadAloudBar";
+import { ReadAloudButton } from "./ReadAloudButton";
+import { LiveVoiceBar } from "./LiveVoiceBar";
+import { useHandsFreeConversation } from "../../readAloud/useHandsFreeConversation";
 import { ReadAloudThreadWatch, ReadAloudToggle } from "./ReadAloudToggle";
 
 const LABEL = "Live voice: read replies aloud";
@@ -258,6 +279,10 @@ function reset(
 ) {
   readAloudController.stop();
   fake.keys = { elevenlabs: true };
+  fake.disconnected = false;
+  fake.keyError = false;
+  fake.expandMath = false;
+  fake.preparing.mockClear();
   fake.keyGate = null;
   fake.cleaned = null;
   fake.cleanupGate = null;
@@ -768,4 +793,252 @@ it("follows focus across two windows and restores the main window watcher when a
   await expect
     .poll(spoken)
     .toEqual(["Popout speaking.", "Main speaking.", "Main restored after popout close."]);
+});
+
+it.each(["toolbar", "message"])(
+  "P1-2 %s Stop mutes the running turn even after revisiting it",
+  async (surface) => {
+    reset({ enabled: true });
+    const id = "stop-" + surface;
+    emptyThread(id);
+    emptyThread("away");
+    const view = (thread: string) => (
+      <>
+        {toggle(thread)}
+        {surface === "toolbar" ? (
+          <ReadAloudBar />
+        ) : (
+          <ReadAloudButton id={messageReading(thread, "first")} text="First." />
+        )}
+      </>
+    );
+    await using screen = await render(view(id));
+    const rows = [{ id: "first", text: "First." }];
+    project(id, rows);
+    await expect.poll(spoken).toEqual(["First."]);
+    await screen.getByRole("button", { name: "Stop reading" }).click();
+    expect(readAloudController.getSnapshot().status).toBe("idle");
+    rows.push({ id: "second", text: "After stop." });
+    project(id, rows);
+    await settle();
+    expect.soft(spoken()).toEqual(["First."]);
+    await screen.rerender(view("away"));
+    await screen.rerender(view(id));
+    rows.push({ id: "third", text: "After return." });
+    project(id, rows);
+    await settle();
+    expect.soft(spoken()).toEqual(["First."]);
+    playing()?.finish();
+    await settle();
+    project(id, [...rows, { id: "later", text: "Fresh turn.", runId: "new-run" }]);
+    await settle();
+    expect(spoken().at(-1)).toBe("Fresh turn.");
+  },
+);
+
+it("P1-3 send or interrupt cancels pending manual formula preparation", async () => {
+  reset();
+  const words = gate<undefined>();
+  fake.mathGate = words;
+  await using screen = await render(<ReadAloudButton id="manual-formula" text="Area is $x^2$." />);
+  await screen.getByRole("button", { name: "Read aloud" }).click();
+  expect(fake.preparing).toHaveBeenCalledWith("Area is $x^2$.");
+  expect(spoken()).toEqual([]);
+  silenceReadAloud();
+  words.open(undefined);
+  await settle();
+  expect.soft(spoken()).toEqual([]);
+  expect.soft(readAloudController.getSnapshot().status).toBe("idle");
+  readAloudController.stop();
+  await screen.getByRole("button", { name: "Read aloud" }).click();
+  await settle();
+  expect(playing()?.text).toContain("Area");
+});
+
+function ListeningDraft({
+  draft,
+  start,
+}: {
+  draft: string;
+  start: (draft: string) => Promise<void>;
+}) {
+  const voice = useHandsFreeConversation({
+    liveVoiceOn: useClientSettings((settings) => settings.readAloudEnabled),
+    allowed: true,
+    ownerKey: draft,
+    armKey: draft,
+    armIsDraft: true,
+    threadRunning: false,
+    draftHasText: false,
+    sendBusy: false,
+    questionPending: false,
+    silenceMs: 1400,
+    speech: {
+      ready: true,
+      state: { phase: "idle", error: null, errorAction: null },
+      level: 0,
+      start: () => start(draft),
+      cancelOwner: () => {},
+    },
+    submitTurn: () => {},
+  });
+  return (
+    <>
+      <ReadAloudToggle onTurnOn={voice.begin} />
+      {voice.phase !== "off" || voice.awaitingStart ? (
+        <LiveVoiceBar
+          phase={voice.phase}
+          hold={voice.hold}
+          pauseReason={voice.pauseReason}
+          sendPending={voice.sendPending}
+          level={0}
+          microphoneReady={voice.microphoneReady}
+          onStart={voice.begin}
+          onInterrupt={voice.interrupt}
+          onResume={voice.resume}
+          onStop={voice.stop}
+        />
+      ) : null}
+    </>
+  );
+}
+
+it.each(["draft", "window", "disconnected", "failed", "pending"])(
+  "P1-4 %s key check cannot start the microphone without current consent",
+  async (change) => {
+    reset();
+    const starts: string[] = [];
+    const view = (draft: string) => (
+      <AppAtomRegistryProvider>
+        <ListeningDraft
+          draft={draft}
+          start={async (key) => {
+            starts.push(key);
+          }}
+        />
+      </AppAtomRegistryProvider>
+    );
+    await using screen = await render(view("control"));
+    const press = () => screen.getByRole("button", { name: HANDS_FREE_LABEL }).click();
+    await press();
+    await settle();
+    expect(starts).toEqual(["control"]);
+    await press();
+    await screen.rerender(<div />);
+    starts.length = 0;
+    const late = gate<Record<string, boolean>>();
+    fake.disconnected = change === "disconnected";
+    fake.keyError = change === "failed";
+    if (!fake.disconnected && !fake.keyError) fake.keyGate = late;
+    const frame = document.createElement("iframe");
+    document.body.append(frame);
+    using _frame = { [Symbol.dispose]: () => frame.remove() };
+    const other = frame.contentWindow as Window & typeof globalThis;
+    using _track = { [Symbol.dispose]: trackReadAloudWindow(other) };
+    await screen.rerender(view("original"));
+    await press();
+    expect(fake.keyGate).toBeNull();
+    if (change === "draft") await screen.rerender(view("different"));
+    if (change === "window") {
+      await act(() => {
+        other.dispatchEvent(new other.Event("focus"));
+      });
+      expect(appAtomRegistry.get(foregroundReadAloudWindowAtom) === other).toBe(true);
+    }
+    if (change === "pending") {
+      const start = screen.getByRole("button", { name: "Start listening" }).query();
+      if (start instanceof HTMLButtonElement && !start.disabled) await act(() => start.click());
+      expect.soft(starts).toEqual([]);
+    }
+    await act(async () => {
+      late.open({ elevenlabs: change !== "pending" });
+      await settle();
+    });
+    expect.soft(starts).toEqual([]);
+    expect.soft(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBeNull();
+    if (change === "window")
+      expect(appAtomRegistry.get(foregroundReadAloudWindowAtom) === other).toBe(true);
+    if (change === "disconnected" || change === "failed")
+      expect(getClientSettings().readAloudEnabled).toBe(false);
+  },
+);
+
+it("P2 pause releases the microphone gate for manual and live voice", async () => {
+  reset({ enabled: true });
+  emptyThread("pause");
+  await using screen = await render(
+    <>
+      {toggle("pause")}
+      <ReadAloudBar />
+    </>,
+  );
+  for (const source of ["manual", "live"]) {
+    if (source === "manual") void readAloudController.start("by-hand", "Manual.", READ_ALOUD);
+    else receive("pause", "Live.");
+    await expect.poll(() => readAloudController.getSnapshot().status).toBe("playing");
+    expect(appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
+    await screen.getByRole("button", { name: "Pause reading" }).click();
+    expect(readAloudController.getSnapshot().status).toBe("paused");
+    expect.soft(appAtomRegistry.get(readAloudActiveAtom), source).toBe(false);
+    await screen.getByRole("button", { name: "Resume reading" }).click();
+    await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(true);
+    playing()?.finish();
+    await settle();
+  }
+});
+
+it("P2 inherited skipped cleanup excludes fenced code with Skip off", async () => {
+  reset({ enabled: true, cleanup: true, readAloud: { skipCodeBlocks: false } });
+  emptyThread("skip");
+  await using _screen = await render(toggle("skip"));
+  receive("skip", "Before.\n\n```js\nCANARY.\n```\n\nAfter.");
+  await settle();
+  expect(spoken().join(" ")).toContain("Before.");
+  expect(spoken().join(" ")).toContain("After.");
+  expect(spoken().join(" ")).not.toContain("CANARY");
+});
+
+it("P2 inherited expanded formulas stay within 3000 spoken characters", async () => {
+  reset({ enabled: true });
+  fake.expandMath = true;
+  emptyThread("expanded");
+  await using _screen = await render(toggle("expanded"));
+  receive("expanded", "$x^2$. ".repeat(375));
+  await settle();
+  for (let remaining = 375; playing() && remaining > 0; remaining--) {
+    playing()?.finish();
+    await settle();
+  }
+  expect(playing()).toBeUndefined();
+  const text = spoken().join("");
+  expect(text).toContain("x squared");
+  expect(text.length).toBeLessThanOrEqual(3000);
+});
+
+it("P2 inherited streaming cannot repeat a no-space sentence", async () => {
+  reset({ enabled: true });
+  emptyThread("stream");
+  await using _screen = await render(toggle("stream"));
+  receive("stream", "你好。下", true);
+  await settle();
+  expect(spoken()).toEqual(["你好。"]);
+  receive("stream", "你好。下一句。");
+  playing()?.finish();
+  await settle();
+  expect(spoken()).toEqual(["你好。", "下一句。"]);
+});
+
+it("P2 inherited Off during lookup leaves the provider off", async () => {
+  reset({ readAloud: { provider: "off", environmentId: null } });
+  const late = gate<Record<string, boolean>>();
+  fake.keyGate = late;
+  await using screen = await render(toggle("adopt"));
+  const button = screen.getByRole("button", { name: LABEL });
+  await button.click();
+  expect(fake.keyGate).toBeNull();
+  await button.click();
+  late.open({ elevenlabs: true });
+  await settle();
+  expect(getClientSettings().readAloudEnabled).toBe(false);
+  expect(getClientSettings().readAloud.provider).toBe("off");
 });

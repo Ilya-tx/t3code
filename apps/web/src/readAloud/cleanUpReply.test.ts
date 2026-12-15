@@ -1,5 +1,11 @@
+import { checkSpeech, speechCases } from "../../../../packages/shared/test/speechCases";
+import { readAloudSpeech } from "@t3tools/shared/read-aloud";
 import { READ_ALOUD_PREPARE_MAX_CHARS } from "@t3tools/contracts";
-import { createSpeechBudget, prepareReadAloudText } from "@t3tools/shared/readAloud";
+import {
+  createSpeechBudget,
+  createSpeechTextStream,
+  prepareReadAloudText,
+} from "@t3tools/shared/readAloud";
 import { describe, expect, it } from "vite-plus/test";
 
 import { cleanUpReply } from "./cleanUpReply";
@@ -127,4 +133,47 @@ describe("cleanUpReply", () => {
     });
     expect(taskSent).toEqual([taskReply]);
   });
+});
+
+it("P1-1 web excludes HTML code from cleanup and incremental speech", async () => {
+  const failures: string[] = [];
+  for (const { name, text } of speechCases) {
+    const sent: string[] = [];
+    await cleanUpReply(text, async (reply) => {
+      sent.push(reply);
+      return { text: reply, cleaned: false };
+    });
+    const stream = createSpeechTextStream();
+    const sentences: string[] = [];
+    const heard: string[] = [];
+    const budget = createSpeechBudget();
+    const feed = createSpeakableFeed({
+      prepare: async () => null,
+      skipCodeBlocks: () => true,
+      speak: ({ markdown, from, until }) => {
+        const speech = readAloudSpeech(markdown, true);
+        heard.push(
+          [...speech.text]
+            .filter((_, i) => {
+              const source = speech.sources[i] ?? -1;
+              return source >= from && source < until;
+            })
+            .join(""),
+        );
+      },
+    });
+    for (let i = 1; i <= text.length; i++) {
+      const prefix = text.slice(0, i);
+      sentences.push(...stream.push(prefix));
+      feed.push([{ messageId: name, text: prefix, done: false, whole: false, budget }]);
+    }
+    sentences.push(...stream.finish(text));
+    feed.push([{ messageId: name, text, done: true, whole: false, budget }]);
+    failures.push(
+      ...checkSpeech("request " + name, text, sent.join("")),
+      ...checkSpeech("stream " + name, text, sentences.join("")),
+      ...checkSpeech("feed " + name, text, heard.join("")),
+    );
+  }
+  expect(failures).toEqual([]);
 });

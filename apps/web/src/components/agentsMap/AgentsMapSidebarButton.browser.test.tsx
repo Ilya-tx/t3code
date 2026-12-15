@@ -19,6 +19,7 @@ import { userEvent } from "vite-plus/test/browser";
 import { environmentThreadShells } from "~/state/threads";
 import { render } from "../../../test/render";
 import { SidebarProvider } from "../ui/sidebar";
+import { countRunningMapAgents } from "./agentsMap.logic";
 import { AgentsMapSidebarButton } from "./AgentsMapSidebarButton";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-agents-map");
@@ -35,6 +36,7 @@ function makeShell(
     readonly archived?: boolean;
     readonly deleted?: boolean;
     readonly pendingApproval?: boolean;
+    readonly runningSubagentCount?: number;
   } = {},
 ): EnvironmentThreadShell {
   const id = ThreadId.make(name);
@@ -62,6 +64,7 @@ function makeShell(
     latestRunId: RunId.make(`${name}-run-0`),
     activeRunId: status === "running" ? RunId.make(`${name}-run-0`) : null,
     status,
+    runningSubagentCount: options.runningSubagentCount ?? 0,
     pendingRuntimeRequest: options.pendingApproval
       ? { id: RuntimeRequestId.make(`${name}-req`), kind: "command", createdAt: AT }
       : null,
@@ -157,4 +160,16 @@ describe("AgentsMapSidebarButton", () => {
     await expect.element(screen.getByTestId("agents-running-dot")).not.toBeInTheDocument();
     await expect.element(screen.getByTestId("agents-needs-you-badge")).not.toBeInTheDocument();
   });
+});
+
+it("P2 sidebar counts one running child under a completed parent", async () => {
+  const parent = makeShell("parent", { runningSubagentCount: 1 });
+  const shells = [parent, makeShell("worker", { status: "running", parentThreadId: parent.id })];
+  expect(countRunningMapAgents(shells)).toBe(1);
+  await using screen = await render(button(shells));
+  const label = screen
+    .getByRole("button", { name: /Agents map/ })
+    .element()
+    .getAttribute("aria-label");
+  expect(label).toBe("Agents map (1 running)");
 });

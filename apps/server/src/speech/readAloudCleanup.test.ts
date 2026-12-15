@@ -1,3 +1,4 @@
+import { checkSpeech, speechCases } from "../../../../packages/shared/test/speechCases.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -279,4 +280,27 @@ it.effect(
       assert.isTrue(taskPrompt?.includes("- [ ] ~~~sale~~~ ends today."));
       assert.isTrue(taskPrompt?.includes("Verdict."));
     }),
+);
+
+it.effect("P1-1 server excludes HTML code from the final prompt and fallback", () =>
+  Effect.gen(function* () {
+    const prompts: string[] = [];
+    const layer = cleanupWith(({ prompt }) =>
+      Effect.sync(() => {
+        prompts.push(prompt);
+        return { transcription: "" };
+      }),
+    );
+    const failures: string[] = [];
+    for (const { name, text } of speechCases) {
+      const fallback = yield* prepare(request(text)).pipe(Effect.provide(layer));
+      assert.isFalse(fallback.cleaned);
+      assert.lengthOf(prompts, 1);
+      failures.push(
+        ...checkSpeech("prompt " + name, text, prompts.pop()!),
+        ...checkSpeech("fallback " + name, text, fallback.text),
+      );
+    }
+    assert.deepStrictEqual(failures, []);
+  }),
 );

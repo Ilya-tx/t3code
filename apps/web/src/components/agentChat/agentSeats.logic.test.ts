@@ -323,3 +323,19 @@ describe("layoutSeats", () => {
     }
   });
 });
+
+it("P2 inherited simultaneous moves leave one front door", async () => {
+  const doors = new Set(["old"]);
+  const snapshot = [...doors];
+  const mark = async (id: string, tagged: boolean) => {
+    if (tagged) doors.add(id);
+    else doors.delete(id);
+    return null;
+  };
+  const results = await Promise.all(
+    ["left", "right"].map((id) => moveFrontDoor(snapshot, id, mark)),
+  );
+  expect(results).toContain(null);
+  expect(doors.has("old")).toBe(false);
+  expect([...doors]).toHaveLength(1);
+});

@@ -119,10 +119,17 @@ vi.mock("../voice-input/voiceDestination", () => ({
     if (operation === "catalog")
       return {
         ...EMPTY_SPEECH_SYNTHESIS_CATALOG,
-        apiKeyProvider: "xai",
+        apiKeyProvider: mocks.settings?.provider === "elevenlabs" ? "elevenlabs" : "xai",
         error: mocks.catalogError,
       };
-    if (operation === "keys") return { openai: false, xai: true, elevenlabs: true };
+    if (operation === "keys")
+      return {
+        openai: false,
+        xai: true,
+        openrouter: false,
+        elevenlabs: true,
+        elevenlabsKey: { machine: true, saved: false },
+      };
     if (mocks.pendingKey) return mocks.pendingKey;
     if (mocks.failures-- > 0) throw new Error("key operation failed");
   },
@@ -222,3 +229,17 @@ it.each(["save", "remove"])(
     expect(screen.host.querySelector('[role="alert"]')).toBeNull();
   },
 );
+
+it("P2 inherited mobile offers no removal for a machine-only key", async () => {
+  mocks.settings = {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "elevenlabs",
+    environmentId: EnvironmentId.make("voice-host"),
+  };
+  mocks.failures = 0;
+  mocks.pendingKey = null;
+  mocks.catalogError = "";
+  await using screen = await mount();
+  expect(screen.host.querySelector('input[aria-label="Read-aloud API key"]')).not.toBeNull();
+  expect(screen.host.textContent).not.toContain("Remove shared API key");
+});

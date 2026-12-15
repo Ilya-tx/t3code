@@ -1,9 +1,11 @@
+import * as Effect from "effect/Effect";
 import { EnvironmentId, type CloudSpeechKeys } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 const fake = vi.hoisted(() => ({
+  prepared: {},
   presence: null as CloudSpeechKeys | null,
   saved: [] as unknown[],
 }));
@@ -14,21 +16,24 @@ vi.mock(import("./CloudVoiceConfiguration"), async (importOriginal) => ({
 }));
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
-  usePreparedConnection: (() => Option.some({})) as never,
+  usePreparedConnection: (() => Option.some(fake.prepared)) as never,
   useEnvironmentScope: (() => true) as never,
 }));
 vi.mock(import("@t3tools/client-runtime/voice-input"), async (importOriginal) => ({
   ...(await importOriginal()),
+  getCloudSpeechKeys: (() => Effect.succeed(fake.presence)) as never,
   setCloudSpeechKey: ((_prepared: unknown, _provider: string, value: unknown) => {
     fake.saved.push(value);
     return Promise.resolve();
   }) as never,
 }));
 vi.mock(import("../../speech/runEnvironmentSpeech"), () => ({
+  inEnvironmentSpeechRuntime: ((request: unknown) => request) as never,
   runEnvironmentSpeech: ((request: Promise<unknown>) => request) as never,
 }));
 
 import { act, render } from "../../../test/render";
+import { CloudVoiceConfiguration } from "./CloudVoiceConfiguration";
 import { ReadAloudKeyDialog } from "./ReadAloudKeyDialog";
 
 const ENVIRONMENT = {
@@ -87,4 +92,27 @@ it("still warns that everyone loses access when no other key is left", async () 
   await expect.element(remove).toBeInTheDocument();
   await act(() => (remove.element() as HTMLElement).click());
   await expect.element(screen.getByText("will lose access", { exact: false })).toBeInTheDocument();
+});
+
+it("P2 inherited web dictation offers no removal for a machine-only key", async () => {
+  const dialogFor = (saved: boolean) => {
+    fake.presence = keys({ saved, machine: true });
+    return (
+      <CloudVoiceConfiguration
+        key={String(saved)}
+        environment={ENVIRONMENT}
+        provider="elevenlabs"
+        active
+        close={() => {}}
+      />
+    );
+  };
+  await using screen = await render(dialogFor(true));
+  const remove = screen.getByRole("button", { name: "Remove key…" });
+  await expect.element(remove).toBeInTheDocument();
+  await screen.rerender(dialogFor(false));
+  await expect
+    .element(screen.getByRole("textbox", { name: "ElevenLabs API key" }))
+    .toBeInTheDocument();
+  expect(remove.query()).toBeNull();
 });

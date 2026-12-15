@@ -1,3 +1,4 @@
+import { makeLocalFileTracer } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
@@ -621,3 +622,50 @@ it.effect("keeps the machine key out of traces and network errors", () => {
     expect(recorded.join() + Cause.pretty(cause)).not.toContain("sk_fake");
   }).pipe(Effect.provideService(Tracer.Tracer, tracer));
 });
+
+it.effect("P1-5 body errors keep the credential out of the cause and serialized trace", () =>
+  Effect.gen(function* () {
+    const records: string[] = [];
+    const tracer = yield* makeLocalFileTracer({
+      filePath: "unused",
+      maxBytes: 1024,
+      maxFiles: 1,
+      batchWindowMs: 1000,
+      sink: {
+        filePath: "unused",
+        push: (record) => records.push(JSON.stringify(record)),
+        flush: Effect.void,
+        flushSync: () => {},
+        close: () => Effect.void,
+      },
+    });
+    const upstream = fakeElevenLabs(
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.error(new Error("body interrupted: " + MACHINE_KEY));
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+    const service = yield* onMacWithKeychain().service;
+    const cause = yield* service
+      .stream("elevenlabs", READING)
+      .pipe(
+        Stream.runDrain,
+        Effect.provideService(FetchHttpClient.Fetch, upstream),
+        Effect.provideService(Tracer.Tracer, tracer),
+        Effect.sandbox,
+        Effect.flip,
+      );
+    expect(sentKey(upstream.mock.calls[0]?.[1]) === MACHINE_KEY).toBe(true);
+    expect(Cause.squash(cause)).toMatchObject({ provider: "elevenlabs" });
+    expect(records.some((line) => JSON.parse(line).name === "CloudSpeech.stream")).toBe(true);
+    expect({
+      causeLeaks: (Cause.pretty(cause) + Inspectable.toStringUnknown(cause)).includes(MACHINE_KEY),
+      traceLeaks: records.some((line) => line.includes(MACHINE_KEY)),
+    }).toEqual({ causeLeaks: false, traceLeaks: false });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
