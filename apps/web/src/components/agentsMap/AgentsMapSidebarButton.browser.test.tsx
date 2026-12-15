@@ -1,35 +1,19 @@
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { SidebarProvider } from "../ui/sidebar";
-import { AgentsMapSidebarButton } from "./AgentsMapSidebarButton";
+import { AgentsMapSidebarButtonView } from "./AgentsMapSidebarButton";
 
-const state = vi.hoisted(() => ({ shells: [] as Array<Record<string, unknown>> }));
-vi.mock("~/state/entities", () => ({ useQuietThreadShells: () => state.shells }));
-
-const shell = (status: "running" | "completed") => ({
-  archivedAt: null,
-  runtime: { status },
-  remoteWorking: false,
-  blockedOnThreadWait: false,
-  hasPendingApprovals: false,
-  hasPendingUserInput: false,
-  pendingSubagentRequest: null,
-  pendingBackgroundTasks: [],
-  latestRun: null,
-});
-
-const button = (
+const button = (running: number) => (
   <SidebarProvider>
-    <AgentsMapSidebarButton />
+    <AgentsMapSidebarButtonView running={running} />
   </SidebarProvider>
 );
 
 describe("AgentsMapSidebarButton", () => {
   it("shows a live dot while agents run and opens the map", async () => {
-    state.shells = [shell("running"), shell("running"), shell("completed")];
-    await using screen = await render(button);
+    await using screen = await render(button(2));
     const open = screen.getByRole("button", { name: "Agents map (2 running)" });
     await expect.element(open).toHaveAttribute("data-active", "false");
     await expect.element(screen.getByTestId("agents-running-dot")).toBeInTheDocument();
@@ -39,8 +23,7 @@ describe("AgentsMapSidebarButton", () => {
   });
 
   it("has no dot when nothing runs", async () => {
-    state.shells = [shell("completed")];
-    await using screen = await render(button, { router: "/agents" });
+    await using screen = await render(button(0), { router: "/agents" });
     await expect
       .element(screen.getByRole("button", { name: "Agents map" }))
       .toHaveAttribute("aria-current", "page");

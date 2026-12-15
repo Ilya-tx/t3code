@@ -9,14 +9,11 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { agentStatusOf } from "./agentsMap.logic";
 
 /** Opens the agents map from the sidebar's search row; a green dot says agents are at work. */
-export function AgentsMapSidebarButton() {
+export function AgentsMapSidebarButtonView({ running }: { readonly running: number }) {
   const gt = useGT();
   const navigate = useNavigate();
   const leave = useNavigateToMainApp();
   const open = useLocation({ select: (location) => location.pathname === "/agents" });
-  const running = useQuietThreadShells().filter(
-    (shell) => shell.archivedAt === null && agentStatusOf(shell) === "running",
-  ).length;
   const label = gt`Agents map`;
   const tooltip =
     running === 0
@@ -51,4 +48,11 @@ export function AgentsMapSidebarButton() {
       />
     </SharedTooltipTrigger>
   );
+}
+
+export function AgentsMapSidebarButton() {
+  const running = useQuietThreadShells().filter(
+    (shell) => shell.archivedAt === null && agentStatusOf(shell) === "running",
+  ).length;
+  return <AgentsMapSidebarButtonView running={running} />;
 }

@@ -43,39 +43,44 @@ const handle = (
             ? {}
             : { runtimeModeCeiling: options.runtimeModeCeiling }),
         }),
-        Layer.mock(ThreadManagement.ThreadManagementService)({
+        Layer.succeed(ThreadManagement.ThreadManagementService, {
           getThreadShell: () =>
             Effect.succeed({ ...liveThreadShell(threadId, { runtimeMode }), worktreePath: "/wt" }),
-        }),
-        Layer.mock(Project.ProjectService)({
+        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        Layer.succeed(Project.ProjectService, {
           getById: () => Effect.succeedNone,
-          workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
-        }),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({
-          fullAccessDowngraded: ({ scanCwd }) => {
+          workspaceScanDirectory: (cwd: string) => Effect.succeed(cwd),
+        } as unknown as Project.ProjectService["Service"]),
+        Layer.succeed(ProviderRegistry.ProviderRegistry, {
+          fullAccessDowngraded: ({ scanCwd }: { readonly scanCwd: string }) => {
             downgradeChecks.push(scanCwd);
             return Effect.succeed(options.providerDowngradesFullAccess === true);
           },
-        }),
-        Layer.mock(CommandWatchdog.CommandWatchdog)({
-          run: (input) => {
-            runs.push(input);
-            return Effect.succeed({
-              status: "backgrounded",
-              taskId: "watchdog:1",
-              label: "build",
-              elapsedMs: 5000,
-              next: CommandWatchdog.BACKGROUNDED_NEXT,
-            });
-          },
-          cancel: ({ taskId }) =>
-            Effect.fail(
-              new CommandWatchdog.WatchdogError({
-                code: "not_found",
-                message: `No watchdog task ${taskId} in this thread.`,
-              }),
-            ),
-        }),
+        } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+        Layer.succeed(
+          CommandWatchdog.CommandWatchdog,
+          CommandWatchdog.CommandWatchdog.of({
+            run: (input) => {
+              runs.push(input);
+              return Effect.succeed({
+                status: "backgrounded",
+                taskId: "watchdog:1",
+                label: "build",
+                elapsedMs: 5000,
+                next: CommandWatchdog.BACKGROUNDED_NEXT,
+              });
+            },
+            status: () => Effect.succeed([]),
+            cancel: ({ taskId }) =>
+              Effect.fail(
+                new CommandWatchdog.WatchdogError({
+                  code: "not_found",
+                  message: `No watchdog task ${taskId} in this thread.`,
+                }),
+              ),
+            cancelForThread: () => Effect.succeed(0),
+          }),
+        ),
       ),
     ),
   );

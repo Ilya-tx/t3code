@@ -45,7 +45,9 @@ const setup = (options: {
     Effect.provide(
       ReadAloud.layer.pipe(
         Layer.provide(FetchHttpClient.layer),
-        Layer.provide(Layer.mock(ProcessRunner.ProcessRunner)({ run })),
+        Layer.provide(
+          Layer.succeed(ProcessRunner.ProcessRunner, ProcessRunner.ProcessRunner.of({ run })),
+        ),
         Layer.provide(Layer.succeed(HostProcess.Platform, options.platform ?? "darwin")),
       ),
     ),

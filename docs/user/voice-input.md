@@ -78,8 +78,8 @@ If speech starts only when a reply is finished, open **Settings → Threads** an
 
 ## Talk hands-free
 
-With **Hands-free conversation** on (the default, in **Settings → Voice → Read
-aloud**), turning on live voice also starts a spoken conversation. T3 Code
+With **Hands-free conversation** on (the default, in **Settings → Voice → Reading
+replies aloud**), turning on live voice also starts a spoken conversation. T3 Code
 listens, sends what you said into the thread when you stop talking, reads the
 reply aloud, and then listens again. You do not need to touch the keyboard
 between turns.

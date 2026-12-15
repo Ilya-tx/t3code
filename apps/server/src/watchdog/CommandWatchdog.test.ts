@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Tests gate commands through a FIFO and inspect their processes.
+// oxlint-disable effecttsgo/node-builtin-import -- Tests gate commands through a FIFO and inspect their processes.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -237,12 +237,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CommandWatchdo
       // The orchestrator and the watchdog name the same layer, so they share one instance.
       const layer = Layer.mergeAll(CommandWatchdog.layer, ThreadStopHooks.layer).pipe(
         Layer.provide(
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            dispatch: (command) => {
+          Layer.succeed(ThreadManagement.ThreadManagementService, {
+            dispatch: (command: unknown) => {
               dispatched.push(command);
               return Effect.die("no wake expected");
             },
-          }),
+          } as unknown as ThreadManagement.ThreadManagementService["Service"]),
         ),
       );
       yield* Effect.gen(function* () {

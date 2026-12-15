@@ -1721,6 +1721,9 @@ export const layerEmpty: Layer.Layer<ProviderRegistry> = Layer.succeed(
       Effect.succeed([]),
     ),
     runtimeModeLimits: Effect.fn("ProviderRegistry.runtimeModeLimits")(() => Effect.succeed([])),
+    fullAccessDowngraded: Effect.fn("ProviderRegistry.fullAccessDowngraded")(() =>
+      Effect.succeed(false),
+    ),
     invalidateModelCaches: Effect.fn("ProviderRegistry.invalidateModelCaches")(() => Effect.void),
     refreshModelCatalog: Effect.void,
     refreshUsageLimits: Effect.fn("ProviderRegistry.refreshUsageLimits")(() => Effect.void),

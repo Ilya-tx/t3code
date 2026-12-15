@@ -7,11 +7,10 @@ import {
 import { ReadAloudError, type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import { msg } from "gt-react";
+import { getMessages, msg } from "gt-react";
 
 import { toastManager } from "../components/ui/toast";
 import { getClientSettings, updateClientSettings } from "../hooks/useSettings";
-import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { runEnvironmentSpeech } from "../speech/runEnvironmentSpeech";
 import { readPrimaryEnvironmentId } from "../state/environments";
@@ -129,25 +128,29 @@ function reportProblem(error: unknown) {
     feed.stop();
     queue.stop();
     void updateClientSettings({ readAloudEnabled: false });
+    void getMessages().then((m) =>
+      toastManager.add({
+        id: "read-aloud",
+        type: "error",
+        title: m(msg("No ElevenLabs key found")),
+      }),
+    );
+    return;
+  }
+  void getMessages().then((m) => {
+    const description = !isReadAloudError(error)
+      ? m(msg("Check that the server is connected and up to date."))
+      : error.reason === "rejected-key"
+        ? m(msg("ElevenLabs refused the request. Check the key and its credits."))
+        : error.reason === "rate-limit"
+          ? m(msg("ElevenLabs is limiting requests. Try again shortly."))
+          : m(msg("ElevenLabs could not make the audio."));
     toastManager.add({
       id: "read-aloud",
       type: "error",
-      title: m(msg("No ElevenLabs key found")),
+      title: m(msg("Could not read the reply aloud")),
+      description,
     });
-    return;
-  }
-  const description = !isReadAloudError(error)
-    ? m(msg("Check that the server is connected and up to date."))
-    : error.reason === "rejected-key"
-      ? m(msg("ElevenLabs refused the request. Check the key and its credits."))
-      : error.reason === "rate-limit"
-        ? m(msg("ElevenLabs is limiting requests. Try again shortly."))
-        : m(msg("ElevenLabs could not make the audio."));
-  toastManager.add({
-    id: "read-aloud",
-    type: "error",
-    title: m(msg("Could not read the reply aloud")),
-    description,
   });
 }
 

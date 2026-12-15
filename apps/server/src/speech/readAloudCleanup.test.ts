@@ -2,7 +2,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
-  DEFAULT_SERVER_SETTINGS,
   ProviderInstanceId,
   type ReadAloudPrepareRequest,
   TextGenerationError,
@@ -30,21 +29,28 @@ const request = (
   },
 ): ReadAloudPrepareRequest => ({ text, options: { readAloudCleanupPrompt: prompt } });
 
+const makeTextGeneration = (
+  generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
+) =>
+  Layer.succeed(
+    TextGeneration.TextGeneration,
+    TextGeneration.TextGeneration.of({
+      generateCommitMessage: () => Effect.die("not used"),
+      generatePrContent: () => Effect.die("not used"),
+      generateBranchName: () => Effect.die("not used"),
+      generateThreadTitle: () => Effect.die("not used"),
+      generateReviewGuide: () => Effect.die("not used"),
+      generateTranscriptionPostProcessing: generate,
+    }),
+  );
+
 const cleanupWith = (
   generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
 ) =>
   ReadAloudCleanup.layer.pipe(
-    Layer.provide(
-      Layer.mock(TextGeneration.TextGeneration)({ generateTranscriptionPostProcessing: generate }),
-    ),
-    Layer.provide(
-      Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
-    ),
-    Layer.provide(
-      Layer.mock(ServerSettings.ServerSettingsService)({
-        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
-      }),
-    ),
+    Layer.provide(makeTextGeneration(generate)),
+    Layer.provide(ProviderRegistry.layerEmpty),
+    Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
     Layer.provide(NodeServices.layer),
   );
 
@@ -154,20 +160,14 @@ it.effect("uses the configured cleanup model", () =>
       Effect.provide(
         ReadAloudCleanup.layer.pipe(
           Layer.provide(
-            Layer.mock(TextGeneration.TextGeneration)({
-              generateTranscriptionPostProcessing: (input) =>
-                Ref.set(used, input.modelSelection).pipe(Effect.as({ transcription: "Done." })),
-            }),
+            makeTextGeneration((input) =>
+              Ref.set(used, input.modelSelection).pipe(Effect.as({ transcription: "Done." })),
+            ),
           ),
+          Layer.provide(ProviderRegistry.layerEmpty),
           Layer.provide(
-            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
-          ),
-          Layer.provide(
-            Layer.mock(ServerSettings.ServerSettingsService)({
-              getSettings: Effect.succeed({
-                ...DEFAULT_SERVER_SETTINGS,
-                textGenerationModelSelection: selection,
-              }),
+            ServerSettings.ServerSettingsService.layerTest({
+              textGenerationModelSelection: selection,
             }),
           ),
           Layer.provide(NodeServices.layer),
