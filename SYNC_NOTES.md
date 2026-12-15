@@ -72,3 +72,49 @@ All 31 conflicts from merging `upstream/main` (`93b0187137`) into `sync/upstream
 19. `apps/web/src/components/settings/VoiceSettingsPanel.tsx` (content): Combined imports (`DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL` + `DEFAULT_READ_ALOUD_CLEANUP_PROMPT`) and rendered both upstream's `<ReadAloudSettingsSection />` and the fork's `<SettingsSection id="voice-read-aloud" title={gt\`Reading replies aloud\`}>` (speakable cleanup + hands-free settings).
 20. `apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx` (content): Added both `ready: true` and `rawAudio: false` to the speech hook stub, adopted upstream's test list, and kept both fork tests (speakable cleanup toggle/instructions and hands-free toggle/pause selector).
     21–31. `apps/web/src/i18n/translations/{de,en,es,fr,ja,ko,pl,pt-BR,ru,sv,zh}.json` (11 content conflicts): Took upstream's catalog as base and merged in all 76 fork-added translation keys across all 11 locales (verified with `i18n:check`).
+
+---
+
+## Post-Merge Fixes & Adjustments
+
+- `apps/server/src/provider/ProviderRegistry.ts`: Added `fullAccessDowngraded` to upstream's new `layerEmpty`.
+- `apps/server/src/provider/agentContextBudget.json`: Set exact measured byte values (`6765` / `8556` / `66632`) verified by `AgentContextBudget.test.ts`.
+- `apps/server/src/speech/http.ts`: Aligned fork handler guards (`args.endpoint.identifier`) with upstream.
+- `apps/web/src/readAloud/readAloud.ts`: Migrated removed sync `m()` to upstream's async `getMessages()` from `gt-react` (and updated upstream's `KeybindingsSettings.logic.test.ts` to `mSource` from `gt-react`, which had drifted on `upstream/main` after `0bfb0baf93`).
+- `apps/web/src/components/agentsMap/AgentsMapSidebarButton.tsx` & `.browser.test.tsx`: Extracted `AgentsMapSidebarButtonView` so the browser test runs with zero `vi.mock`.
+- `apps/server/src/{speech/ReadAloud.test.ts,speech/readAloudCleanup.test.ts,speech/http.test.ts,watchdog/CommandWatchdog.test.ts,mcp/toolkits/watchdog/handlers.test.ts}`: Migrated all server tests off `Layer.mock` to `Layer.succeed` / `ProviderRegistry.layerEmpty` / `ServerSettingsService.layerTest` to satisfy upstream's `t3code/no-mock-soup-in-tests` rule.
+- `oxlint-plugin-t3code/legacy-mock-soup-allowlist.json`: Added 2 pre-existing fork browser tests (`ChatView.readAloud.browser.test.tsx` matching upstream's 5 `ChatView.*.browser.test.tsx` fake-driver entries, and `ReadAloudToggle.browser.test.tsx`).
+- `apps/web/src/components/chat/HandsFreeConversation.browser.test.tsx`, `apps/web/src/speech/browserPcmCapture.browser.test.ts`, `apps/web/test/fakeEnvironment.ts`, `apps/web/src/components/ChatView.readAloud.browser.test.tsx`: Updated for upstream's `SpeechActions.bindRecording`, removed `onDurationLimit`, and `voiceTranscription` capability gating in `ChatComposer`.
+- `docs/user/voice-input.md`: Updated settings section heading reference to `Reading replies aloud` so it does not collide with upstream's native `Read aloud` settings section.
+
+---
+
+## Surviving Feature Test Coverage & Verification Counts
+
+### Static Checks & Build
+
+- `vp run check`: PASS — `apps/marketing` `astro check` (`44` files, `0` errors, `0` warnings, `0` hints) + `effect-tsgo vp check` (`9,367` files formatted, `8,923` files checked, `0` warnings, `0` lint errors, `0` type errors).
+- `vp run i18n:check`: PASS — catalogs match source in `apps/web`, `apps/mobile`, `apps/desktop`.
+- `vp run knip:check`: PASS — zero unused files/exports/dependencies.
+- `vp run build`: PASS — `10/10` apps built cleanly (`apps/web`, `apps/server`, `apps/desktop`, `apps/docs`, etc.).
+
+### Test Suites Executed
+
+- **Fork-feature & integration suite (29 files, Node + Chromium):** `29/29` test files passed, `306/306` tests passed (`0` failed, `0` skipped):
+  - Streaming Markdown sentence splitter + coexistence with upstream static Read Aloud: `packages/shared/src/liveReadAloud.test.ts`, `packages/shared/src/readAloud.test.ts`
+  - Settings contracts: `packages/contracts/src/settings.test.ts`
+  - Client runtime read-aloud & prepare calls: `packages/client-runtime/src/voice-input/environment.test.ts`
+  - Server ElevenLabs Keychain synthesis, speakable cleanup, and HTTP operator gating: `apps/server/src/speech/ReadAloud.test.ts`, `apps/server/src/speech/readAloudCleanup.test.ts`, `apps/server/src/speech/http.test.ts`
+  - Command Watchdog, MCP permission gating, and `Orchestrator` `thread.stop` hook (added to replace deleted `ThreadStop.test.ts`): `apps/server/src/watchdog/CommandWatchdog.test.ts`, `apps/server/src/watchdog/ThreadStopHooks.test.ts` (new), `apps/server/src/mcp/toolkits/watchdog/handlers.test.ts`, `apps/server/src/provider/AgentContextBudget.test.ts`, `apps/server/src/provider/providerMaintenanceRunner.test.ts`, `apps/web/src/components/chat/WatchdogBar.logic.test.ts`
+  - Web auto-read-aloud, speakable cleanup, audio wake-keep, composer placement, and voice settings: `apps/web/src/readAloud/{cleanUpReply,replyTracker,speakableFeed,speechQueue}.test.ts`, `apps/web/src/components/chat/ReadAloudToggle.browser.test.tsx`, `apps/web/src/components/ChatView.readAloud.browser.test.tsx`, `apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx`
+  - Hands-free live voice conversation (commits 11–19) + mic echo cancellation & capture abort: `apps/web/src/readAloud/handsFreeVad.test.ts`, `apps/web/src/components/chat/HandsFreeConversation.browser.test.tsx`, `apps/web/src/speech/requestMicrophone.test.ts`, `apps/web/src/speech/browserPcmCapture.browser.test.ts`
+  - Live Agents Map & `/agents` sidebar utility route (added `/agents` case): `apps/web/src/components/agentsMap/agentsMapLayout.test.ts`, `apps/web/src/components/AgentsMap.browser.test.tsx`, `apps/web/src/components/agentsMap/AgentsMapSidebarButton.browser.test.tsx`, `apps/web/src/components/sidebar/mainAppLocation.browser.test.tsx` (extended)
+  - Upstream i18n test fix: `apps/web/src/components/settings/KeybindingsSettings.logic.test.ts`
+- **Touched packages & upstream speech/MCP/oxlint suite:** `481/482` test files passed (`1` skipped), `4,494/4,497` tests passed (`3` skipped, `0` failed) across `packages/{shared,contracts,client-runtime,provider-core}`, `oxlint-plugin-t3code`, `apps/server/src/{speech,mcp}`, and `apps/web/src/speech`.
+- **Neighboring upstream UI & Orchestrator regression suite:** `79/79` test files passed, `324/324` tests passed (`0` failed, `0` skipped) across all 6 `ChatView.*.browser.test.tsx`, `apps/web/src/components/settings/`, and `Orchestrator.*.test.ts`; plus `SteeringAndStop.story.ts` (`30` tests passed alongside `mainAppLocation`).
+
+### Not Run
+
+- Full repo-wide `vp run -r test` (untouched provider/source-control/mobile/desktop/infra packages).
+- Native mobile (`apps/mobile`, `apps/mobile-nitro`), Electron desktop runtime packaging, Rust `test:resource-monitor`, and live end-to-end `scenarios:prove` / `test-t3-app` dev server walkthrough (subagent rule: no dev servers, no touching running app or `~/.t3`).
+- Real macOS Keychain / live ElevenLabs API audio playback (external paid API & live audio hardware; covered with fakes in `ReadAloud.test.ts` and Chromium Web Audio decoding in `ReadAloudToggle.browser.test.tsx`).
