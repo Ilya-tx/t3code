@@ -98,4 +98,33 @@ describe("cleanUpReply", () => {
       "- [code snippet omitted]\n1. [code snippet omitted]\nAll checks passed.",
     ]);
   });
+
+  it("never forwards code after 4-space-indented backticks, nested lists, or quotes under nested lists, and preserves prose", async () => {
+    const cases = [
+      ["```js", "    ```", "CANARY.", "```", "", "Verdict."].join("\n"),
+      ["- - ```js", "    CANARY.", "    ```", "", "Verdict."].join("\n"),
+      ["- -  > ```js", "     > CANARY.", "     > ```", "", "Verdict."].join("\n"),
+      ["123. > ```js", "     > CANARY.", "     > ```", "", "Verdict."].join("\n"),
+    ];
+    for (const reply of cases) {
+      const sent: string[] = [];
+      const result = await cleanUpReply(reply, async (text) => {
+        sent.push(text);
+        return { text: "Verdict.", cleaned: true };
+      });
+      expect(result).toBe("Verdict.");
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toContain("CANARY");
+      expect(sent[0]).toContain("[code snippet omitted]");
+      expect(sent[0]).toContain("Verdict.");
+    }
+
+    const taskSent: string[] = [];
+    const taskReply = "- [ ] ~~~sale~~~ ends today.\n\nVerdict.";
+    await cleanUpReply(taskReply, async (text) => {
+      taskSent.push(text);
+      return { text: "Sale ends today. Verdict.", cleaned: true };
+    });
+    expect(taskSent).toEqual([taskReply]);
+  });
 });

@@ -412,4 +412,59 @@ describe("omitting code blocks", () => {
       ].join("\n\n"),
     );
   });
+
+  it("does not close a fence on 4-space-indented backticks inside the code block", () => {
+    const markdown = ["```js", "    ```", "CANARY.", "```", "", "Verdict."].join("\n");
+    const omitted = omitCodeBlocks(markdown);
+    expect(omitted).not.toContain("CANARY");
+    expect(omitted).toBe("[code snippet omitted]\n\nVerdict.");
+    expect(prepareReadAloudText(markdown)).toBe("Verdict.");
+    for (const size of [1, 3, 7]) {
+      const chunks = markdown.match(new RegExp(`[\\s\\S]{1,${size}}`, "g"))!;
+      const { steps, end } = stream(chunks);
+      expect([...steps.flat(), ...end]).toEqual(["Verdict."]);
+    }
+  });
+
+  it("omits fenced code inside nested lists and quotes indented five spaces under nested lists", () => {
+    const nestedList = ["- - ```js", "    CANARY.", "    ```", "", "Verdict."].join("\n");
+    expect(omitCodeBlocks(nestedList)).not.toContain("CANARY");
+    expect(omitCodeBlocks(nestedList)).toBe("- - [code snippet omitted]\n\nVerdict.");
+    expect(prepareReadAloudText(nestedList)).toBe("Verdict.");
+    for (const size of [1, 3, 7]) {
+      const chunks = nestedList.match(new RegExp(`[\\s\\S]{1,${size}}`, "g"))!;
+      const { steps, end } = stream(chunks);
+      expect([...steps.flat(), ...end]).toEqual(["Verdict."]);
+    }
+
+    const quoteUnderNestedList = [
+      "- -  > ```js",
+      "     > CANARY.",
+      "     > ```",
+      "",
+      "Verdict.",
+    ].join("\n");
+    expect(omitCodeBlocks(quoteUnderNestedList)).not.toContain("CANARY");
+    expect(omitCodeBlocks(quoteUnderNestedList)).toBe("- -  > [code snippet omitted]\n\nVerdict.");
+    expect(prepareReadAloudText(quoteUnderNestedList)).toBe("Verdict.");
+    for (const size of [1, 3, 7]) {
+      const chunks = quoteUnderNestedList.match(new RegExp(`[\\s\\S]{1,${size}}`, "g"))!;
+      const { steps, end } = stream(chunks);
+      expect([...steps.flat(), ...end]).toEqual(["Verdict."]);
+    }
+  });
+
+  it("keeps ordinary prose for tilde strikethrough in a task item and after a numbered quoted fence", () => {
+    const taskStrikethrough = "- [ ] ~~~sale~~~ ends today.\n\nVerdict.";
+    expect(omitCodeBlocks(taskStrikethrough)).toBe(taskStrikethrough);
+    expect(prepareReadAloudText(taskStrikethrough)).toContain("Verdict.");
+    expect(prepareReadAloudText(taskStrikethrough)).toContain("ends today.");
+
+    const numberedQuote = ["123. > ```js", "     > CANARY.", "     > ```", "", "Verdict."].join(
+      "\n",
+    );
+    expect(omitCodeBlocks(numberedQuote)).not.toContain("CANARY");
+    expect(omitCodeBlocks(numberedQuote)).toBe("123. > [code snippet omitted]\n\nVerdict.");
+    expect(prepareReadAloudText(numberedQuote)).toBe("Verdict.");
+  });
 });

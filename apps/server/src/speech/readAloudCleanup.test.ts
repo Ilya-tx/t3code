@@ -236,3 +236,47 @@ it.effect(
       assert.isTrue(prompt?.includes("All checks passed."));
     }),
 );
+
+it.effect(
+  "omits code inside indented-backtick, nested-list, and quoted-nested-list fences and preserves task-item strikethrough prose",
+  () =>
+    Effect.gen(function* () {
+      const cases = [
+        ["```js", "    ```", "CANARY.", "```", "", "Verdict."].join("\n"),
+        ["- - ```js", "    CANARY.", "    ```", "", "Verdict."].join("\n"),
+        ["- -  > ```js", "     > CANARY.", "     > ```", "", "Verdict."].join("\n"),
+        ["123. > ```js", "     > CANARY.", "     > ```", "", "Verdict."].join("\n"),
+      ];
+      for (const reply of cases) {
+        const prompts = yield* Ref.make<string[]>([]);
+        yield* prepare(request(reply)).pipe(
+          Effect.provide(
+            cleanupWith((input) =>
+              Ref.update(prompts, (all) => [...all, input.prompt]).pipe(
+                Effect.as({ transcription: "Verdict." }),
+              ),
+            ),
+          ),
+        );
+        const [prompt] = yield* Ref.get(prompts);
+        assert.isFalse(prompt?.includes("CANARY"));
+        assert.isTrue(prompt?.includes("[code snippet omitted]"));
+        assert.isTrue(prompt?.includes("Verdict."));
+      }
+
+      const taskPrompts = yield* Ref.make<string[]>([]);
+      const taskReply = "- [ ] ~~~sale~~~ ends today.\n\nVerdict.";
+      yield* prepare(request(taskReply)).pipe(
+        Effect.provide(
+          cleanupWith((input) =>
+            Ref.update(taskPrompts, (all) => [...all, input.prompt]).pipe(
+              Effect.as({ transcription: "Sale ends today. Verdict." }),
+            ),
+          ),
+        ),
+      );
+      const [taskPrompt] = yield* Ref.get(taskPrompts);
+      assert.isTrue(taskPrompt?.includes("- [ ] ~~~sale~~~ ends today."));
+      assert.isTrue(taskPrompt?.includes("Verdict."));
+    }),
+);

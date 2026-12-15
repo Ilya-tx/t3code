@@ -1,3 +1,8 @@
+import type { Root, RootContent } from "mdast";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+
 /** Cost cap: spoken characters per reply. After this the rest of the reply stays silent. */
 export const READ_ALOUD_MAX_REPLY_CHARS = 3_000;
 // The longest sentence handed on in one piece.
@@ -16,8 +21,6 @@ const QUOTE_PREFIX = /^(?: {0,3}>[ \t]?)+/;
 const HEADING_PREFIX = /^ {0,3}#{1,6}(?:[ \t]+|$)/;
 const LIST_PREFIX = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 const TASK_PREFIX = /^\[[ xX]\][ \t]+/;
-// A backtick fence's info string cannot contain a backtick, so "```x``` runs" is inline code.
-const FENCE_OPEN = /^[ \t]*(`{3,}(?![^`]*`)|~{3,})/;
 const TABLE_DIVIDER = /^\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*(?::?-+:?)?[ \t]*)+$/;
 const RULE_LINE = /^(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,}|-+|=+)$/;
 const REFERENCE_DEFINITION = /^\[[^\]]+\]:(?:[ \t]|$)/;
@@ -25,7 +28,48 @@ const REFERENCE_DEFINITION = /^\[[^\]]+\]:(?:[ \t]|$)/;
 const BOLD_TITLE = /^(\*\*|__)(?:(?!\1).)+\1:?$/;
 // A line that so far could still turn out to be a marker, fence, table, heading or comment.
 const UNDECIDED_LINE = /^(?:`{1,2}$|```|~|\$$|\$\$|\||#|<!|\[[^\]]*\]:|[-*+_=:.)\d \t]*$)/;
-const INDENTED = /^(?: {4}|\t)/;
+
+const markdownParser = unified().use(remarkParse).use(remarkGfm).freeze();
+
+type CodeRange = { readonly start: number; readonly end: number };
+
+function codeBlockRanges(markdown: string): CodeRange[] {
+  if (
+    markdown.length === 0 ||
+    (!markdown.includes("```") &&
+      !markdown.includes("~~~") &&
+      !markdown.includes("    ") &&
+      !markdown.includes("\t"))
+  ) {
+    return [];
+  }
+  const tree = markdownParser.parse(markdown);
+  const ranges: CodeRange[] = [];
+  const visit = (node: Root | RootContent) => {
+    if (node.type === "code") {
+      const start = node.position?.start.offset;
+      let end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined) {
+        while (end > start && (markdown[end - 1] === "\n" || markdown[end - 1] === "\r")) end--;
+        if (end > start) ranges.push({ start, end });
+      }
+      return;
+    }
+    if ("children" in node) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit(tree);
+  return ranges;
+}
+
+function overlapsCode(ranges: ReadonlyArray<CodeRange>, start: number, end: number): boolean {
+  for (const range of ranges) {
+    if (range.start >= end) return false;
+    if (range.end > start) return true;
+  }
+  return false;
+}
 
 const HAS_WORDS = /[\p{L}\p{N}]/u;
 
@@ -58,7 +102,7 @@ function cleanProse(raw: string): string {
       .replace(/&(?:amp|lt|gt|quot|apos|nbsp|#39);/g, (entity) => HTML_ENTITIES[entity] ?? " ")
       .replace(/\\([\\`*_{}[\]()#+\-.!|>~<])/g, "$1")
       .replace(/(?<=\d)\*(?=\d)/g, " times ")
-      .replace(/`+|~~|\*+/g, "")
+      .replace(/`+|~{2,}|\*+/g, "")
       .replace(/(?<=[\p{L}\p{N}])_+(?=[\p{L}\p{N}])/gu, " ")
       .replace(/_+/g, "")
       .replace(/\|/g, ",")
@@ -209,13 +253,10 @@ export function createSpeechTextStream(): SpeechTextStream {
   let lineConsumed = 0;
   /** Prose from earlier lines whose sentence has not ended. */
   let carry = "";
-  let fence: { readonly marker: string; readonly quoted: boolean } | null = null;
   let inMath = false;
   let inComment = false;
-  let inList = false;
   let inTable = false;
   let quoted = false;
-  let afterBlank = true;
   let finished = false;
   let out: string[] = [];
 
@@ -262,33 +303,23 @@ export function createSpeechTextStream(): SpeechTextStream {
     if (cells.length > 0) out.push(...splitLong(cells.join(", ")));
   };
 
-  /** Strips a line's quote, list and task markers, ending the sentence before a new block. */
+  /** Strips a line's nested quote, list and task markers, ending the sentence before a new block. */
   const enterBlock = (line: string) => {
-    const quote = QUOTE_PREFIX.exec(line)?.[0] ?? "";
-    let body = line.slice(quote.length);
-    const isQuote = quote !== "";
+    const { body, quoted: isQuote, hasList } = stripContainerPrefix(line);
     if (isQuote !== quoted) flush();
     quoted = isQuote;
-    const list = RULE_LINE.test(body.trim()) ? null : LIST_PREFIX.exec(body);
-    if (list) {
-      body = body.slice(list[0].length);
-      body = body.slice(TASK_PREFIX.exec(body)?.[0].length ?? 0);
-      flush();
-      inList = true;
-    }
-    return { body, isList: list !== null };
+    if (hasList) flush();
+    return { body };
   };
 
-  const readLine = (line: string) => {
-    if (fence !== null) {
-      const body = (fence.quoted ? line.replace(QUOTE_PREFIX, "") : line).trim();
-      const run = fence.marker.length;
-      if (
-        body.startsWith(fence.marker) &&
-        body.slice(run) === fence.marker[0]!.repeat(body.length - run)
-      ) {
-        fence = null;
-      }
+  const readLine = (
+    line: string,
+    start: number,
+    end: number,
+    codeRanges: ReadonlyArray<CodeRange>,
+  ) => {
+    if (overlapsCode(codeRanges, start, end)) {
+      flush();
       return;
     }
     if (inMath) {
@@ -302,28 +333,14 @@ export function createSpeechTextStream(): SpeechTextStream {
       line = line.slice(close + 3);
     }
     const blank = line.replace(QUOTE_PREFIX, "").trim() === "";
-    const wasAfterBlank = afterBlank;
     if (blank) {
       flush();
-      afterBlank = true;
       inTable = false;
       return;
     }
-    if (INDENTED.test(line) && wasAfterBlank && !inList) {
-      flush();
-      return;
-    }
-    afterBlank = false;
-    const { body, isList } = enterBlock(line);
+    const { body } = enterBlock(line);
     const trimmed = body.trim();
-    if (!isList && wasAfterBlank && !/^[ \t]/.test(body)) inList = false;
 
-    const opening = FENCE_OPEN.exec(body);
-    if (opening) {
-      flush();
-      fence = { marker: opening[1]!, quoted };
-      return;
-    }
     if (trimmed.startsWith("$$")) {
       flush();
       inMath = !(trimmed.length > 3 && trimmed.endsWith("$$"));
@@ -362,18 +379,23 @@ export function createSpeechTextStream(): SpeechTextStream {
   };
 
   /** Releases sentences from the line still being written, once it is surely prose. */
-  const readPartialLine = (line: string) => {
-    if (fence !== null || inMath || inComment) return;
+  const readPartialLine = (
+    line: string,
+    start: number,
+    end: number,
+    codeRanges: ReadonlyArray<CodeRange>,
+  ) => {
+    if (inMath || inComment || overlapsCode(codeRanges, start, end)) return;
     if (lineConsumed > 0) {
       lineConsumed += feed(line.slice(lineConsumed), false);
       return;
     }
     const unquoted = line.replace(QUOTE_PREFIX, "");
-    if (/^[ \t]*$/.test(unquoted) || (INDENTED.test(line) && afterBlank && !inList)) return;
+    if (/^[ \t]*$/.test(unquoted)) return;
     if (/^[ \t]*[-*+_=.)\d]*[ \t]*$/.test(unquoted) || /^ {0,3}>?$/.test(line)) return;
     const { body } = enterBlock(line);
     const content = body.trimStart();
-    if (HEADING_PREFIX.test(content) || content.startsWith("|") || FENCE_OPEN.test(content)) {
+    if (HEADING_PREFIX.test(content) || content.startsWith("|")) {
       flush();
       return;
     }
@@ -383,13 +405,13 @@ export function createSpeechTextStream(): SpeechTextStream {
     if (used > 0) lineConsumed = prefix + used;
   };
 
-  const advance = (text: string) => {
+  const advance = (text: string, codeRanges: ReadonlyArray<CodeRange>) => {
     for (;;) {
       const newline = text.indexOf("\n", Math.max(searchFrom, lineStart));
       if (newline === -1) break;
       const line = text.slice(lineStart, newline).replace(/\r$/, "");
       if (lineConsumed > 0) feed(line.slice(lineConsumed).trim(), true);
-      else readLine(line);
+      else readLine(line, lineStart, newline, codeRanges);
       lineStart = newline + 1;
       lineConsumed = 0;
     }
@@ -405,18 +427,22 @@ export function createSpeechTextStream(): SpeechTextStream {
   return {
     push: (text) => {
       if (finished) return [];
-      advance(text);
-      if (lineStart < text.length) readPartialLine(text.slice(lineStart));
+      const codeRanges = codeBlockRanges(text);
+      advance(text, codeRanges);
+      if (lineStart < text.length) {
+        readPartialLine(text.slice(lineStart), lineStart, text.length, codeRanges);
+      }
       return take();
     },
     finish: (text) => {
       if (finished) return [];
       finished = true;
-      advance(text);
+      const codeRanges = codeBlockRanges(text);
+      advance(text, codeRanges);
       if (lineStart < text.length) {
-        const line = text.slice(lineStart);
+        const line = text.slice(lineStart).replace(/\r$/, "");
         if (lineConsumed > 0) feed(line.slice(lineConsumed).trim(), true);
-        else readLine(line);
+        else readLine(line, lineStart, text.length, codeRanges);
       }
       flush();
       return take();
@@ -458,12 +484,13 @@ export const OMITTED_CODE_PLACEHOLDER = "[code snippet omitted]";
  * remaining line body, and whether the line was inside a blockquote.
  */
 function stripContainerPrefix(line: string): {
-  readonly prefix: string;
   readonly body: string;
   readonly quoted: boolean;
+  readonly hasList: boolean;
 } {
   let index = 0;
   let quoted = false;
+  let hasList = false;
   for (;;) {
     const rest = line.slice(index);
     const quote = QUOTE_PREFIX.exec(rest);
@@ -476,6 +503,7 @@ function stripContainerPrefix(line: string): {
       const list = LIST_PREFIX.exec(rest);
       if (list) {
         index += list[0].length;
+        hasList = true;
         const task = TASK_PREFIX.exec(line.slice(index));
         if (task) index += task[0].length;
         continue;
@@ -483,38 +511,25 @@ function stripContainerPrefix(line: string): {
     }
     break;
   }
-  return { prefix: line.slice(0, index), body: line.slice(index), quoted };
+  return { body: line.slice(index), quoted, hasList };
 }
 
 /**
- * The reply with each fenced code block, quoted or inside a list item, replaced by a short
- * placeholder, so code and anything secret in it never reaches a cleanup model nor crowds the
- * prose out of its limit. An unclosed fence runs to the end, as Markdown renders it.
+ * The reply with each code block (fenced or indented, including inside quotes or nested lists)
+ * replaced by a short placeholder, so code and anything secret in it never reaches a cleanup model
+ * nor crowds the prose out of its limit. Parsed with CommonMark + GFM mdast so fence boundaries
+ * match Markdown rendering.
  */
 export function omitCodeBlocks(markdown: string): string {
-  const out: string[] = [];
-  let fence: { readonly marker: string; readonly quoted: boolean } | null = null;
-  for (const rawLine of markdown.split("\n")) {
-    const line = rawLine.replace(/\r$/, "");
-    if (fence !== null) {
-      const closing = (fence.quoted ? line.replace(QUOTE_PREFIX, "") : line).trim();
-      const run = fence.marker.length;
-      if (
-        closing.startsWith(fence.marker) &&
-        closing.slice(run) === fence.marker[0]!.repeat(closing.length - run)
-      ) {
-        fence = null;
-      }
-      continue;
-    }
-    const { prefix, body, quoted } = stripContainerPrefix(line);
-    const opening = FENCE_OPEN.exec(body);
-    if (opening) {
-      fence = { marker: opening[1]!, quoted };
-      out.push(`${prefix}${OMITTED_CODE_PLACEHOLDER}`);
-      continue;
-    }
-    out.push(line);
+  const ranges = codeBlockRanges(markdown);
+  if (ranges.length === 0) return markdown;
+  let out = "";
+  let cursor = 0;
+  for (const range of ranges) {
+    out += markdown.slice(cursor, range.start);
+    out += OMITTED_CODE_PLACEHOLDER;
+    cursor = range.end;
   }
-  return out.join("\n");
+  out += markdown.slice(cursor);
+  return out;
 }
