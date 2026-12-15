@@ -19,6 +19,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import { mSource as m, msg } from "gt-react";
 
+import { countRunningMapAgents } from "../agentsMap/agentsMap.logic";
+
 import type {
   AgentChatMember,
   AgentChatMessage,
@@ -1310,15 +1312,13 @@ export function selectAgentChatBadges(
   boardEntries: ReadonlyArray<BoardEntry>,
   nowMs: number,
 ): { readonly runningCount: number; readonly needsYouCount: number } {
-  let runningCount = 0;
   let needsYouCount = 0;
   for (const shell of shells) {
     if (!isLiveShell(shell)) continue;
     if (threadNeedsYou(shell)) needsYouCount += 1;
-    else if (threadIsRunning(shell)) runningCount += 1;
   }
   return {
-    runningCount,
+    runningCount: countRunningMapAgents(shells),
     needsYouCount: needsYouCount + openBoardAlerts(dedupeBoardEntries(boardEntries), nowMs).length,
   };
 }
