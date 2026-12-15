@@ -2935,6 +2935,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     draftHasText: editorText.trim().length > 0,
     questionPending: incomingPendingUserInputs.length > 0,
     silenceMs: handsFreeSilenceMs,
+    ownerWindow: view,
     speech: {
       ...speechInput,
       ready: speechInput.ready && !speechInput.setup.open && !speechMissingModel,

@@ -8,6 +8,7 @@ import { userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import {
   __setClientSettingsForTests,
+  getClientSettings,
   updateClientSettings,
   useClientSettings,
 } from "../../hooks/useSettings";
@@ -714,4 +715,120 @@ it("forgets which composer may listen once live voice is turned off", async () =
   await advance(5_000);
   expect(speech.starts).toBe(1);
   await expect.element(screen.getByRole("button", { name: "Start listening" })).toBeVisible();
+});
+
+it("scopes hands-free listening and Escape to the foreground window across two windows", async () => {
+  setup();
+  const mainSpeech = fakeSpeech();
+  const popoutSpeech = fakeSpeech();
+  using _timers = fakeTimers();
+
+  const iframe = document.createElement("iframe");
+  document.body.append(iframe);
+  using _iframe = { [Symbol.dispose]: () => iframe.remove() };
+  const popoutWindow = iframe.contentWindow as Window & typeof globalThis;
+
+  function TwoWindows() {
+    const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
+    const mainLive = useSyncExternalStore(mainSpeech.subscribe, () => mainSpeech.snapshot);
+    const popoutLive = useSyncExternalStore(popoutSpeech.subscribe, () => popoutSpeech.snapshot);
+    const toState = (live: typeof mainLive): VoiceInputState => ({
+      phase: live.phase,
+      error: null,
+      errorAction: null,
+      ...(live.errorCode ? { errorCode: live.errorCode } : {}),
+    });
+    const main = useHandsFreeConversation({
+      liveVoiceOn,
+      allowed: true,
+      ownerKey: "thread-a",
+      armKey: "thread-a",
+      armIsDraft: false,
+      threadRunning: false,
+      sendBusy: false,
+      draftHasText: false,
+      questionPending: false,
+      silenceMs: 1_400,
+      ownerWindow: window,
+      speech: {
+        ready: true,
+        state: toState(mainLive),
+        level: mainLive.level,
+        start: mainSpeech.start,
+        cancelOwner: mainSpeech.cancelOwner,
+      },
+      submitTurn: mainSpeech.submitTurn,
+    });
+    const popout = useHandsFreeConversation({
+      liveVoiceOn,
+      allowed: true,
+      ownerKey: "thread-b",
+      armKey: "thread-b",
+      armIsDraft: false,
+      threadRunning: false,
+      sendBusy: false,
+      draftHasText: false,
+      questionPending: false,
+      silenceMs: 1_400,
+      ownerWindow: popoutWindow,
+      speech: {
+        ready: true,
+        state: toState(popoutLive),
+        level: popoutLive.level,
+        start: popoutSpeech.start,
+        cancelOwner: popoutSpeech.cancelOwner,
+      },
+      submitTurn: popoutSpeech.submitTurn,
+    });
+    return (
+      <>
+        <button type="button" onClick={main.begin}>
+          Start main
+        </button>
+        <button type="button" onClick={popout.begin}>
+          Start popout
+        </button>
+        <span data-testid="main-phase">{main.phase}</span>
+        <span data-testid="popout-phase">{popout.phase}</span>
+      </>
+    );
+  }
+
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <TwoWindows />
+    </AppAtomRegistryProvider>,
+  );
+  // Armed in main window (setup() armed thread-a), so main starts listening.
+  await expect.element(screen.getByTestId("main-phase")).toHaveTextContent("listening");
+  expect(mainSpeech.starts).toBe(1);
+
+  // Focusing the pop-out releases the main window's microphone.
+  await act(() => {
+    popoutWindow.dispatchEvent(new popoutWindow.Event("focus"));
+  });
+  await expect.element(screen.getByTestId("main-phase")).toHaveTextContent("off");
+  expect(mainSpeech.cancelled).toEqual(["thread-a"]);
+
+  // Starting in the pop-out listens there, and Escape inside the pop-out window ends live voice.
+  await screen.getByRole("button", { name: "Start popout" }).click();
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("listening");
+  expect(popoutSpeech.starts).toBe(1);
+
+  // Escape on the main window does not affect the pop-out's live voice.
+  await act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("listening");
+
+  // Escape inside the pop-out window ends live voice and releases the pop-out microphone.
+  await act(() => {
+    popoutWindow.dispatchEvent(
+      new popoutWindow.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  });
+  await expect.element(screen.getByTestId("popout-phase")).toHaveTextContent("off");
+  expect(popoutSpeech.snapshot.phase).toBe("idle");
+  expect(popoutSpeech.cancelled).toContain("thread-b");
+  expect(getClientSettings().readAloudEnabled).toBe(false);
 });

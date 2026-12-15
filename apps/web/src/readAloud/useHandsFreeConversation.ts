@@ -7,6 +7,7 @@ import {
 import { useEffect, useLayoutEffect, useState } from "react";
 
 import { updateClientSettings } from "../hooks/useSettings";
+import { isElementOfAnyWindow } from "../lib/ownerWindow";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   DEFAULT_HANDS_FREE_OPTIONS,
@@ -18,7 +19,14 @@ import {
   type HandsFreePauseReason,
   type HandsFreePhase,
 } from "./handsFreeVad";
-import { handsFreeArmedOwnerAtom, readAloudActiveAtom, silenceReadAloud } from "./readAloud";
+import {
+  claimReadAloudWindow,
+  foregroundReadAloudWindowAtom,
+  handsFreeArmedOwnerAtom,
+  readAloudActiveAtom,
+  silenceReadAloud,
+  trackReadAloudWindow,
+} from "./readAloud";
 
 // Timers in the machine (silence, cooldown, backoff) advance on this beat; nothing repaints on it.
 const TICK_MS = 100;
@@ -55,6 +63,8 @@ interface HandsFreeInput {
   readonly questionPending: boolean;
   readonly silenceMs: number;
   readonly speech: HandsFreeSpeech;
+  /** The window showing this composer (main window or a thread pop-out). */
+  readonly ownerWindow?: Window | undefined;
   /** Ends the recording and sends its transcript once it lands in the draft. */
   readonly submitTurn: () => void;
 }
@@ -344,17 +354,20 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     interrupt: () => {
       // Talking over a send still on its way would reopen the microphone and lose its thread.
       if (spokenSendPending || read().sendBusy) return;
+      claimReadAloudWindow(read().ownerWindow ?? window);
       setArmedOwner(read().armKey);
       silenceReadAloud();
       dispatch({ type: "interrupt", now: performance.now() });
       if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
     resume: () => {
+      claimReadAloudWindow(read().ownerWindow ?? window);
       setArmedOwner(read().armKey);
       dispatch({ type: "resume", now: performance.now() });
       if (handsFreeWantsMicrophone(state.phase)) openMicrophone();
     },
     begin: () => {
+      claimReadAloudWindow(read().ownerWindow ?? window);
       setArmedOwner(read().armKey);
       dispatch({ type: "enable", gate: gateNow(), hold: holdNow(), now: performance.now() });
       // Some browsers only allow recording from a press, so it opens here, not on the next tick.
@@ -371,6 +384,9 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
 export function useHandsFreeConversation(input: HandsFreeInput) {
   const replyActive = useAtomValue(readAloudActiveAtom);
   const armedOwner = useAtomValue(handsFreeArmedOwnerAtom);
+  const foregroundWindow = useAtomValue(foregroundReadAloudWindowAtom);
+  const ownerWindow = input.ownerWindow ?? window;
+  const isForegroundWindow = foregroundWindow === null || foregroundWindow === ownerWindow;
   const [view, setView] = useState<HandsFreeView>(OFF_VIEW);
   const [driver] = useState(() => createHandsFreeDriver(input, setView));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers and microphone callbacks read the committed props
@@ -378,7 +394,13 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
 
   const { liveVoiceOn, allowed, ownerKey } = input;
   const threadRunning = input.threadRunning || input.sendBusy;
-  const enabled = liveVoiceOn && allowed && armedOwner === input.armKey;
+  const enabled = liveVoiceOn && allowed && isForegroundWindow && armedOwner === input.armKey;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks which window is in front so unfocused windows stand down
+  useEffect(
+    () => (liveVoiceOn && allowed ? trackReadAloudWindow(ownerWindow) : undefined),
+    [liveVoiceOn, allowed, ownerWindow],
+  );
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the listening arm, an app-wide registry entry, only while this composer is mounted
   useEffect(() => driver.unmount, [driver]);
@@ -421,21 +443,21 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
   useEffect(() => driver.onSpeechPhase(speechPhase), [speechPhase, driver]);
 
   const on = view.phase !== "off";
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Escape anywhere outside a menu or dialog ends live voice
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Escape anywhere outside a menu or dialog ends live voice in this window
   useEffect(() => {
     if (!on) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       if (
-        event.target instanceof Element &&
+        isElementOfAnyWindow(event.target) &&
         event.target.closest("[role=dialog],[role=menu],[role=listbox],[data-keybinding-capture]")
       )
         return;
       driver.stop();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [on, driver]);
+    ownerWindow.addEventListener("keydown", onKeyDown);
+    return () => ownerWindow.removeEventListener("keydown", onKeyDown);
+  }, [on, driver, ownerWindow]);
 
   return {
     phase: view.phase,
@@ -444,7 +466,7 @@ export function useHandsFreeConversation(input: HandsFreeInput) {
     hold: view.hold,
     pauseReason: view.pauseReason,
     /** Live voice is on here but waits for a press before it listens. */
-    awaitingStart: !on && liveVoiceOn && allowed,
+    awaitingStart: !on && liveVoiceOn && allowed && isForegroundWindow,
     /** The microphone can be used; without it live voice only reads replies aloud. */
     microphoneReady: ready,
     /** The composer dispatched a send. */

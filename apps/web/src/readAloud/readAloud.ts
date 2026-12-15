@@ -56,6 +56,12 @@ export const handsFreeArmedOwnerAtom = Atom.make<string | null>(null).pipe(
   Atom.withLabel("hands-free-armed-owner"),
 );
 
+/** The window that currently owns live voice listening and playback; null when none is mounted. */
+export const foregroundReadAloudWindowAtom = Atom.make<Window | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("foreground-read-aloud-window"),
+);
+
 let audible = false;
 const isManualReadAloudActive = () => {
   const status = readAloudController.getSnapshot().status;
@@ -77,12 +83,73 @@ function silenceLiveOnly() {
 interface Watch {
   readonly key: string;
   readonly environmentId: EnvironmentId;
+  readonly ownerWindow: Window;
   readonly tracker: ReturnType<typeof createReplyTracker>;
-  holders: number;
   unsubscribe: (() => void) | null;
 }
 
+interface WatchRegistration {
+  readonly id: number;
+  readonly threadRef: ScopedThreadRef;
+  readonly key: string;
+  readonly isServerThread: boolean;
+  readonly ownerWindow: Window;
+}
+
 let watch: Watch | null = null;
+let nextRegistrationId = 0;
+const registrations: WatchRegistration[] = [];
+const windowHolders = new Map<Window, { count: number; readonly dispose: () => void }>();
+
+function setForegroundWindow(next: Window | null) {
+  if (appAtomRegistry.get(foregroundReadAloudWindowAtom) !== next) {
+    appAtomRegistry.set(foregroundReadAloudWindowAtom, next);
+  }
+}
+
+/** Claims live voice playback and hands-free listening for `ownerWindow`. */
+export function claimReadAloudWindow(ownerWindow: Window = window) {
+  setForegroundWindow(ownerWindow);
+  reconcileActiveWatch();
+}
+
+/** Tracks focus on `ownerWindow` while at least one live-voice consumer is mounted in it. */
+export function trackReadAloudWindow(ownerWindow: Window = window): () => void {
+  const existing = windowHolders.get(ownerWindow);
+  if (existing) {
+    existing.count++;
+  } else {
+    const claim = () => claimReadAloudWindow(ownerWindow);
+    ownerWindow.addEventListener("focus", claim);
+    ownerWindow.addEventListener("pointerdown", claim, true);
+    windowHolders.set(ownerWindow, {
+      count: 1,
+      dispose: () => {
+        ownerWindow.removeEventListener("focus", claim);
+        ownerWindow.removeEventListener("pointerdown", claim, true);
+      },
+    });
+    const current = appAtomRegistry.get(foregroundReadAloudWindowAtom);
+    if (current === null || (!current.document.hasFocus() && ownerWindow.document.hasFocus())) {
+      setForegroundWindow(ownerWindow);
+    }
+  }
+  return () => {
+    const entry = windowHolders.get(ownerWindow);
+    if (!entry) return;
+    entry.count--;
+    if (entry.count > 0) return;
+    entry.dispose();
+    windowHolders.delete(ownerWindow);
+    if (appAtomRegistry.get(foregroundReadAloudWindowAtom) === ownerWindow) {
+      const remaining = [...windowHolders.keys()];
+      const next =
+        remaining.find((candidate) => candidate.document.hasFocus()) ?? remaining.at(-1) ?? null;
+      setForegroundWindow(next);
+      reconcileActiveWatch();
+    }
+  };
+}
 
 /**
  * The key belongs to the machine running this app, so its own server speaks, also for threads on
@@ -183,49 +250,96 @@ function release() {
   watch = null;
   feed.stop();
   queue.stop();
+  refreshActive();
+}
+
+function selectActiveRegistration(): WatchRegistration | null {
+  if (registrations.length === 0) return null;
+  const foreground = appAtomRegistry.get(foregroundReadAloudWindowAtom);
+  if (foreground !== null) {
+    for (let index = registrations.length - 1; index >= 0; index--) {
+      const candidate = registrations[index];
+      if (candidate && candidate.ownerWindow === foreground) return candidate;
+    }
+  }
+  for (let index = registrations.length - 1; index >= 0; index--) {
+    const candidate = registrations[index];
+    if (candidate && candidate.ownerWindow.document.hasFocus()) return candidate;
+  }
+  return registrations.at(-1) ?? null;
+}
+
+function reconcileActiveWatch() {
+  const chosen = selectActiveRegistration();
+  if (chosen === null) {
+    if (watch !== null) release();
+    return;
+  }
+  if (watch?.key === chosen.key && watch.ownerWindow === chosen.ownerWindow) {
+    if (chosen.isServerThread && watch.unsubscribe === null) {
+      attachWatchSubscription(watch, chosen.threadRef);
+    }
+    return;
+  }
+  release();
+  const next: Watch = {
+    key: chosen.key,
+    environmentId: chosen.threadRef.environmentId,
+    ownerWindow: chosen.ownerWindow,
+    tracker: createReplyTracker({
+      threadId: chosen.threadRef.threadId,
+      startsEmpty: !chosen.isServerThread,
+      wholeMessages: () => getClientSettings().readAloudCleanupEnabled,
+    }),
+    unsubscribe: null,
+  };
+  watch = next;
+  if (chosen.isServerThread) attachWatchSubscription(next, chosen.threadRef);
+}
+
+function attachWatchSubscription(current: Watch, threadRef: ScopedThreadRef) {
+  current.unsubscribe = appAtomRegistry.subscribe(
+    environmentThreadDetails.stateAtom(threadRef),
+    (state) => {
+      if (watch !== current) return;
+      const step = current.tracker.observe(state);
+      if (step.stop) {
+        feed.stop();
+        queue.stop();
+      }
+      if (step.speak.length > 0) readAloudController.stop();
+      feed.push(step.speak);
+    },
+    { immediate: true },
+  );
 }
 
 /**
- * Speaks new replies in this thread until the returned function runs. Watching another thread
- * stops the one before. Releasing and watching the same thread again at once changes nothing.
+ * Speaks new replies in this thread while its window is in front, until the returned function
+ * runs. Focusing another window switches playback to that window's thread, and closing a pop-out
+ * restores the still-mounted window's watcher.
  */
-export function watchReadAloudThread(threadRef: ScopedThreadRef, isServerThread: boolean) {
-  const key = scopedThreadKey(threadRef);
-  if (watch?.key !== key) {
-    release();
-    watch = {
-      key,
-      environmentId: threadRef.environmentId,
-      tracker: createReplyTracker({
-        threadId: threadRef.threadId,
-        startsEmpty: !isServerThread,
-        wholeMessages: () => getClientSettings().readAloudCleanupEnabled,
-      }),
-      holders: 0,
-      unsubscribe: null,
-    };
-  }
-  const current = watch;
-  current.holders++;
-  if (isServerThread && current.unsubscribe === null) {
-    current.unsubscribe = appAtomRegistry.subscribe(
-      environmentThreadDetails.stateAtom(threadRef),
-      (state) => {
-        const step = current.tracker.observe(state);
-        if (step.stop) {
-          feed.stop();
-          queue.stop();
-        }
-        if (step.speak.length > 0) readAloudController.stop();
-        feed.push(step.speak);
-      },
-      { immediate: true },
-    );
-  }
+export function watchReadAloudThread(
+  threadRef: ScopedThreadRef,
+  isServerThread: boolean,
+  ownerWindow: Window = window,
+) {
+  const untrackWindow = trackReadAloudWindow(ownerWindow);
+  const registration: WatchRegistration = {
+    id: ++nextRegistrationId,
+    threadRef,
+    key: scopedThreadKey(threadRef),
+    isServerThread,
+    ownerWindow,
+  };
+  registrations.push(registration);
+  reconcileActiveWatch();
   return () => {
-    current.holders--;
+    const index = registrations.findIndex((entry) => entry.id === registration.id);
+    if (index !== -1) registrations.splice(index, 1);
     queueMicrotask(() => {
-      if (current.holders === 0 && watch === current) release();
+      untrackWindow();
+      reconcileActiveWatch();
     });
   };
 }
@@ -244,7 +358,11 @@ export function silenceReadAloud() {
 }
 
 /** The user turned read aloud on: allow sound, then confirm there is a key to speak with. */
-export async function startReadAloud(threadEnvironmentId: EnvironmentId) {
+export async function startReadAloud(
+  threadEnvironmentId: EnvironmentId,
+  ownerWindow: Window = window,
+) {
+  claimReadAloudWindow(ownerWindow);
   player.unlock();
   appAtomRegistry.set(readAloudProblemAtom, null);
   void updateClientSettings({ readAloudEnabled: true });

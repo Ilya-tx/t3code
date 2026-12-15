@@ -5,6 +5,7 @@ import { useGT } from "gt-react";
 import { useEffect } from "react";
 
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import {
   readAloudProblemAtom,
   readAloudSpeakingAtom,
@@ -27,11 +28,16 @@ export function ReadAloudThreadWatch({
   isServerThread: boolean;
 }) {
   const enabled = useClientSettings((settings) => settings.readAloudEnabled);
+  const ownerWindow = useOwnerWindow();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes the audio player to the open thread's updates and releases it
   useEffect(() => {
     if (!enabled) return;
-    return watchReadAloudThread(scopeThreadRef(environmentId, threadId), isServerThread);
-  }, [enabled, environmentId, threadId, isServerThread]);
+    return watchReadAloudThread(
+      scopeThreadRef(environmentId, threadId),
+      isServerThread,
+      ownerWindow,
+    );
+  }, [enabled, environmentId, threadId, isServerThread, ownerWindow]);
   return null;
 }
 
@@ -45,6 +51,7 @@ export function ReadAloudToggle({
   onTurnOn?: (() => void) | undefined;
 }) {
   const gt = useGT();
+  const ownerWindow = useOwnerWindow();
   const enabled = useClientSettings((settings) => settings.readAloudEnabled);
   const problem = useAtomValue(readAloudProblemAtom);
   const speaking = useAtomValue(readAloudSpeakingAtom);
@@ -68,7 +75,7 @@ export function ReadAloudToggle({
               silenceReadAloud();
               void updateClientSettings({ readAloudEnabled: false });
             } else {
-              void startReadAloud(environmentId);
+              void startReadAloud(environmentId, ownerWindow);
               onTurnOn?.();
             }
           }}

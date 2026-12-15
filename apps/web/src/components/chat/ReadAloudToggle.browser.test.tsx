@@ -330,3 +330,60 @@ it("keeps live and manual read-aloud mutually exclusive under one playback owner
   silenceReadAloud();
   await expect.poll(() => appAtomRegistry.get(readAloudActiveAtom)).toBe(false);
 });
+
+it("follows focus across two windows and restores the main window watcher when a pop-out closes", async () => {
+  reset();
+  fake.seconds = 0.05;
+  emptyThread("main-win");
+  emptyThread("popout-win");
+
+  const iframe = document.createElement("iframe");
+  document.body.append(iframe);
+  using _iframe = { [Symbol.dispose]: () => iframe.remove() };
+  const popoutWindow = iframe.contentWindow as Window & typeof globalThis;
+
+  const envId = EnvironmentId.make("environment");
+  const { OwnerWindowContext } = await import("../../lib/ownerWindow");
+  const renderTwoWindows = (popoutOpen: boolean) => (
+    <AppAtomRegistryProvider>
+      <ReadAloudThreadWatch
+        environmentId={envId}
+        threadId={ThreadId.make("main-win")}
+        isServerThread
+      />
+      <ReadAloudToggle environmentId={envId} />
+      {popoutOpen ? (
+        <OwnerWindowContext value={popoutWindow}>
+          <ReadAloudThreadWatch
+            environmentId={envId}
+            threadId={ThreadId.make("popout-win")}
+            isServerThread
+          />
+        </OwnerWindowContext>
+      ) : null}
+    </AppAtomRegistryProvider>
+  );
+
+  await using screen = await render(renderTwoWindows(true));
+  await screen.getByRole("button", { name: LABEL }).click();
+
+  // Focusing the pop-out binds playback to its thread and ignores the main window's thread.
+  popoutWindow.dispatchEvent(new popoutWindow.Event("focus"));
+  receive("main-win", "Main while backgrounded. ", true, "main-bg");
+  receive("popout-win", "Popout speaking. ", true, "popout-1");
+  await expect.poll(() => fake.spoken).toEqual(["Popout speaking."]);
+
+  // Focusing the main window switches playback back to the main thread.
+  window.dispatchEvent(new Event("focus"));
+  receive("popout-win", "Popout while backgrounded. ", true, "popout-bg");
+  receive("main-win", "Main speaking. ", true, "main-1");
+  await expect.poll(() => fake.spoken).toEqual(["Popout speaking.", "Main speaking."]);
+
+  // Focusing the pop-out again and then closing it restores the still-mounted main window watcher.
+  popoutWindow.dispatchEvent(new popoutWindow.Event("focus"));
+  await screen.rerender(renderTwoWindows(false));
+  receive("main-win", "Main restored after popout close. ", true, "main-2");
+  await expect
+    .poll(() => fake.spoken)
+    .toEqual(["Popout speaking.", "Main speaking.", "Main restored after popout close."]);
+});
