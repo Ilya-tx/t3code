@@ -31,35 +31,92 @@ const UNDECIDED_LINE = /^(?:`{1,2}$|```|~|\$$|\$\$|\||#|<!|\[[^\]]*\]:|[-*+_=:.)
 
 const markdownParser = unified().use(remarkParse).use(remarkGfm).freeze();
 
+const HTML_CODE_CONTENT =
+  /<(?:pre|code|script|style|textarea|xmp|listing|samp|kbd)\b|<\?|<!\[CDATA\[|```|~~~/i;
+const INLINE_HTML_CODE_OPEN = /^<(pre|code|script|style|textarea|xmp|listing|samp|kbd)\b[^>]*>$/i;
+const INLINE_HTML_CODE_PAIR =
+  /<(pre|code|script|style|textarea|xmp|listing|samp|kbd)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+
 type CodeRange = { readonly start: number; readonly end: number };
 
-function codeBlockRanges(markdown: string): CodeRange[] {
+function trimmedNodeRange(markdown: string, node: RootContent): CodeRange | null {
+  const start = node.position?.start.offset;
+  let end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return null;
+  while (end > start && (markdown[end - 1] === "\n" || markdown[end - 1] === "\r")) end--;
+  return end > start ? { start, end } : null;
+}
+
+function collectInlineHtmlCodeRanges(children: ReadonlyArray<RootContent>, ranges: CodeRange[]) {
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index]!;
+    if (child.type === "html") {
+      const open = INLINE_HTML_CODE_OPEN.exec(child.value.trim());
+      if (open) {
+        const tag = open[1]!.toLowerCase();
+        const start = child.position?.start.offset;
+        let end = child.position?.end.offset;
+        const closePattern = new RegExp(`^<\\/${tag}\\s*>$`, "i");
+        for (let look = index + 1; look < children.length; look++) {
+          const next = children[look]!;
+          if (next.position?.end.offset !== undefined) end = next.position.end.offset;
+          if (next.type === "html" && closePattern.test(next.value.trim())) {
+            index = look;
+            break;
+          }
+        }
+        if (start !== undefined && end !== undefined && end > start) {
+          ranges.push({ start, end });
+        }
+        continue;
+      }
+    }
+    if ("children" in child) {
+      collectInlineHtmlCodeRanges(child.children as ReadonlyArray<RootContent>, ranges);
+    }
+  }
+}
+
+function codeBlockRanges(
+  markdown: string,
+  options: { readonly includeAllHtmlBlocks: boolean },
+): CodeRange[] {
   if (
     markdown.length === 0 ||
     (!markdown.includes("```") &&
       !markdown.includes("~~~") &&
       !markdown.includes("    ") &&
-      !markdown.includes("\t"))
+      !markdown.includes("\t") &&
+      !markdown.includes("<"))
   ) {
     return [];
   }
   const tree = markdownParser.parse(markdown);
   const ranges: CodeRange[] = [];
-  const visit = (node: Root | RootContent) => {
+  const visitBlock = (node: Root | RootContent) => {
     if (node.type === "code") {
-      const start = node.position?.start.offset;
-      let end = node.position?.end.offset;
-      if (start !== undefined && end !== undefined) {
-        while (end > start && (markdown[end - 1] === "\n" || markdown[end - 1] === "\r")) end--;
-        if (end > start) ranges.push({ start, end });
+      const range = trimmedNodeRange(markdown, node);
+      if (range) ranges.push(range);
+      return;
+    }
+    if (node.type === "html") {
+      if (options.includeAllHtmlBlocks || HTML_CODE_CONTENT.test(node.value)) {
+        const range = trimmedNodeRange(markdown, node);
+        if (range) ranges.push(range);
+      }
+      return;
+    }
+    if (node.type === "paragraph" || node.type === "heading" || node.type === "tableCell") {
+      if (options.includeAllHtmlBlocks) {
+        collectInlineHtmlCodeRanges(node.children as ReadonlyArray<RootContent>, ranges);
       }
       return;
     }
     if ("children" in node) {
-      for (const child of node.children) visit(child);
+      for (const child of node.children) visitBlock(child);
     }
   };
-  visit(tree);
+  visitBlock(tree);
   return ranges;
 }
 
@@ -96,6 +153,7 @@ function cleanProse(raw: string): string {
       .replace(/\[([^[\]]+)\]\[[^[\]]*\]/g, "$1")
       .replace(/\[![A-Za-z]+\]/g, " ")
       .replace(/<(?:[a-z][a-z\d+.-]*:[^\s<>]*|[^\s<>@]+@[^\s<>]+)>/gi, " ")
+      .replace(INLINE_HTML_CODE_PAIR, " ")
       .replace(/<\/?[A-Za-z][\w:-]*(?:\s[^<>]*)?\/?>/g, " ")
       // The punctuation after an address belongs to the sentence, so it stays.
       .replace(/(?:\b(?:https?|ftp|file):\/\/|\bwww\.)[^\s<>]*[^\s<>.,;:!?'"”’)\]*_~]/gi, " ")
@@ -319,6 +377,7 @@ export function createSpeechTextStream(): SpeechTextStream {
     codeRanges: ReadonlyArray<CodeRange>,
   ) => {
     if (overlapsCode(codeRanges, start, end)) {
+      if (inComment && line.includes("-->")) inComment = false;
       flush();
       return;
     }
@@ -427,7 +486,7 @@ export function createSpeechTextStream(): SpeechTextStream {
   return {
     push: (text) => {
       if (finished) return [];
-      const codeRanges = codeBlockRanges(text);
+      const codeRanges = codeBlockRanges(text, { includeAllHtmlBlocks: false });
       advance(text, codeRanges);
       if (lineStart < text.length) {
         readPartialLine(text.slice(lineStart), lineStart, text.length, codeRanges);
@@ -437,7 +496,7 @@ export function createSpeechTextStream(): SpeechTextStream {
     finish: (text) => {
       if (finished) return [];
       finished = true;
-      const codeRanges = codeBlockRanges(text);
+      const codeRanges = codeBlockRanges(text, { includeAllHtmlBlocks: false });
       advance(text, codeRanges);
       if (lineStart < text.length) {
         const line = text.slice(lineStart).replace(/\r$/, "");
@@ -521,7 +580,7 @@ function stripContainerPrefix(line: string): {
  * match Markdown rendering.
  */
 export function omitCodeBlocks(markdown: string): string {
-  const ranges = codeBlockRanges(markdown);
+  const ranges = codeBlockRanges(markdown, { includeAllHtmlBlocks: true });
   if (ranges.length === 0) return markdown;
   let out = "";
   let cursor = 0;
