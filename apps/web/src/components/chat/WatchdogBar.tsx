@@ -2,22 +2,20 @@ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { msg, useMessages } from "gt-react";
 import { TerminalIcon } from "lucide-react";
 
+import { useNowMinute } from "../../hooks/useNowMinute";
+
 import { ThreadNowLine } from "./ThreadNow";
 import type { ActiveWatchdog } from "./WatchdogBar.logic";
 
 /**
  * Commands an agent left running through `watchdog_run`. Each wakes the thread when it ends,
- * so the line only says what is still out there.
+ * so the line only says what is still out there. Mount it only while tasks run: it holds the
+ * minute tick, so an idle chat never re-renders for the clock.
  */
-export function WatchdogBar({
-  tasks,
-  nowMs,
-}: {
-  readonly tasks: ReadonlyArray<ActiveWatchdog>;
-  /** Minute precision is enough, and keeps the line from repainting every second. */
-  readonly nowMs: number;
-}) {
+export function WatchdogBar({ tasks }: { readonly tasks: ReadonlyArray<ActiveWatchdog> }) {
   const m = useMessages();
+  const nowMinute = useNowMinute();
+  const nowMs = Date.parse(`${nowMinute}:00Z`);
   const oldest = tasks.reduce<ActiveWatchdog | undefined>(
     (first, task) => (first === undefined || task.startedAtMs < first.startedAtMs ? task : first),
     undefined,

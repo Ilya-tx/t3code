@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   formatModelSelectionEffort,
-  readSelectedEffortValue,
+  formatSelectedEffort,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
@@ -52,7 +52,7 @@ export function useSeatThreads(): ReadonlyArray<SeatThread> {
           : shell.modelSelection.model.trim(),
         effort:
           formatModelSelectionEffort(shell.modelSelection, provider?.models) ??
-          readSelectedEffortValue(shell.modelSelection),
+          formatSelectedEffort(shell.modelSelection),
       }) ?? []
     );
   });

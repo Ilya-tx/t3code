@@ -62,19 +62,33 @@ const isSynthesisError = Schema.is(SpeechSynthesisError);
 const isTransportFailure = (cause: unknown) =>
   HttpClientError.isHttpClientError(cause) && cause.reason._tag === "TransportError";
 
+// Quoted JSON/object header values, e.g. `"authorization": "Bearer ..."` or `xi-api-key: '...'`.
+const QUOTED_AUTH_HEADER =
+  /((?:["']|\b)(?:(?:proxy-)?authorization|xi-api-key|x-api-key|set-cookie|cookie)["']?[ \t]*[:=][ \t]*["'])[^"'\r\n]*(["'])/gi;
+// Plain HTTP header or key=value lines, e.g. `Authorization: Bearer ...` or `xi-api-key: ...`.
+const RAW_AUTH_HEADER =
+  /(\b(?:(?:proxy-)?authorization|xi-api-key|x-api-key|set-cookie|cookie)[ \t]*[:=][ \t]*)(?:(?:bearer|basic|dpop|token)[ \t]+)?[^\r\n,}"']+/gi;
+// Standalone bearer tokens quoted in diagnostics without a header name.
+const RAW_BEARER_TOKEN = /(\bbearer[ \t]+)[^\s"',;}\])]+/gi;
+
 const redactSecret = (text: string, secret?: string): string => {
-  if (!secret) return text;
-  let next = text.replaceAll(secret, SECRET_REDACTED);
-  const encoded = encodeURIComponent(secret);
-  if (encoded !== secret) next = next.replaceAll(encoded, SECRET_REDACTED);
-  return next;
+  let next = text;
+  if (secret) {
+    next = next.replaceAll(secret, SECRET_REDACTED);
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) next = next.replaceAll(encoded, SECRET_REDACTED);
+  }
+  return next
+    .replace(QUOTED_AUTH_HEADER, `$1${SECRET_REDACTED}$2`)
+    .replace(RAW_AUTH_HEADER, `$1${SECRET_REDACTED}`)
+    .replace(RAW_BEARER_TOKEN, `$1${SECRET_REDACTED}`);
 };
 
 /**
- * Removes any raw speech credential (and request headers) from a failure cause before it is
- * attached to a `SpeechSynthesisError`, so neither Effect causes nor traces can record it.
+ * Removes any raw speech credential and request/authorization headers from a failure cause before
+ * it is attached to a speech error, so neither Effect causes nor traces can record it.
  */
-const scrubSynthesisCause = (
+const scrubSpeechCause = (
   cause: unknown,
   secret?: string,
   seen = new WeakSet<object>(),
@@ -86,7 +100,7 @@ const scrubSynthesisCause = (
   seen.add(cause);
   if (HttpClientError.isHttpClientError(cause)) {
     const inner =
-      "cause" in cause.reason ? scrubSynthesisCause(cause.reason.cause, secret, seen) : undefined;
+      "cause" in cause.reason ? scrubSpeechCause(cause.reason.cause, secret, seen) : undefined;
     const scrubbed = new Error(
       redactSecret(cause.message, secret),
       inner === undefined ? undefined : { cause: inner },
@@ -96,7 +110,7 @@ const scrubSynthesisCause = (
     return scrubbed;
   }
   if (cause instanceof Error) {
-    const inner = "cause" in cause ? scrubSynthesisCause(cause.cause, secret, seen) : undefined;
+    const inner = "cause" in cause ? scrubSpeechCause(cause.cause, secret, seen) : undefined;
     const scrubbed = new Error(
       redactSecret(cause.message, secret),
       inner === undefined ? undefined : { cause: inner },
@@ -124,7 +138,7 @@ const synthesisUnavailable = (
       : new SpeechSynthesisError({
           provider,
           reason: "unavailable",
-          cause: scrubSynthesisCause(cause, secret),
+          cause: scrubSpeechCause(cause, secret),
         });
 
 const readSynthesisBody = Effect.fn("CloudSpeech.readSynthesisBody")(function* (
@@ -563,7 +577,7 @@ export const layer = Layer.effect(
       ).pipe(Effect.mapError(unavailable));
       if (response.status !== 200) return yield* unavailable();
       const catalog = yield* decodeXaiSynthesisCatalog(
-        new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024)),
+        new TextDecoder().decode(yield* readSynthesisBody(response, provider, 1024 * 1024, key)),
       ).pipe(Effect.mapError(unavailable));
       return {
         models: [
@@ -972,7 +986,12 @@ export const layer = Layer.effect(
               ? elevenLabsAudioBody(audio, language, options)
               : audioBody(provider, audio, language, options),
         );
-        const unavailable = () => new CloudSpeechError({ provider, reason: "unavailable" });
+        const unavailable = (cause: unknown) =>
+          new CloudSpeechError({
+            provider,
+            reason: "unavailable",
+            cause: scrubSpeechCause(cause, key),
+          });
         // A catalog fetch or vault lookup may have outlived the credential it started with.
         const current = yield* keySource(provider);
         if (!sameSource(source, current))
@@ -981,10 +1000,12 @@ export const layer = Layer.effect(
             reason: current ? "key-changed" : "missing-key",
           });
         const response = yield* execute(request).pipe(Effect.mapError(unavailable));
+        // The error body is read after the deadline below, so it cannot cost the reason.
         if (response.status < 200 || response.status >= 300) {
           yield* forgetRejectedKey(source, response.status);
-          return yield* new CloudSpeechError({
-            provider,
+          return {
+            rejected: response,
+            scrub: (body: string) => redactSecret(body, key),
             reason:
               response.status === 429
                 ? "rate-limit"
@@ -993,7 +1014,7 @@ export const layer = Layer.effect(
                   : response.status === 404 && provider === "openrouter"
                     ? "model-unavailable"
                     : "unavailable",
-          });
+          } as const;
         }
         const { text } = yield* HttpClientResponse.schemaBodyJson(
           EnvironmentSpeechTranscriptionResult,
@@ -1011,6 +1032,23 @@ export const layer = Layer.effect(
             duration: "2 minutes",
             orElse: () => Effect.fail(new CloudSpeechError({ provider, reason: "unavailable" })),
           }),
+          Effect.filterOrElse(
+            (result) => typeof result === "string",
+            ({ rejected, reason, scrub }) =>
+              rejected.text.pipe(
+                Effect.timeout("2 seconds"),
+                Effect.orElseSucceed(() => ""),
+                Effect.flatMap((body) =>
+                  Effect.fail(
+                    new CloudSpeechError({
+                      provider,
+                      reason,
+                      cause: new Error(`HTTP ${rejected.status}: ${scrub(body).slice(0, 2000)}`),
+                    }),
+                  ),
+                ),
+              ),
+          ),
         ),
     );
     return CloudSpeech.of({ configured, models, setKey, transcribe, synthesisModels, stream });

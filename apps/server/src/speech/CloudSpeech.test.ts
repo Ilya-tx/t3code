@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import { makeLocalFileTracer } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -24,15 +25,6 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as MachineSpeechKey from "./machineSpeechKey.ts";
-
-const unusedSecretResolver = Layer.succeed(
-  SecretResolver.SecretResolver,
-  SecretResolver.SecretResolver.of({
-    read: () => Effect.die("unused secret resolver"),
-    label: () => Effect.succeed("unused"),
-    invalidate: () => Effect.void,
-  }),
-);
 
 // ElevenLabs takes its key in its own header; the others take a bearer token.
 const sentKey = (init: RequestInit | undefined) => {
@@ -332,10 +324,11 @@ const withMachineKey = (machine: { key: string | undefined }) => {
   const service = CloudSpeech.CloudSpeech.pipe(
     Effect.provide(
       CloudSpeech.layer.pipe(
+        Layer.provide(SecretResolverLayer.layer),
+        Layer.provide(NodeCrypto.layerSecureRandom),
         Layer.provide(NodeServices.layer),
         Layer.provide(FetchHttpClient.layer),
         Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-        Layer.provide(unusedSecretResolver),
         Layer.provide(
           Layer.succeed(
             MachineSpeechKey.MachineSpeechKey,
@@ -480,10 +473,11 @@ const onMacWithKeychain = (lookup: Effect.Effect<void> = Effect.void) => {
     lookup.pipe(Effect.andThen(Effect.sync(keychain))),
   );
   const layer = CloudSpeech.layer.pipe(
+    Layer.provide(SecretResolverLayer.layer),
+    Layer.provide(NodeCrypto.layerSecureRandom),
     Layer.provide(NodeServices.layer),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
-    Layer.provide(unusedSecretResolver),
     Layer.provide(
       MachineSpeechKey.layer.pipe(
         Layer.provide(
@@ -668,4 +662,245 @@ it.effect("P1-5 body errors keep the credential out of the cause and serialized 
       traceLeaks: records.some((line) => line.includes(MACHINE_KEY)),
     }).toEqual({ causeLeaks: false, traceLeaks: false });
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps what the provider said on a failed transcription, for the server trace", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>();
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(SecretResolverLayer.layer),
+          Layer.provide(NodeCrypto.layerSecureRandom),
+          Layer.provide(NodeServices.layer),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+        ),
+      ),
+    );
+    yield* service.setKey("openai", Redacted.make("openai-key"));
+    const failure = Effect.flip(
+      service
+        .transcribe("openai", new Uint8Array(new Float32Array([0, 0.5]).buffer), {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "en",
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    );
+    upstream.mockRejectedValueOnce(new TypeError("fetch failed"));
+    expect((yield* failure).cause).toBeDefined();
+    upstream.mockResolvedValueOnce(new Response("upstream overloaded", { status: 500 }));
+    expect((yield* failure).cause).toBeDefined();
+    upstream.mockResolvedValueOnce(Response.json({ transcript: "hello" }));
+    expect((yield* failure).cause).toBeDefined();
+  }),
+);
+
+it.effect("keeps the status-specific reason when the provider's error body stalls", () =>
+  Effect.gen(function* () {
+    let bodyRead!: () => void;
+    const reading = new Promise<void>((resolve) => (bodyRead = resolve));
+    let sent!: () => void;
+    const sending = new Promise<void>((resolve) => (sent = resolve));
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const upstream = vi.fn<typeof fetch>(async () => {
+      sent();
+      await answered;
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => controller.enqueue(new TextEncoder().encode('{"error":')),
+        pull: () => bodyRead(),
+      });
+      return new Response(body, { status: 429 });
+    });
+    const service = yield* CloudSpeech.CloudSpeech.pipe(
+      Effect.provide(
+        CloudSpeech.layer.pipe(
+          Layer.provide(SecretResolverLayer.layer),
+          Layer.provide(NodeCrypto.layerSecureRandom),
+          Layer.provide(NodeServices.layer),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+        ),
+      ),
+    );
+    yield* service.setKey("openai", Redacted.make("openai-key"));
+    const fiber = yield* service
+      .transcribe("openai", new Uint8Array(new Float32Array([0, 0.5]).buffer), {
+        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        speechLanguage: "en",
+      })
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream), Effect.flip, Effect.forkChild);
+    // Headers arrive just before the transcription deadline, then the body stalls.
+    yield* Effect.promise(() => sending);
+    yield* TestClock.adjust("119 seconds");
+    answer();
+    yield* Effect.promise(() => reading);
+    yield* TestClock.adjust("2 minutes");
+    const error = yield* Fiber.join(fiber);
+    expect(error).toMatchObject({ _tag: "CloudSpeechError", reason: "rate-limit" });
+    expect(error.cause).toBeDefined();
+  }),
+);
+
+it.effect(
+  "keeps credentials and raw authorization headers out of transcribe causes and traces",
+  () =>
+    Effect.gen(function* () {
+      const savedKey = "sk_fake_saved_0123456789/+=secret";
+      const encodedSavedKey = encodeURIComponent(savedKey);
+      const records: string[] = [];
+      const tracer = yield* makeLocalFileTracer({
+        filePath: "unused",
+        maxBytes: 64 * 1024,
+        maxFiles: 1,
+        batchWindowMs: 1000,
+        sink: {
+          filePath: "unused",
+          push: (record) => records.push(JSON.stringify(record)),
+          flush: Effect.void,
+          flushSync: () => {},
+          close: () => Effect.void,
+        },
+      });
+      const pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer);
+      const upstream = vi.fn<typeof fetch>();
+      const service = yield* CloudSpeech.CloudSpeech.pipe(
+        Effect.provide(
+          CloudSpeech.layer.pipe(
+            Layer.provide(SecretResolverLayer.layer),
+            Layer.provide(NodeCrypto.layerSecureRandom),
+            Layer.provide(NodeServices.layer),
+            Layer.provide(FetchHttpClient.layer),
+            Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+          ),
+        ),
+      );
+      yield* service.setKey("openai", Redacted.make(savedKey));
+      const runOpenAi = () =>
+        service
+          .transcribe("openai", pcm, {
+            ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+            speechLanguage: "en",
+          })
+          .pipe(
+            Effect.provideService(FetchHttpClient.Fetch, upstream),
+            Effect.provideService(Tracer.Tracer, tracer),
+            Effect.sandbox,
+            Effect.flip,
+          );
+
+      const assertNoLeak = (cause: Cause.Cause<unknown>, patterns: ReadonlyArray<string>) => {
+        const rendered = `${Cause.pretty(cause)}\n${Inspectable.toStringUnknown(cause)}\n${NodeUtil.inspect(cause, { depth: null, customInspect: false })}\n${records.join("\n")}`;
+        for (const pattern of patterns) {
+          expect(rendered).not.toContain(pattern);
+        }
+      };
+
+      // 1. Plain transport error still carries the HttpClientRequest with Authorization header.
+      upstream.mockRejectedValueOnce(new TypeError("fetch failed"));
+      const plainTransport = yield* runOpenAi();
+      const plainError = Cause.squash(plainTransport) as { reason?: string; cause?: unknown };
+      expect(plainError).toMatchObject({ _tag: "CloudSpeechError", reason: "unavailable" });
+      expect(plainError.cause).toBeDefined();
+      assertNoLeak(plainTransport, [savedKey, encodedSavedKey, "sk_fake_saved"]);
+
+      // 2. Transport error quoting the key, URL-encoded key, and raw Authorization header.
+      upstream.mockRejectedValueOnce(
+        new TypeError(
+          `connect failed: Authorization: Bearer ${savedKey} ${encodedSavedKey} Bearer raw_transport_tok`,
+        ),
+      );
+      const quotingTransport = yield* runOpenAi();
+      expect((Cause.squash(quotingTransport) as { cause?: unknown }).cause).toBeDefined();
+      assertNoLeak(quotingTransport, [
+        savedKey,
+        encodedSavedKey,
+        "sk_fake_saved",
+        "raw_transport_tok",
+      ]);
+
+      // 3. Non-2xx body with key straddling the 2000-char boundary and raw authorization header.
+      const prefix = "upstream overloaded ";
+      const boundaryPadding = "x".repeat(1995 - prefix.length);
+      upstream.mockResolvedValueOnce(
+        new Response(`${prefix}${boundaryPadding}${savedKey} Authorization: Bearer raw_body_tok`, {
+          status: 500,
+        }),
+      );
+      const boundaryReject = yield* runOpenAi();
+      const boundaryError = Cause.squash(boundaryReject) as { reason?: string; cause?: unknown };
+      expect(boundaryError).toMatchObject({ _tag: "CloudSpeechError", reason: "unavailable" });
+      expect(boundaryError.cause).toBeInstanceOf(Error);
+      expect((boundaryError.cause as Error).message).toContain("HTTP 500: upstream overloaded");
+      assertNoLeak(boundaryReject, [savedKey, "sk_fake", "raw_body_tok"]);
+
+      // 4. Non-2xx JSON body echoing raw authorization and xi-api-key headers.
+      upstream.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: "unauthorized",
+            headers: {
+              authorization: "Bearer echoed_bearer_secret",
+              "xi-api-key": "echoed_xi_secret",
+            },
+          }),
+          { status: 401 },
+        ),
+      );
+      const headerReject = yield* runOpenAi();
+      const headerError = Cause.squash(headerReject) as { reason?: string; cause?: unknown };
+      expect(headerError).toMatchObject({ _tag: "CloudSpeechError", reason: "rejected-key" });
+      expect((headerError.cause as Error).message).toContain("HTTP 401:");
+      assertNoLeak(headerReject, ["echoed_bearer_secret", "echoed_xi_secret"]);
+
+      // 5. 200 response failing schema decode while echoing credential and auth header.
+      upstream.mockResolvedValueOnce(
+        Response.json({
+          error: `bad ${savedKey}`,
+          authorization: "Bearer echoed_schema_secret",
+        }),
+      );
+      const decodeFail = yield* runOpenAi();
+      expect((Cause.squash(decodeFail) as { cause?: unknown }).cause).toBeDefined();
+      assertNoLeak(decodeFail, [savedKey, "sk_fake", "echoed_schema_secret"]);
+
+      // 6. ElevenLabs machine key rejection evicts cached key and leaks neither key nor key source.
+      const fake = onMacWithKeychain();
+      const elevenUpstream = vi.fn<typeof fetch>(
+        async () =>
+          new Response(`denied xi-api-key: ${MACHINE_KEY} Authorization: Bearer eleven_raw_tok`, {
+            status: 401,
+          }),
+      );
+      const elevenService = yield* fake.service;
+      const runEleven = () =>
+        elevenService
+          .transcribe("elevenlabs", pcm, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)
+          .pipe(
+            Effect.provideService(FetchHttpClient.Fetch, elevenUpstream),
+            Effect.provideService(Tracer.Tracer, tracer),
+            Effect.sandbox,
+            Effect.flip,
+          );
+      const elevenReject = yield* runEleven();
+      const elevenError = Cause.squash(elevenReject) as { reason?: string; cause?: unknown };
+      expect(elevenError).toMatchObject({
+        _tag: "CloudSpeechError",
+        provider: "elevenlabs",
+        reason: "rejected-key",
+      });
+      expect((elevenError.cause as Error).message).toContain("HTTP 401:");
+      assertNoLeak(elevenReject, [
+        MACHINE_KEY,
+        "sk_fake",
+        "eleven_raw_tok",
+        "keychain",
+        "ELEVENLABS_API_KEY",
+        "machine",
+      ]);
+      yield* runEleven();
+      expect(fake.keychain).toHaveBeenCalledTimes(2);
+      expect(records.some((line) => JSON.parse(line).name === "CloudSpeech.transcribe")).toBe(true);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

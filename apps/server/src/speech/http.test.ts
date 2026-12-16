@@ -34,6 +34,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as NetAddress from "effect/net/NetAddress";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as SpeechService from "./SpeechService.ts";
@@ -42,7 +43,12 @@ import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { speechHttpApiLayer } from "./http.ts";
 import * as MathSpeech from "./MathSpeech.ts";
 import * as OpenRouterSignIn from "./OpenRouterSignIn.ts";
@@ -135,22 +141,34 @@ const makeSpeechService = (overrides: Partial<SpeechService.SpeechService["Servi
     }),
   );
 
-const makeTextGeneration = (overrides: Partial<TextGeneration.TextGeneration["Service"]> = {}) =>
-  Layer.succeed(
-    TextGeneration.TextGeneration,
-    TextGeneration.TextGeneration.of({
-      generateCommitMessage: () => Effect.die("not used"),
-      generatePrContent: () => Effect.die("not used"),
-      generateBranchName: () => Effect.die("not used"),
-      generateThreadTitle: () => Effect.die("not used"),
-      generateReviewGuide: () => Effect.die("not used"),
-      generateTranscriptionPostProcessing: () => Effect.die("not used"),
-      ...overrides,
-    }),
-  );
-
 const serverConfigLayer = ServerConfig.layerTest(process.cwd(), { prefix: "t3-speech-http-" });
 const serverSettingsLayer = ServerSettings.ServerSettingsService.layerTest();
+const nodeLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+const sourceControlRegistryLayer = Layer.effect(
+  SourceControlProviderRegistry.SourceControlProviderRegistry,
+  SourceControlProviderRegistry.makeWithProviders([]),
+).pipe(
+  Layer.provide(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
+  Layer.provide(TestSourceControlHost.layer()),
+  Layer.provide(serverSettingsLayer),
+  Layer.provide(serverConfigLayer),
+  Layer.provide(nodeLayer),
+);
+const textGenerationLayer = TextGeneration.layer.pipe(
+  Layer.provide(ProviderInstanceRegistry.layerEmpty),
+  Layer.provide(sourceControlRegistryLayer),
+  Layer.provide(ProviderInstallationGate.layer),
+  Layer.provide(FetchHttpClient.layer),
+  Layer.provide(serverSettingsLayer),
+  Layer.provide(nodeLayer),
+);
+const overrideTextGeneration = (overrides: Partial<TextGeneration.TextGeneration["Service"]>) =>
+  Layer.effect(
+    TextGeneration.TextGeneration,
+    Effect.map(TextGeneration.TextGeneration, (service) =>
+      TextGeneration.TextGeneration.of({ ...service, ...overrides }),
+    ),
+  ).pipe(Layer.provide(textGenerationLayer));
 const baseDependencies = Layer.mergeAll(
   ProviderRegistry.layerEmpty,
   serverSettingsLayer,
@@ -159,9 +177,9 @@ const baseDependencies = Layer.mergeAll(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(serverSettingsLayer),
     Layer.provide(serverConfigLayer),
-    Layer.provide(NodeCrypto.layer),
-    Layer.provide(NodeServices.layer),
+    Layer.provide(nodeLayer),
   ),
+  textGenerationLayer,
 );
 
 const makeVoiceRoutes = (options: {
@@ -186,7 +204,9 @@ const makeVoiceRoutes = (options: {
     Layer.provide(makeLocalSpeechSynthesis(options.local)),
     Layer.provide(makeSpeechSynthesisStreams(options.streams)),
     Layer.provide(makeSpeechService(options.speech)),
-    Layer.provide(makeTextGeneration(options.textGeneration)),
+    Layer.provide(
+      options.textGeneration ? overrideTextGeneration(options.textGeneration) : textGenerationLayer,
+    ),
     Layer.provide(options.auth),
     Layer.provide(baseDependencies),
   );
@@ -618,9 +638,7 @@ effectIt.effect("prepares speakable read-aloud text, falling back when cleanup f
       { disableLogger: true },
     );
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
-    const context = yield* Layer.build(
-      Layer.mergeAll(makeTextGeneration(textGeneration), baseDependencies, NodeServices.layer),
-    );
+    const context = yield* Layer.build(NodeServices.layer);
     const prepare = (text: string) =>
       Effect.promise(() =>
         handler(

@@ -15,8 +15,10 @@ import {
 } from "../connection/model.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import {
+  downloadSpeechSynthesisModel,
   finishOpenRouterSignIn,
   installEnvironmentSpeechModel,
+  isSpeechModelBusyError,
   prepareReadAloud,
   startSpeechSynthesis,
   transcribeEnvironmentPcm,
@@ -171,6 +173,36 @@ describe("prepareReadAloud", () => {
           },
         },
       ]);
+    }),
+  );
+});
+
+describe("isSpeechModelBusyError", () => {
+  it.effect.each([
+    { reason: "speech_busy", busy: true },
+    { reason: "invalid_command", busy: false },
+  ])("is $busy when a model download is refused with $reason", ({ reason, busy }) =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        downloadSpeechSynthesisModel(SPEECH_PREPARED, "kokoro").pipe(
+          Effect.provide(
+            RpcHttp.layerRemoteHttpClient(() =>
+              Promise.resolve(
+                Response.json(
+                  {
+                    _tag: "EnvironmentRequestInvalidError",
+                    code: "invalid_request",
+                    reason,
+                    traceId: "trace-1",
+                  },
+                  { status: 400 },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(isSpeechModelBusyError(error)).toBe(busy);
     }),
   );
 });

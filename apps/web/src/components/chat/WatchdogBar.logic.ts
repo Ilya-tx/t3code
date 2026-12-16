@@ -43,21 +43,25 @@ const labelOf = (input: unknown) => {
 // The server names a wake's message after its task, so a queued wake shows the command ended.
 const WAKE_MESSAGE = /^message:(watchdog:\S+)$/;
 
+export interface ListedWatchdog extends ActiveWatchdog {
+  /** After this a row is stale: its timeout plus grace has passed without a wake. */
+  readonly expiresAtMs: number;
+}
+
 /**
- * Watchdog commands this thread backgrounded that have not woken it yet. A wake's notice
- * starts with the task id, a wake still queued behind the active turn is a run whose message
- * is named after it, and a cancel's result names it.
+ * Watchdog commands this thread backgrounded that have not woken it yet, before any timeout
+ * check. A wake's notice starts with the task id, a wake still queued behind the active turn
+ * is a run whose message is named after it, and a cancel's result names it.
  */
-export function deriveActiveWatchdogs(
+export function listWatchdogs(
   turnItems: ReadonlyArray<ThreadStructureTurnItem>,
-  nowMs: number,
   runs: ReadonlyArray<{ readonly userMessageId: string }> = [],
   options?: DeriveActiveWatchdogsOptions,
-): ReadonlyArray<ActiveWatchdog> {
+): ReadonlyArray<ListedWatchdog> {
   if (options?.departing === true) return [];
   const stoppedAtMs =
     options?.lastStoppedAt != null ? DateTime.toEpochMillis(options.lastStoppedAt) : null;
-  const started = new Map<string, ActiveWatchdog & { readonly expiresAtMs: number }>();
+  const started = new Map<string, ListedWatchdog>();
   const ended = new Set<string>();
   const notices: Array<string> = [];
   for (const item of turnItems) {
@@ -96,12 +100,26 @@ export function deriveActiveWatchdogs(
     const taskId = /^Watchdog (watchdog:\S+) /.exec(notice)?.[1];
     if (taskId !== undefined) ended.add(taskId);
   }
-  return [...started.values()]
-    .filter(
-      (task) =>
-        !ended.has(task.taskId) &&
-        (stoppedAtMs === null || task.startedAtMs > stoppedAtMs) &&
-        task.expiresAtMs > nowMs,
-    )
+  return [...started.values()].filter(
+    (task) => !ended.has(task.taskId) && (stoppedAtMs === null || task.startedAtMs > stoppedAtMs),
+  );
+}
+
+/** Listed watchdogs still inside their timeout at `nowMs`. */
+export function activeWatchdogsAt(
+  listed: ReadonlyArray<ListedWatchdog>,
+  nowMs: number,
+): ReadonlyArray<ActiveWatchdog> {
+  return listed
+    .filter((task) => task.expiresAtMs > nowMs)
     .map(({ taskId, label, startedAtMs }) => ({ taskId, label, startedAtMs }));
+}
+
+export function deriveActiveWatchdogs(
+  turnItems: ReadonlyArray<ThreadStructureTurnItem>,
+  nowMs: number,
+  runs: ReadonlyArray<{ readonly userMessageId: string }> = [],
+  options?: DeriveActiveWatchdogsOptions,
+): ReadonlyArray<ActiveWatchdog> {
+  return activeWatchdogsAt(listWatchdogs(turnItems, runs, options), nowMs);
 }
