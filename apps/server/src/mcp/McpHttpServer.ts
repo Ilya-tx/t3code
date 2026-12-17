@@ -21,6 +21,7 @@ import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
+  AccountHandleId,
   AuthSessionId,
   DeviceToolError,
   managedCapabilityDenial,
@@ -30,6 +31,7 @@ import {
   type RunId,
   RuntimeMode,
   OrchestrationV2LinkedSender,
+  type StaleAccountFencedError,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -104,6 +106,7 @@ import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
+import * as FailoverFenceGuard from "../phase2/failover/fenceGuard.ts";
 import * as Phase2McpToolkits from "../phase2/Phase2McpToolkits.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
@@ -327,6 +330,18 @@ const withLinkLabel = (
     : { ...invocation, client: { ...invocation.client, label } };
 };
 
+const staleAccountFencedResponse = (error: StaleAccountFencedError) =>
+  HttpServerResponse.jsonUnsafe(
+    {
+      error: "stale_account_fenced",
+      boundary: error.boundary,
+      threadId: error.threadId,
+      activeEpoch: error.activeEpoch,
+      message: error.message,
+    },
+    { status: 409, headers: { "cache-control": "no-store" } },
+  );
+
 // Unanswered by then, the request goes on with forge tools listed, as when the lookup fails.
 const FORGE_LOOKUP_WAIT = Duration.seconds(1);
 
@@ -356,6 +371,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const layerFenceGuard = yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard);
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -468,6 +484,28 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    if (admitted.thread !== undefined) {
+      const fenceGuard = Option.orElse(
+        yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard),
+        () => layerFenceGuard,
+      );
+      if (Option.isSome(fenceGuard)) {
+        const fenced = yield* fenceGuard.value
+          .verifyLiveBoundary({
+            threadId: admitted.thread.threadId,
+            boundary: "mcp_mutation",
+            runtimeBoundary: "mcp_request",
+            handleId: AccountHandleId.make(admitted.thread.providerInstanceId),
+          })
+          .pipe(
+            Effect.as(undefined),
+            Effect.catchTags({
+              StaleAccountFencedError: (error) => Effect.succeed(error),
+            }),
+          );
+        if (fenced !== undefined) return staleAccountFencedResponse(fenced);
+      }
+    }
     if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
@@ -1452,6 +1490,63 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, tracingServer));
 });
 
+/** Blocks thread-scoped MCP tool execution when the thread's failover account epoch is revoked or stale. */
+const withFenceGuard = Effect.fn("McpHttpServer.withFenceGuard")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const layerFenceGuard = yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard);
+  const fencedServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      return server.addTool({
+        ...options,
+        handle: Effect.fnUntraced(function* (payload) {
+          const invocation = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+          const thread = Option.getOrUndefined(invocation)?.thread;
+          const fenceGuard = Option.orElse(
+            yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard),
+            () => layerFenceGuard,
+          );
+          if (thread !== undefined && Option.isSome(fenceGuard)) {
+            const fenced = yield* fenceGuard.value
+              .verifyLiveBoundary({
+                threadId: thread.threadId,
+                boundary: "tool_write_bridge",
+                runtimeBoundary: "tool_execution",
+                handleId: AccountHandleId.make(thread.providerInstanceId),
+              })
+              .pipe(
+                Effect.as(undefined),
+                Effect.catchTags({
+                  StaleAccountFencedError: (error) => Effect.succeed(error),
+                }),
+              );
+            if (fenced !== undefined) {
+              return new McpSchema.CallToolResult({
+                isError: true,
+                structuredContent: {
+                  error: {
+                    _tag: fenced._tag,
+                    code: "stale_account_fenced",
+                    boundary: fenced.boundary,
+                    threadId: fenced.threadId,
+                    activeEpoch: fenced.activeEpoch,
+                    message: fenced.message,
+                  },
+                },
+                content: [{ type: "text", text: `stale_account_fenced: ${fenced.message}` }],
+              });
+            }
+          }
+          return yield* options.handle(payload);
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, fencedServer));
+});
+
 /** Holds the guard's MCP rules for every provider, including one whose own hook missed the call. */
 const withGuard = Effect.fn("McpHttpServer.withGuard")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
@@ -1574,12 +1669,14 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   Layer.effectDiscard(
     withToolAnalytics(
       withToolResultCapture(
-        withGuard(
-          withToolSpans(
-            withClientInput(
-              withAdvertisedSchemas(
-                toolkit,
-                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+        withFenceGuard(
+          withGuard(
+            withToolSpans(
+              withClientInput(
+                withAdvertisedSchemas(
+                  toolkit,
+                  McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+                ),
               ),
             ),
           ),
@@ -1612,7 +1709,7 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX> & RequirePresentation<Tools>,
 ) =>
   Layer.effectDiscard(
-    withToolAnalytics(withToolResultCapture(withGuard(withToolSpans(register)))),
+    withToolAnalytics(withToolResultCapture(withFenceGuard(withGuard(withToolSpans(register))))),
   ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)));
 
 export const layerHtmlToolkit = Layer.mergeAll(
@@ -2017,7 +2114,7 @@ const layerDeferredListing = McpServer.visibility(
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
   servedToolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
-  Layer.effectDiscard(registerToolCall()),
+  Layer.effectDiscard(withFenceGuard(registerToolCall())),
   layerDeferredListing,
 ).pipe(Layer.provide(layerToolExposure));
 

@@ -3,8 +3,6 @@ import {
   AccountHandleId,
   type AccountCooldown,
   type AccountFailoverError,
-  type AdapterFenceBoundary,
-  type AdapterFenceToken,
   type FailoverBetweenTurnsInput,
   type FailoverBetweenTurnsResult,
   type FailoverStatus,
@@ -19,27 +17,39 @@ import {
   type SwitchHumanAccountResult,
   type ThreadId,
 } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
+import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as McpSessionRegistry from "../../mcp/McpSessionRegistry.ts";
+import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import { AdapterFenceGuard, layerAdapterFenceGuard } from "./fenceGuard.ts";
 import { makeHostAccountMutationQueue } from "./HostAccountMutationQueue.ts";
 import * as FailoverTestHooks from "./testHooks.ts";
 
-export class AdapterFenceGuard extends Context.Service<
-  AdapterFenceGuard,
-  {
-    readonly assertActive: (
-      token: AdapterFenceToken,
-      boundary: AdapterFenceBoundary,
-    ) => Effect.Effect<void, StaleAccountFencedError>;
-    readonly activeEpoch: (threadId: ThreadId) => Effect.Effect<AccountEpoch>;
-  }
->()("t3/phase2/failover/service/AdapterFenceGuard") {}
+export { AdapterFenceGuard, layerAdapterFenceGuard };
+
+type SessionStopper = (threadId: ThreadId) => Effect.Effect<void>;
+
+export interface ThreadAccountBinding {
+  readonly threadId: ThreadId;
+  readonly providerDriver: ProviderDriverKind;
+  readonly activeHandleId: AccountHandleId | null;
+  readonly accountEpoch: AccountEpoch;
+  readonly humanFloorEpoch: AccountEpoch;
+  readonly activeRunId: RunId | null;
+  readonly nextReadyHandleId: AccountHandleId | null;
+  readonly hasSecondaryReady: boolean;
+  readonly poolHandleIds: ReadonlyArray<AccountHandleId>;
+}
 
 export class AccountFailoverService extends Context.Service<
   AccountFailoverService,
@@ -47,8 +57,16 @@ export class AccountFailoverService extends Context.Service<
     readonly getStatus: (
       input: FailoverStatusInput,
     ) => Effect.Effect<FailoverStatus, AccountFailoverError>;
+    readonly getThreadBinding: (
+      threadId: ThreadId,
+      options?: {
+        readonly allowedHandleIds?: ReadonlyArray<AccountHandleId>;
+      },
+    ) => Effect.Effect<ThreadAccountBinding | undefined>;
     readonly failoverBetweenTurns: (
-      input: FailoverBetweenTurnsInput,
+      input: FailoverBetweenTurnsInput & {
+        readonly allowedHandleIds?: ReadonlyArray<AccountHandleId>;
+      },
     ) => Effect.Effect<FailoverBetweenTurnsResult, AccountFailoverError>;
     readonly switchHumanAccount: (
       input: SwitchHumanAccountInput,
@@ -56,6 +74,9 @@ export class AccountFailoverService extends Context.Service<
     readonly recordCooldown: (
       input: RecordAccountCooldownInput,
     ) => Effect.Effect<AccountCooldown, AccountFailoverError>;
+    readonly registerSessionStopper: (
+      stopper: SessionStopper,
+    ) => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("t3/phase2/failover/service/AccountFailoverService") {}
 
@@ -193,12 +214,22 @@ const selectCandidate = (input: {
   return null;
 };
 
+const filterAllowedHandles = (
+  pool: ReadonlyArray<AccountHandleId>,
+  allowedHandleIds: ReadonlyArray<AccountHandleId> | undefined,
+): ReadonlyArray<AccountHandleId> => {
+  if (allowedHandleIds === undefined) return pool;
+  const allowed = new Set(allowedHandleIds);
+  return pool.filter((handleId) => allowed.has(handleId));
+};
+
 const earliestNextResetAt = (
   pool: ReadonlyArray<AccountHandleId>,
   cooldownRows: ReadonlyArray<CooldownRow>,
   failedHandleId: AccountHandleId,
   failedResetsAt: string | null,
   nowMs: number,
+  enforcePoolMembership = false,
 ): string | null => {
   const poolSet = new Set(pool);
   let earliest: { readonly iso: string; readonly ms: number } | undefined;
@@ -214,66 +245,20 @@ const earliestNextResetAt = (
   for (const row of cooldownRows) {
     const handleId = AccountHandleId.make(row.handle_id);
     if (handleId === failedHandleId) continue;
-    if (poolSet.size === 0 || poolSet.has(handleId)) {
+    if ((!enforcePoolMembership && poolSet.size === 0) || poolSet.has(handleId)) {
       consider(row.resets_at);
     }
   }
-  if (poolSet.size === 0 || poolSet.has(failedHandleId)) {
+  if ((!enforcePoolMembership && poolSet.size === 0) || poolSet.has(failedHandleId)) {
     consider(failedResetsAt);
   }
 
   return earliest?.iso ?? null;
 };
 
-const makeAdapterFenceGuard = Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient;
-
-  const assertActive = Effect.fn("Phase2Failover.assertFence")(function* (
-    token: AdapterFenceToken,
-    boundary: AdapterFenceBoundary,
-  ) {
-    const row = yield* readEpochRow(sql, token.threadId);
-    const activeEpochValue = AccountEpoch.make(row?.account_epoch ?? 0);
-    const isMatch =
-      row !== undefined &&
-      row.active_handle_id !== null &&
-      row.account_epoch === token.accountEpoch &&
-      (row.active_run_id === null || row.active_run_id === token.runId);
-    if (isMatch) {
-      return;
-    }
-
-    const handleId =
-      row?.active_handle_id !== null && row?.active_handle_id !== undefined
-        ? AccountHandleId.make(row.active_handle_id)
-        : undefined;
-
-    yield* Effect.logWarning("stale_account_fenced", {
-      threadId: token.threadId,
-      runId: token.runId,
-      tokenEpoch: token.accountEpoch,
-      activeEpoch: activeEpochValue,
-      boundary,
-      ...(handleId === undefined ? {} : { handleId }),
-    });
-
-    return yield* new StaleAccountFencedError({
-      threadId: token.threadId,
-      runId: token.runId,
-      tokenEpoch: token.accountEpoch,
-      activeEpoch: activeEpochValue,
-      boundary,
-      ...(handleId === undefined ? {} : { handleId }),
-    });
-  });
-
-  const activeEpoch = Effect.fn("Phase2Failover.activeEpoch")(function* (threadId: ThreadId) {
-    const row = yield* readEpochRow(sql, threadId);
-    return AccountEpoch.make(row?.account_epoch ?? 0);
-  });
-
-  return AdapterFenceGuard.of({ assertActive, activeEpoch });
-});
+const explicitAgentScope = Effect.map(Effect.context<never>(), (ctx) =>
+  Context.getOrUndefined(ctx, AgentScope),
+);
 
 const makeAccountFailover = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -283,8 +268,34 @@ const makeAccountFailover = Effect.gen(function* () {
   const providerInstances = yield* Effect.serviceOption(
     ProviderInstanceRegistry.ProviderInstanceRegistry,
   );
+  const layerMcpSessionRegistry = yield* Effect.serviceOption(
+    McpSessionRegistry.McpSessionRegistry,
+  );
+  const layerProviderSessions = yield* Effect.serviceOption(
+    ProviderSessionManager.ProviderSessionManagerV2,
+  );
+  const layerAgentScope = yield* explicitAgentScope;
+  const sessionStoppers = yield* Ref.make<ReadonlySet<SessionStopper>>(new Set());
   const queue = makeHostAccountMutationQueue();
   const chainByThread = new Map<ThreadId, ChainState>();
+
+  const registerSessionStopper = Effect.fn("Phase2Failover.registerSessionStopper")(function* (
+    stopper: SessionStopper,
+  ) {
+    yield* Effect.acquireRelease(
+      Ref.update(sessionStoppers, (current) => {
+        const next = new Set(current);
+        next.add(stopper);
+        return next;
+      }),
+      () =>
+        Ref.update(sessionStoppers, (current) => {
+          const next = new Set(current);
+          next.delete(stopper);
+          return next;
+        }),
+    );
+  });
 
   const resolvePool = Effect.fn("Phase2Failover.resolvePool")(function* (
     providerDriver: ProviderDriverKind,
@@ -301,12 +312,29 @@ const makeAccountFailover = Effect.gen(function* () {
     return [] as ReadonlyArray<AccountHandleId>;
   });
 
+  const runDrainStep = (
+    warningEvent: string,
+    token: { readonly threadId: ThreadId; readonly accountEpoch: AccountEpoch },
+    step: Effect.Effect<unknown>,
+  ): Effect.Effect<void> =>
+    step.pipe(
+      Effect.asVoid,
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        (cause) =>
+          Effect.logWarning(warningEvent, {
+            threadId: token.threadId,
+            accountEpoch: token.accountEpoch,
+            cause,
+          }),
+      ),
+    );
+
   const revokeAndDrainEpoch = Effect.fn("Phase2Failover.revokeAndDrainEpoch")(function* (token: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly accountEpoch: AccountEpoch;
   }) {
-    if (hooks?.onEpochDrain === undefined) return;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     yield* sql
       .withTransaction(
@@ -318,7 +346,55 @@ const makeAccountFailover = Effect.gen(function* () {
         `,
       )
       .pipe(Effect.orDie);
-    yield* hooks.onEpochDrain(token);
+
+    const mcpRegistry = Option.orElse(
+      yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry),
+      () => layerMcpSessionRegistry,
+    );
+    if (Option.isSome(mcpRegistry)) {
+      yield* runDrainStep(
+        "phase2.failover.revoke-mcp-session-failed",
+        token,
+        Effect.suspend(() => mcpRegistry.value.revokeThread(token.threadId)),
+      );
+    }
+
+    const registeredStoppers = yield* Ref.get(sessionStoppers);
+    if (registeredStoppers.size > 0) {
+      for (const stopper of registeredStoppers) {
+        yield* runDrainStep(
+          "phase2.failover.stop-provider-session-failed",
+          token,
+          Effect.suspend(() => stopper(token.threadId)),
+        );
+      }
+    } else {
+      const providerSessions = Option.orElse(
+        yield* Effect.serviceOption(ProviderSessionManager.ProviderSessionManagerV2),
+        () => layerProviderSessions,
+      );
+      if (Option.isSome(providerSessions) && providerSessions.value.stopSession !== undefined) {
+        const stopSession = providerSessions.value.stopSession;
+        yield* runDrainStep(
+          "phase2.failover.stop-provider-session-failed",
+          token,
+          Effect.suspend(() => stopSession(token.threadId).pipe(Effect.orDie)),
+        );
+      }
+    }
+
+    const agentScope = (yield* explicitAgentScope) ?? layerAgentScope;
+    if (agentScope !== undefined) {
+      yield* runDrainStep(
+        "phase2.failover.agent-scope-kill-failed",
+        token,
+        Effect.suspend(() => agentScope.kill(token.threadId)),
+      );
+    }
+
+    if (hooks?.onEpochDrain !== undefined) {
+      yield* hooks.onEpochDrain(token);
+    }
   });
 
   const upsertEpochRow = (input: {
@@ -549,7 +625,9 @@ const makeAccountFailover = Effect.gen(function* () {
   });
 
   const failoverBetweenTurns = Effect.fn("Phase2Failover.failoverBetweenTurns")(function* (
-    input: FailoverBetweenTurnsInput,
+    input: FailoverBetweenTurnsInput & {
+      readonly allowedHandleIds?: ReadonlyArray<AccountHandleId>;
+    },
   ) {
     yield* queue.withThreadLock(
       input.threadId,
@@ -557,7 +635,10 @@ const makeAccountFailover = Effect.gen(function* () {
         const row = yield* readEpochRow(sql, input.threadId);
         const { currentEpoch } = yield* validateFailoverEpoch(row, input);
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const pool = yield* resolvePool(input.providerDriver);
+        const pool = filterAllowedHandles(
+          yield* resolvePool(input.providerDriver),
+          input.allowedHandleIds,
+        );
         const cooldownRows = yield* readCooldownsByDriver(sql, input.providerDriver);
         const isPausedExhausted =
           row !== undefined && row.active_handle_id === null && currentEpoch > 0;
@@ -587,25 +668,10 @@ const makeAccountFailover = Effect.gen(function* () {
         const row = yield* readEpochRow(sql, input.threadId);
         const { currentEpoch, humanFloorEpoch } = yield* validateFailoverEpoch(row, input);
 
-        const now = yield* DateTime.now;
-        const nowMs = DateTime.toEpochMillis(now);
-        const updatedAt = DateTime.formatIso(now);
-        const pool = yield* resolvePool(input.providerDriver);
-        const cooldownRows = yield* readCooldownsByDriver(sql, input.providerDriver);
+        const rawPool = yield* resolvePool(input.providerDriver);
+        const pool = filterAllowedHandles(rawPool, input.allowedHandleIds);
         const isPausedExhausted =
           row !== undefined && row.active_handle_id === null && currentEpoch > 0;
-        const attempted = effectiveChainAttempted(
-          chainByThread.get(input.threadId),
-          isPausedExhausted,
-          nowMs,
-        );
-        const nextHandle = selectCandidate({
-          pool,
-          failedHandleId: input.failedHandleId,
-          cooldownRows,
-          attempted,
-          nowMs,
-        });
 
         if (row !== undefined && currentEpoch > 0 && row.active_handle_id !== null) {
           yield* revokeAndDrainEpoch({
@@ -615,12 +681,30 @@ const makeAccountFailover = Effect.gen(function* () {
           });
         }
 
-        const alreadyPaused = isPausedExhausted && nextHandle === null;
-        const nextEpoch = alreadyPaused ? currentEpoch : AccountEpoch.make(currentEpoch + 1);
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const updatedAt = DateTime.formatIso(now);
+        const attempted = effectiveChainAttempted(
+          chainByThread.get(input.threadId),
+          isPausedExhausted,
+          nowMs,
+        );
 
-        yield* sql
+        const { cooldownRows, nextHandle, nextEpoch } = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const txCooldownRows = yield* readCooldownsByDriver(sql, input.providerDriver);
+              const candidate = selectCandidate({
+                pool,
+                failedHandleId: input.failedHandleId,
+                cooldownRows: txCooldownRows,
+                attempted,
+                nowMs,
+              });
+              const alreadyPaused = isPausedExhausted && candidate === null;
+              const committedEpoch = alreadyPaused
+                ? currentEpoch
+                : AccountEpoch.make(currentEpoch + 1);
               const existingFailedCooldown = yield* readCooldownByHandle(sql, input.failedHandleId);
               const attemptCount = computeNextAttemptCount(
                 existingFailedCooldown,
@@ -636,21 +720,26 @@ const makeAccountFailover = Effect.gen(function* () {
                 attemptCount,
                 exhaustedUntil: input.resetsAt,
               });
-              if (nextHandle !== null) {
+              if (candidate !== null) {
                 yield* sql`
                   DELETE FROM phase2_account_cooldowns
-                  WHERE handle_id = ${nextHandle}
+                  WHERE handle_id = ${candidate}
                 `;
               }
               yield* upsertEpochRow({
                 threadId: input.threadId,
                 providerDriver: input.providerDriver,
-                activeHandleId: nextHandle,
-                accountEpoch: nextEpoch,
+                activeHandleId: candidate,
+                accountEpoch: committedEpoch,
                 humanFloorEpoch,
                 activeRunId: input.runId,
                 updatedAt,
               });
+              return {
+                cooldownRows: txCooldownRows,
+                nextHandle: candidate,
+                nextEpoch: committedEpoch,
+              };
             }),
           )
           .pipe(Effect.orDie);
@@ -683,6 +772,7 @@ const makeAccountFailover = Effect.gen(function* () {
           input.failedHandleId,
           input.resetsAt,
           nowMs,
+          input.allowedHandleIds !== undefined,
         );
         chainByThread.set(input.threadId, {
           attempted: nextAttempted,
@@ -737,15 +827,73 @@ const makeAccountFailover = Effect.gen(function* () {
     };
   });
 
+  const getThreadBinding = Effect.fn("Phase2Failover.getThreadBinding")(function* (
+    threadId: ThreadId,
+    options?: {
+      readonly allowedHandleIds?: ReadonlyArray<AccountHandleId>;
+    },
+  ) {
+    const row = yield* readEpochRow(sql, threadId);
+    if (row === undefined) {
+      return undefined;
+    }
+
+    const providerDriver = ProviderDriverKind.make(row.provider_driver);
+    const activeHandleId =
+      row.active_handle_id === null ? null : AccountHandleId.make(row.active_handle_id);
+    const accountEpoch = AccountEpoch.make(row.account_epoch);
+    const humanFloorEpoch = AccountEpoch.make(row.human_floor_epoch);
+    const activeRunId = row.active_run_id === null ? null : RunId.make(row.active_run_id);
+    const rawPool = yield* resolvePool(providerDriver);
+
+    if (activeHandleId === null) {
+      return {
+        threadId,
+        providerDriver,
+        activeHandleId,
+        accountEpoch,
+        humanFloorEpoch,
+        activeRunId,
+        nextReadyHandleId: null,
+        hasSecondaryReady: false,
+        poolHandleIds: rawPool,
+      };
+    }
+
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const pool = filterAllowedHandles(rawPool, options?.allowedHandleIds);
+    const cooldownRows = yield* readCooldownsByDriver(sql, providerDriver);
+    const attempted = effectiveChainAttempted(chainByThread.get(threadId), false, nowMs);
+    const nextCandidate = selectCandidate({
+      pool,
+      failedHandleId: activeHandleId,
+      cooldownRows,
+      attempted,
+      nowMs,
+    });
+
+    return {
+      threadId,
+      providerDriver,
+      activeHandleId,
+      accountEpoch,
+      humanFloorEpoch,
+      activeRunId,
+      nextReadyHandleId: nextCandidate,
+      hasSecondaryReady: nextCandidate !== null,
+      poolHandleIds: rawPool,
+    };
+  });
+
   return AccountFailoverService.of({
     getStatus,
+    getThreadBinding,
     failoverBetweenTurns,
     switchHumanAccount,
     recordCooldown,
+    registerSessionStopper,
   });
 });
-
-export const layerAdapterFenceGuard = Layer.effect(AdapterFenceGuard, makeAdapterFenceGuard);
 
 const layerAccountFailover = Layer.effect(AccountFailoverService, makeAccountFailover);
 

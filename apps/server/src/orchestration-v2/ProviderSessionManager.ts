@@ -2,6 +2,9 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
+  type AccountEpoch,
+  AccountHandleId,
+  type AdapterFenceBoundary,
   CommandId,
   isOrchestrationV2WorkActive,
   ModelSelection,
@@ -96,6 +99,8 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
+import * as FailoverFenceGuard from "../phase2/failover/fenceGuard.ts";
+import * as FailoverService from "../phase2/failover/service.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 // A runtime that cannot restore its session comes back as a summary of the thread, so it stays longer.
@@ -292,6 +297,8 @@ export interface ProviderSessionManagerV2Shape {
   readonly closeInstance: (
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
+  /** Stops or detaches every live session currently attached to `threadId` during failover drain. */
+  readonly stopSession?: (threadId: ThreadId) => Effect.Effect<void, ProviderSessionManagerV2Error>;
   readonly release: (input: {
     readonly providerSessionId: ProviderSessionId;
     readonly reason: ProviderSessionReleaseReason;
@@ -365,6 +372,11 @@ interface LiveSessionEntry {
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
+  /** Currently attached managed-thread handles; removed on detach, idle-detach, and release. */
+  readonly attachedHandleByThread: ReadonlyMap<
+    ThreadId,
+    ProviderAdapter.ProviderAdapterSessionRuntime
+  >;
   readonly supportsMultipleProviderThreads: boolean;
   readonly viewedIdlePolicy: ProviderAdapter.ViewedIdlePolicy | undefined;
   readonly runtime: ProviderAdapter.ProviderAdapterSessionRuntime;
@@ -420,6 +432,37 @@ function releasedRuntimeRequestStatusFor(
 ): OrchestrationV2RuntimeRequest["status"] {
   return reason === "manual_shutdown" || reason === "server_shutdown" ? "cancelled" : "expired";
 }
+
+const extractInterruptCause = (cause: Cause.Cause<unknown>): Cause.Cause<never> | undefined => {
+  if (Cause.hasInterrupts(cause)) return cause as Cause.Cause<never>;
+  for (const reason of cause.reasons) {
+    if (!Cause.isFailReason(reason)) continue;
+    const error = reason.error;
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "cause" in error &&
+      Cause.isCause(error.cause) &&
+      Cause.hasInterrupts(error.cause)
+    ) {
+      return error.cause as Cause.Cause<never>;
+    }
+  }
+  return undefined;
+};
+
+const hasStaleAccountFencedError = (cause: Cause.Cause<unknown>): boolean =>
+  cause.reasons.some((reason) => {
+    if (!Cause.isFailReason(reason)) return false;
+    const error = reason.error;
+    if (FailoverFenceGuard.isStaleAccountFencedError(error)) return true;
+    return (
+      typeof error === "object" &&
+      error !== null &&
+      "cause" in error &&
+      FailoverFenceGuard.isStaleAccountFencedError(error.cause)
+    );
+  });
 
 function sessionKey(providerSessionId: ProviderSessionId): string {
   return String(providerSessionId);
@@ -561,6 +604,54 @@ export const layerWithOptions = (
       const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const agentScope = yield* AgentScope;
+      const layerFenceGuard = yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard);
+      const failoverService = yield* Effect.serviceOption(FailoverService.AccountFailoverService);
+      // Keyed on each decorated handle so stale held handles retain their epoch after detach/release and GC cleanly.
+      const boundEpochByHandle = new WeakMap<object, Map<ThreadId, AccountEpoch>>();
+      const getBoundEpochForHandle = (
+        handle: object,
+        threadId: ThreadId,
+      ): AccountEpoch | undefined => boundEpochByHandle.get(handle)?.get(threadId);
+      const pinBoundEpochForHandle = (
+        handle: object,
+        threadId: ThreadId,
+        epoch: AccountEpoch | undefined,
+      ): void => {
+        if (epoch === undefined) return;
+        let epochs = boundEpochByHandle.get(handle);
+        if (epochs === undefined) {
+          epochs = new Map();
+          boundEpochByHandle.set(handle, epochs);
+        }
+        if (!epochs.has(threadId)) {
+          epochs.set(threadId, epoch);
+        }
+      };
+      const resolveFenceGuard = Effect.map(
+        Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard),
+        (current) => Option.orElse(current, () => layerFenceGuard),
+      );
+      const assertSessionFence = Effect.fn("ProviderSessionManager.assertSessionFence")(
+        function* (input: {
+          readonly threadId: ThreadId;
+          readonly providerInstanceId: ProviderInstanceId;
+          readonly boundary: AdapterFenceBoundary;
+          readonly runtimeBoundary: "session_resume" | "turn_start";
+          readonly runId?: RunId;
+          readonly expectedEpoch?: AccountEpoch;
+        }) {
+          const guard = yield* resolveFenceGuard;
+          if (Option.isNone(guard)) return undefined;
+          return yield* guard.value.verifyLiveBoundary({
+            threadId: input.threadId,
+            boundary: input.boundary,
+            runtimeBoundary: input.runtimeBoundary,
+            handleId: AccountHandleId.make(input.providerInstanceId),
+            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
+          });
+        },
+      );
       const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
       const hasListeningAgentServerFor = (threadIds: ReadonlySet<ThreadId>) =>
         Option.isNone(portDiscovery) || threadIds.size === 0
@@ -1912,8 +2003,10 @@ export const layerWithOptions = (
                   };
                   const recorded = yield* Effect.exit(writeReleaseRecords(records));
                   if (Exit.isFailure(recorded)) {
-                    yield* retryReleaseRecords(records);
-                    return yield* recorded;
+                    if (!hasStaleAccountFencedError(recorded.cause)) {
+                      yield* retryReleaseRecords(records);
+                      return yield* recorded;
+                    }
                   }
                   if (Option.isSome(closeExit) && Exit.isFailure(closeExit.value)) {
                     return yield* Effect.failCause(closeExit.value.cause);
@@ -2186,13 +2279,36 @@ export const layerWithOptions = (
           attachedThreadIds.delete(input.threadId);
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
           loadedProviderThreadKeyByThread.delete(input.threadId);
+          const attachedHandleByThread = new Map(entry.attachedHandleByThread);
+          attachedHandleByThread.delete(input.threadId);
           const updated = new Map(current);
           updated.set(key, {
             ...entry,
             attachedThreadIds,
             loadedProviderThreadKeyByThread,
+            attachedHandleByThread,
           });
           return updated;
+        });
+
+      const recordAttachedHandle = (
+        providerSessionId: ProviderSessionId,
+        threadId: ThreadId,
+        handle: ProviderAdapter.ProviderAdapterSessionRuntime,
+      ) =>
+        Ref.update(sessions, (current) => {
+          const key = sessionKey(providerSessionId);
+          const entry = current.get(key);
+          if (
+            entry === undefined ||
+            !entry.attachedThreadIds.has(threadId) ||
+            entry.attachedHandleByThread.get(threadId) === handle
+          ) {
+            return current;
+          }
+          const attachedHandleByThread = new Map(entry.attachedHandleByThread);
+          attachedHandleByThread.set(threadId, handle);
+          return new Map(current).set(key, { ...entry, attachedHandleByThread });
         });
 
       const isProviderThreadLoaded = (input: {
@@ -2713,12 +2829,17 @@ export const layerWithOptions = (
                         (other) => other.threadId === input.threadId,
                       );
                     const attachedThreadIds = new Set(latest.attachedThreadIds);
-                    if (detach) attachedThreadIds.delete(input.threadId);
+                    const attachedHandleByThread = new Map(latest.attachedHandleByThread);
+                    if (detach) {
+                      attachedThreadIds.delete(input.threadId);
+                      attachedHandleByThread.delete(input.threadId);
+                    }
                     return [
                       detach,
                       new Map(current).set(key, {
                         ...latest,
                         attachedThreadIds,
+                        attachedHandleByThread,
                       }),
                     ] as const;
                   }),
@@ -2833,6 +2954,7 @@ export const layerWithOptions = (
         eventSubscribers: LiveSessionEntry["eventSubscribers"],
         preparingCompactions: LiveSessionEntry["preparingCompactions"],
         readyCompactions: LiveSessionEntry["readyCompactions"],
+        initialBinding?: ReadonlyMap<ThreadId, AccountEpoch>,
       ): ProviderAdapter.ProviderAdapterSessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
         const prepareCompaction = runtime.prepareCompaction;
@@ -2866,14 +2988,42 @@ export const layerWithOptions = (
           >,
           run: () => Effect.Effect<void, E>,
         ) =>
-          observeActivity(
-            providerSessionId,
-            ensureThreadAttached({
-              providerSessionId,
-              threadId: input.threadId,
-              providerInstanceId: runtime.instanceId,
-            }),
-          ).pipe(
+          Effect.sync(() => getBoundEpochForHandle(decorated, input.threadId)).pipe(
+            Effect.flatMap((boundEpoch) =>
+              assertSessionFence({
+                threadId: input.threadId,
+                providerInstanceId: runtime.instanceId,
+                boundary: "descendant_ingress",
+                runtimeBoundary: "turn_start",
+                runId: input.runId,
+                ...(boundEpoch === undefined ? {} : { expectedEpoch: boundEpoch }),
+              }).pipe(
+                Effect.tap((epoch) =>
+                  Effect.sync(() => pinBoundEpochForHandle(decorated, input.threadId, epoch)),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: runtime.driver,
+                      threadId: input.threadId,
+                      providerThreadId: input.providerThread.id,
+                      runId: input.runId,
+                      cause,
+                      refusedBeforePrompt: true,
+                    }),
+                ),
+              ),
+            ),
+            Effect.andThen(
+              observeActivity(
+                providerSessionId,
+                ensureThreadAttached({
+                  providerSessionId,
+                  threadId: input.threadId,
+                  providerInstanceId: runtime.instanceId,
+                }),
+              ),
+            ),
             // Failed or stopped starts may omit turn.terminal; clear their turns so sessions can idle.
             Effect.andThen(
               holdThreadLoaded({
@@ -2932,7 +3082,7 @@ export const layerWithOptions = (
               ),
             ),
           );
-        return {
+        const decorated: ProviderAdapter.ProviderAdapterSessionRuntime = {
           ...runtime,
           // Pi replaces its session snapshot as metadata changes.
           get providerSession() {
@@ -2943,14 +3093,38 @@ export const layerWithOptions = (
             subscribeEvents().pipe(Effect.map((subscription) => subscription.events)),
           ),
           ensureThread: (input) =>
-            observeActivity(
-              providerSessionId,
-              ensureThreadAttached({
-                providerSessionId,
-                threadId: input.threadId,
-                providerInstanceId: runtime.instanceId,
-              }),
-            ).pipe(
+            Effect.sync(() => getBoundEpochForHandle(decorated, input.threadId)).pipe(
+              Effect.flatMap((boundEpoch) =>
+                assertSessionFence({
+                  threadId: input.threadId,
+                  providerInstanceId: runtime.instanceId,
+                  boundary: "projection_writer",
+                  runtimeBoundary: "session_resume",
+                  ...(boundEpoch === undefined ? {} : { expectedEpoch: boundEpoch }),
+                }).pipe(
+                  Effect.tap((epoch) =>
+                    Effect.sync(() => pinBoundEpochForHandle(decorated, input.threadId, epoch)),
+                  ),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                        driver: runtime.driver,
+                        threadId: input.threadId,
+                        cause,
+                      }),
+                  ),
+                ),
+              ),
+              Effect.andThen(
+                observeActivity(
+                  providerSessionId,
+                  ensureThreadAttached({
+                    providerSessionId,
+                    threadId: input.threadId,
+                    providerInstanceId: runtime.instanceId,
+                  }),
+                ),
+              ),
               Effect.andThen(runtime.ensureThread(input)),
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
@@ -2978,14 +3152,39 @@ export const layerWithOptions = (
                 : { modelSelection: input.modelSelection }),
               ...(input.runtimePolicy === undefined ? {} : { runtimePolicy: input.runtimePolicy }),
             });
-            return observeActivity(
-              providerSessionId,
-              ensureThreadAttached({
-                providerSessionId,
-                threadId,
-                providerInstanceId: runtime.instanceId,
-              }),
-            ).pipe(
+            return Effect.sync(() => getBoundEpochForHandle(decorated, threadId)).pipe(
+              Effect.flatMap((boundEpoch) =>
+                assertSessionFence({
+                  threadId,
+                  providerInstanceId: runtime.instanceId,
+                  boundary: "projection_writer",
+                  runtimeBoundary: "session_resume",
+                  ...(boundEpoch === undefined ? {} : { expectedEpoch: boundEpoch }),
+                }).pipe(
+                  Effect.tap((epoch) =>
+                    Effect.sync(() => pinBoundEpochForHandle(decorated, threadId, epoch)),
+                  ),
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterResumeThreadError({
+                        driver: runtime.driver,
+                        providerSessionId,
+                        providerThreadId: input.providerThread.id,
+                        cause,
+                      }),
+                  ),
+                ),
+              ),
+              Effect.andThen(
+                observeActivity(
+                  providerSessionId,
+                  ensureThreadAttached({
+                    providerSessionId,
+                    threadId,
+                    providerInstanceId: runtime.instanceId,
+                  }),
+                ),
+              ),
               Effect.andThen(
                 holdThreadLoaded({
                   providerSessionId,
@@ -3143,6 +3342,10 @@ export const layerWithOptions = (
               ),
             ),
         };
+        if (initialBinding !== undefined && initialBinding.size > 0) {
+          boundEpochByHandle.set(decorated, new Map(initialBinding));
+        }
+        return decorated;
       };
 
       const persistProviderSessionUpdate = Effect.fn(
@@ -3664,6 +3867,253 @@ export const layerWithOptions = (
           ),
         );
 
+      const detachEffect: ProviderSessionManagerV2Shape["detach"] = Effect.fn(
+        "ProviderSessionManager.detach",
+      )(
+        function* (input) {
+          const key = sessionKey(input.providerSessionId);
+          const currentEntry = (yield* Ref.get(sessions)).get(key);
+          let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
+          if (currentEntry?.supportsMultipleProviderThreads === true) {
+            const projection = yield* Effect.option(
+              projectionStore.getThreadRecords(input.threadId, [
+                "providerThreads",
+                "providerTurns",
+              ]),
+            );
+            if (Option.isSome(projection)) {
+              const providerThreads = new Map(
+                projection.value.providerThreads
+                  .filter((thread) => thread.providerSessionId === input.providerSessionId)
+                  .map((thread) => [thread.id, thread] as const),
+              );
+              detachedProviderThreads = [...providerThreads.values()];
+              const activeTurns = projection.value.providerTurns.filter(
+                (turn) => turn.status === "running" && providerThreads.has(turn.providerThreadId),
+              );
+              yield* Effect.forEach(
+                activeTurns,
+                (turn) =>
+                  currentEntry.exposedRuntime
+                    .interruptTurn({
+                      providerThread: providerThreads.get(turn.providerThreadId)!,
+                      providerTurnId: turn.id,
+                    })
+                    .pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning(
+                          "orchestration-v2.driver-session.detach-interrupt-failed",
+                          {
+                            providerSessionId: input.providerSessionId,
+                            threadId: input.threadId,
+                            providerTurnId: turn.id,
+                            cause,
+                          },
+                        ),
+                      ),
+                    ),
+                { concurrency: 1, discard: true },
+              );
+            }
+          }
+          const handoff = input.handoffProviderThread;
+          // Keep the source attached until it confirms release so a retry can still find it.
+          if (handoff?.nativeThreadRef != null) {
+            yield* threadAttachment.withLock(
+              threadAttachmentKey(input),
+              Effect.gen(function* () {
+                const entry = (yield* Ref.get(sessions)).get(key);
+                if (!entry?.supportsMultipleProviderThreads) return;
+                const unloadThread = entry.exposedRuntime.unloadThread;
+                if (unloadThread !== undefined) {
+                  yield* unloadThread({ providerThread: handoff, awaitClosed: true }).pipe(
+                    Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                  );
+                }
+              }),
+            );
+          }
+          // Detaching ends the gateway routes this attachment's credential holds, even when a
+          // shared provider keeps it. A detach of an attachment already gone touches nothing, so
+          // a replacement keeps its route. It runs with the removal, uninterruptibly, because a
+          // retry finds no attachment left to revoke.
+          const revokeDetached = (
+            result: Option.Option<{ readonly mcpCredentialId: string | undefined }>,
+          ) => {
+            const credential = Option.getOrUndefined(result)?.mcpCredentialId;
+            return Option.isSome(mcpGateway) && credential !== undefined
+              ? mcpGateway.value.revokeCredential(credential)
+              : Effect.void;
+          };
+          const detachResult = yield* Ref.modify(sessions, (current) => {
+            const entry = current.get(key);
+            if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) {
+              return [
+                Option.none<{
+                  readonly entry: LiveSessionEntry;
+                  readonly idleUnloadFibers: ReadonlyArray<Fiber.Fiber<void, never>>;
+                  readonly mcpCredentialId: string | undefined;
+                }>(),
+                current,
+              ] as const;
+            }
+            const attachedThreadIds = new Set(entry.attachedThreadIds);
+            attachedThreadIds.delete(input.threadId);
+            const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
+            loadedProviderThreadKeyByThread.delete(input.threadId);
+            const attachedHandleByThread = new Map(entry.attachedHandleByThread);
+            attachedHandleByThread.delete(input.threadId);
+            const mcpCredentialIdByThread =
+              input.revokeMcpCredential === true
+                ? (() => {
+                    const pruned = new Map(entry.mcpCredentialIdByThread);
+                    pruned.delete(input.threadId);
+                    return pruned;
+                  })()
+                : entry.mcpCredentialIdByThread;
+            const idleThreadUnloads = new Map(entry.idleThreadUnloads);
+            const idleUnloadFibers: Array<Fiber.Fiber<void, never>> = [];
+            for (const [providerThreadId, pending] of entry.idleThreadUnloads) {
+              if (pending.threadId !== input.threadId) continue;
+              idleThreadUnloads.delete(providerThreadId);
+              if (pending.fiber !== null) idleUnloadFibers.push(pending.fiber);
+            }
+            const updatedEntry = {
+              ...entry,
+              attachedThreadIds,
+              loadedProviderThreadKeyByThread,
+              attachedHandleByThread,
+              mcpCredentialIdByThread,
+              idleThreadUnloads,
+            };
+            const updated = new Map(current);
+            updated.set(key, updatedEntry);
+            const detachedCredential = entry.mcpCredentialIdByThread.get(input.threadId);
+            // A replacement sharing the credential keeps its routes, as in releaseEntry.
+            const heldElsewhere =
+              detachedCredential !== undefined &&
+              (isMcpCredentialReserved(input.threadId, detachedCredential) ||
+                Array.from(updated.entries()).some(
+                  ([otherKey, other]) =>
+                    otherKey !== key &&
+                    (other.attachedThreadIds.has(input.threadId) ||
+                      other.mcpCredentialIdByThread.get(input.threadId) === detachedCredential),
+                ));
+            return [
+              Option.some({
+                entry: updatedEntry,
+                idleUnloadFibers,
+                mcpCredentialId: heldElsewhere ? undefined : detachedCredential,
+              }),
+              updated,
+            ] as const;
+          }).pipe(Effect.tap(revokeDetached), Effect.uninterruptible);
+          if (Option.isSome(detachResult)) {
+            yield* Effect.forEach(detachResult.value.idleUnloadFibers, cancelIdleFiber, {
+              discard: true,
+            });
+          }
+          // Plain detaches preserve credentials held by live shared providers across workspace handoffs.
+          if (input.revokeMcpCredential === true) {
+            yield* clearMcpSession(input.threadId);
+          }
+          if (Option.isNone(detachResult)) {
+            return;
+          }
+          const detached = detachResult.value.entry;
+          if (detached.attachedThreadIds.size === 0 && !detached.supportsMultipleProviderThreads) {
+            yield* releaseEntry({
+              providerSessionId: input.providerSessionId,
+              reason: "manual_shutdown",
+              ...(input.detail === undefined ? {} : { detail: input.detail }),
+              detachedThreadId: input.threadId,
+            });
+            return;
+          }
+          if (detached.supportsMultipleProviderThreads) {
+            yield* unloadUnattachedProviderThreads({
+              providerSessionId: input.providerSessionId,
+              threadId: input.threadId,
+              runtime: detached.runtime,
+              unloadThread: detached.exposedRuntime.unloadThread,
+              providerThreads: detachedProviderThreads.filter(
+                (providerThread) => providerThread.id !== handoff?.id,
+              ),
+              keepWithPendingWork: handoff !== undefined,
+            });
+          }
+          yield* scheduleIdleRelease(input.providerSessionId);
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.fail(
+                new ProviderSessionReleaseError({
+                  providerSessionId: input.providerSessionId,
+                  reason: "manual_shutdown",
+                  cause,
+                }),
+              ),
+            ),
+          ),
+      );
+
+      const stopSession: NonNullable<ProviderSessionManagerV2Shape["stopSession"]> = Effect.fn(
+        "ProviderSessionManager.stopSession",
+      )(
+        function* (threadId) {
+          const attached = [...(yield* Ref.get(sessions)).values()].filter((entry) =>
+            entry.attachedThreadIds.has(threadId),
+          );
+          const outcomes = yield* Effect.forEach(
+            attached,
+            (entry) =>
+              (entry.supportsMultipleProviderThreads
+                ? detachEffect({
+                    providerSessionId: entry.runtime.providerSessionId,
+                    threadId,
+                    detail: `Account epoch revoked for thread ${threadId}.`,
+                    revokeMcpCredential: true,
+                  })
+                : releaseEntry({
+                    providerSessionId: entry.runtime.providerSessionId,
+                    reason: "manual_shutdown",
+                    detail: `Account epoch revoked for thread ${threadId}.`,
+                  })
+              ).pipe(Effect.exit),
+            { concurrency: "unbounded" },
+          );
+          for (const outcome of outcomes) {
+            if (Exit.isFailure(outcome)) {
+              const interruptCause = extractInterruptCause(outcome.cause);
+              if (interruptCause !== undefined) {
+                return yield* Effect.failCause(interruptCause);
+              }
+            }
+          }
+          const failure = outcomes.find(Exit.isFailure);
+          if (failure !== undefined && Exit.isFailure(failure)) {
+            return yield* Effect.failCause(failure.cause);
+          }
+        },
+        (effect, threadId) =>
+          effect.pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderSessionCloseError({
+                  providerSessionId: ProviderSessionId.make(`provider-session:thread:${threadId}`),
+                  cause,
+                }),
+            ),
+          ),
+      );
+
+      if (Option.isSome(failoverService)) {
+        yield* failoverService.value.registerSessionStopper((threadId) =>
+          stopSession(threadId).pipe(Effect.orDie),
+        );
+      }
+
       return ProviderSessionManagerV2.of({
         shutdown,
         checkCompatible: Effect.fn("ProviderSessionManagerV2.checkCompatible")(function* (input) {
@@ -3694,6 +4144,30 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              const existingHandle =
+                existing !== undefined && existing.attachedThreadIds.has(input.threadId)
+                  ? (existing.attachedHandleByThread.get(input.threadId) ?? existing.exposedRuntime)
+                  : undefined;
+              const existingBoundEpoch =
+                existingHandle === undefined
+                  ? undefined
+                  : getBoundEpochForHandle(existingHandle, input.threadId);
+              const activeBoundEpoch = yield* assertSessionFence({
+                threadId: input.threadId,
+                providerInstanceId: input.modelSelection.instanceId,
+                boundary: "projection_writer",
+                runtimeBoundary: "session_resume",
+                ...(existingBoundEpoch === undefined ? {} : { expectedEpoch: existingBoundEpoch }),
+              }).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
                 const attached = existing.attachedThreadIds.has(input.threadId);
@@ -3710,8 +4184,28 @@ export const layerWithOptions = (
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
                 });
+                const returnedHandle =
+                  activeBoundEpoch === undefined
+                    ? existing.exposedRuntime
+                    : existingHandle !== undefined &&
+                        getBoundEpochForHandle(existingHandle, input.threadId) === activeBoundEpoch
+                      ? existingHandle
+                      : decorateRuntime(
+                          existing.runtime,
+                          existing.eventSubscribers,
+                          existing.preparingCompactions,
+                          existing.readyCompactions,
+                          new Map([[input.threadId, activeBoundEpoch]]),
+                        );
+                if (activeBoundEpoch !== undefined) {
+                  yield* recordAttachedHandle(
+                    input.providerSessionId,
+                    input.threadId,
+                    returnedHandle,
+                  );
+                }
                 yield* touchActivity(input.providerSessionId);
-                return existing.exposedRuntime;
+                return returnedHandle;
               }
 
               const adapter = yield* lookupAdapter(target);
@@ -3813,6 +4307,16 @@ export const layerWithOptions = (
                 preparingCompactions,
                 readyCompactions,
               );
+              const openHandle =
+                activeBoundEpoch === undefined
+                  ? exposedRuntime
+                  : decorateRuntime(
+                      runtime,
+                      eventSubscribers,
+                      preparingCompactions,
+                      readyCompactions,
+                      new Map([[input.threadId, activeBoundEpoch]]),
+                    );
               const shared =
                 runtime.providerSession.capabilities.sessions
                   .supportsMultipleProviderThreadsPerSession;
@@ -3823,6 +4327,10 @@ export const layerWithOptions = (
                   mcpCredentialId === undefined
                     ? new Map()
                     : new Map([[input.threadId, mcpCredentialId]]),
+                attachedHandleByThread:
+                  activeBoundEpoch === undefined
+                    ? new Map()
+                    : new Map([[input.threadId, openHandle]]),
                 supportsMultipleProviderThreads: shared,
                 viewedIdlePolicy: shared ? viewedIdlePolicy : undefined,
                 runtime,
@@ -3894,7 +4402,7 @@ export const layerWithOptions = (
                 yield* releaseWhenRetired(entry, adapter.retired, sessionClosed);
               }
               yield* scheduleIdleRelease(input.providerSessionId);
-              return exposedRuntime;
+              return openHandle;
             }),
           ),
         isLive: (providerSessionId) =>
@@ -3908,7 +4416,25 @@ export const layerWithOptions = (
               return Option.none<ProviderAdapter.ProviderAdapterSessionRuntime>();
             }
             yield* touchActivity(providerSessionId);
-            return Option.some(entry.exposedRuntime);
+            if (entry.attachedHandleByThread.size === 0) {
+              return Option.some(entry.exposedRuntime);
+            }
+            const initialEpochs = new Map<ThreadId, AccountEpoch>();
+            for (const [threadId, handle] of entry.attachedHandleByThread) {
+              const epoch = getBoundEpochForHandle(handle, threadId);
+              if (epoch !== undefined) {
+                initialEpochs.set(threadId, epoch);
+              }
+            }
+            return Option.some(
+              decorateRuntime(
+                entry.runtime,
+                entry.eventSubscribers,
+                entry.preparingCompactions,
+                entry.readyCompactions,
+                initialEpochs,
+              ),
+            );
           },
           (effect, providerSessionId) =>
             effect.pipe(
@@ -3964,6 +4490,7 @@ export const layerWithOptions = (
               ),
             ),
         ),
+        stopSession,
         release: releaseEntry,
         holdForTurnStart: Effect.fn("ProviderSessionManager.holdForTurnStart")(function* <A, E, R>(
           input: {
@@ -4035,196 +4562,7 @@ export const layerWithOptions = (
             );
           },
         ),
-        detach: Effect.fn("ProviderSessionManager.detach")(
-          function* (input) {
-            const key = sessionKey(input.providerSessionId);
-            const currentEntry = (yield* Ref.get(sessions)).get(key);
-            let detachedProviderThreads: ReadonlyArray<OrchestrationV2ProviderThread> = [];
-            if (currentEntry?.supportsMultipleProviderThreads === true) {
-              const projection = yield* Effect.option(
-                projectionStore.getThreadRecords(input.threadId, [
-                  "providerThreads",
-                  "providerTurns",
-                ]),
-              );
-              if (Option.isSome(projection)) {
-                const providerThreads = new Map(
-                  projection.value.providerThreads
-                    .filter((thread) => thread.providerSessionId === input.providerSessionId)
-                    .map((thread) => [thread.id, thread] as const),
-                );
-                detachedProviderThreads = [...providerThreads.values()];
-                const activeTurns = projection.value.providerTurns.filter(
-                  (turn) => turn.status === "running" && providerThreads.has(turn.providerThreadId),
-                );
-                yield* Effect.forEach(
-                  activeTurns,
-                  (turn) =>
-                    currentEntry.exposedRuntime
-                      .interruptTurn({
-                        providerThread: providerThreads.get(turn.providerThreadId)!,
-                        providerTurnId: turn.id,
-                      })
-                      .pipe(
-                        Effect.catchCause((cause) =>
-                          Effect.logWarning(
-                            "orchestration-v2.driver-session.detach-interrupt-failed",
-                            {
-                              providerSessionId: input.providerSessionId,
-                              threadId: input.threadId,
-                              providerTurnId: turn.id,
-                              cause,
-                            },
-                          ),
-                        ),
-                      ),
-                  { concurrency: 1, discard: true },
-                );
-              }
-            }
-            const handoff = input.handoffProviderThread;
-            // Keep the source attached until it confirms release so a retry can still find it.
-            if (handoff?.nativeThreadRef != null) {
-              yield* threadAttachment.withLock(
-                threadAttachmentKey(input),
-                Effect.gen(function* () {
-                  const entry = (yield* Ref.get(sessions)).get(key);
-                  if (!entry?.supportsMultipleProviderThreads) return;
-                  const unloadThread = entry.exposedRuntime.unloadThread;
-                  if (unloadThread !== undefined) {
-                    yield* unloadThread({ providerThread: handoff, awaitClosed: true }).pipe(
-                      Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
-                    );
-                  }
-                }),
-              );
-            }
-            // Detaching ends the gateway routes this attachment's credential holds, even when a
-            // shared provider keeps it. A detach of an attachment already gone touches nothing, so
-            // a replacement keeps its route. It runs with the removal, uninterruptibly, because a
-            // retry finds no attachment left to revoke.
-            const revokeDetached = (
-              result: Option.Option<{ readonly mcpCredentialId: string | undefined }>,
-            ) => {
-              const credential = Option.getOrUndefined(result)?.mcpCredentialId;
-              return Option.isSome(mcpGateway) && credential !== undefined
-                ? mcpGateway.value.revokeCredential(credential)
-                : Effect.void;
-            };
-            const detachResult = yield* Ref.modify(sessions, (current) => {
-              const entry = current.get(key);
-              if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) {
-                return [
-                  Option.none<{
-                    readonly entry: LiveSessionEntry;
-                    readonly idleUnloadFibers: ReadonlyArray<Fiber.Fiber<void, never>>;
-                    readonly mcpCredentialId: string | undefined;
-                  }>(),
-                  current,
-                ] as const;
-              }
-              const attachedThreadIds = new Set(entry.attachedThreadIds);
-              attachedThreadIds.delete(input.threadId);
-              const loadedProviderThreadKeyByThread = new Map(
-                entry.loadedProviderThreadKeyByThread,
-              );
-              loadedProviderThreadKeyByThread.delete(input.threadId);
-              const mcpCredentialIdByThread =
-                input.revokeMcpCredential === true
-                  ? (() => {
-                      const pruned = new Map(entry.mcpCredentialIdByThread);
-                      pruned.delete(input.threadId);
-                      return pruned;
-                    })()
-                  : entry.mcpCredentialIdByThread;
-              const idleThreadUnloads = new Map(entry.idleThreadUnloads);
-              const idleUnloadFibers: Array<Fiber.Fiber<void, never>> = [];
-              for (const [providerThreadId, pending] of entry.idleThreadUnloads) {
-                if (pending.threadId !== input.threadId) continue;
-                idleThreadUnloads.delete(providerThreadId);
-                if (pending.fiber !== null) idleUnloadFibers.push(pending.fiber);
-              }
-              const updatedEntry = {
-                ...entry,
-                attachedThreadIds,
-                loadedProviderThreadKeyByThread,
-                mcpCredentialIdByThread,
-                idleThreadUnloads,
-              };
-              const updated = new Map(current);
-              updated.set(key, updatedEntry);
-              const detachedCredential = entry.mcpCredentialIdByThread.get(input.threadId);
-              // A replacement sharing the credential keeps its routes, as in releaseEntry.
-              const heldElsewhere =
-                detachedCredential !== undefined &&
-                (isMcpCredentialReserved(input.threadId, detachedCredential) ||
-                  Array.from(updated.entries()).some(
-                    ([otherKey, other]) =>
-                      otherKey !== key &&
-                      (other.attachedThreadIds.has(input.threadId) ||
-                        other.mcpCredentialIdByThread.get(input.threadId) === detachedCredential),
-                  ));
-              return [
-                Option.some({
-                  entry: updatedEntry,
-                  idleUnloadFibers,
-                  mcpCredentialId: heldElsewhere ? undefined : detachedCredential,
-                }),
-                updated,
-              ] as const;
-            }).pipe(Effect.tap(revokeDetached), Effect.uninterruptible);
-            if (Option.isSome(detachResult)) {
-              yield* Effect.forEach(detachResult.value.idleUnloadFibers, cancelIdleFiber, {
-                discard: true,
-              });
-            }
-            // Plain detaches preserve credentials held by live shared providers across workspace handoffs.
-            if (input.revokeMcpCredential === true) {
-              yield* clearMcpSession(input.threadId);
-            }
-            if (Option.isNone(detachResult)) {
-              return;
-            }
-            const detached = detachResult.value.entry;
-            if (
-              detached.attachedThreadIds.size === 0 &&
-              !detached.supportsMultipleProviderThreads
-            ) {
-              yield* releaseEntry({
-                providerSessionId: input.providerSessionId,
-                reason: "manual_shutdown",
-                ...(input.detail === undefined ? {} : { detail: input.detail }),
-                detachedThreadId: input.threadId,
-              });
-              return;
-            }
-            if (detached.supportsMultipleProviderThreads) {
-              yield* unloadUnattachedProviderThreads({
-                providerSessionId: input.providerSessionId,
-                threadId: input.threadId,
-                runtime: detached.runtime,
-                unloadThread: detached.exposedRuntime.unloadThread,
-                providerThreads: detachedProviderThreads.filter(
-                  (providerThread) => providerThread.id !== handoff?.id,
-                ),
-                keepWithPendingWork: handoff !== undefined,
-              });
-            }
-            yield* scheduleIdleRelease(input.providerSessionId);
-          },
-          (effect, input) =>
-            effect.pipe(
-              Effect.catchCause((cause) =>
-                Effect.fail(
-                  new ProviderSessionReleaseError({
-                    providerSessionId: input.providerSessionId,
-                    reason: "manual_shutdown",
-                    cause,
-                  }),
-                ),
-              ),
-            ),
-        ),
+        detach: detachEffect,
         forgetLoadedProviderThread: (input) =>
           Ref.update(sessions, (current) => {
             const key = sessionKey(input.providerSessionId);
