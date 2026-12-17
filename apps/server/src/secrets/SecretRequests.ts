@@ -393,28 +393,22 @@ const make = Effect.gen(function* () {
         entries.push(entry);
         resolved.set(ref, entry.value);
       }
-      // Once the final remove succeeds, return uninterruptibly so delivered values are never
-      // restored; any earlier failure or cancellation rolls back only undelivered entries.
+      // Run each removal uninterruptibly while holding `consumeLock` so non-abortable fs removals
+      // settle before rollback or lock release; check cancellation between removals and right
+      // after the last settles, before delivering any values.
       return yield* Effect.uninterruptibleMask((restore) => {
         const removed: Array<ValidatedRef> = [];
-        let inFlight: ValidatedRef | undefined = undefined;
         return Effect.gen(function* () {
           for (const entry of entries) {
             yield* restore(Effect.void);
-            inFlight = entry;
-            const ok = yield* restore(removeLogged(entry.name));
-            inFlight = undefined;
-            if (!ok) {
+            removed.push(entry);
+            if (!(yield* removeLogged(entry.name))) {
               return yield* new SecretRequestError({ reason: "consume_failed" });
             }
-            removed.push(entry);
           }
+          yield* restore(Effect.void);
           return resolved as ReadonlyMap<SecretRef, string>;
-        }).pipe(
-          Effect.onError(() =>
-            restoreRemoved(inFlight === undefined ? removed : [...removed, inFlight]),
-          ),
-        );
+        }).pipe(Effect.onError(() => restoreRemoved(removed)));
       });
     },
     consumeLock.withPermits(1),
