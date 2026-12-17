@@ -8,6 +8,7 @@ import {
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpFailure,
+  trimAsciiWhitespace,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpThreadRun,
@@ -78,6 +79,56 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
 );
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
+
+function hasAsciiControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates `delegate_task` `baseRef` before calling Git or dispatching: requires
+ * `isolation: "worktree"` and blocks leading `-`, `:`, or `^` and ASCII control characters.
+ */
+export function validateDelegatedBaseRef(
+  isolation: OrchestratorMcpDelegateTaskInput["isolation"],
+  baseRef: string | undefined,
+): Effect.Effect<OrchestratorMcpDelegateTaskInput["baseRef"], OrchestratorMcpFailure> {
+  if (baseRef === undefined) return Effect.undefined;
+  if (isolation !== "worktree") {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: 'baseRef requires isolation "worktree".',
+      }),
+    );
+  }
+  if (hasAsciiControlCharacter(baseRef)) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "baseRef cannot contain ASCII control characters.",
+      }),
+    );
+  }
+  const trimmed = trimAsciiWhitespace(baseRef);
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith("-") ||
+    trimmed.startsWith(":") ||
+    trimmed.startsWith("^")
+  ) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "baseRef must be a non-empty Git ref and cannot start with '-', ':', or '^'.",
+      }),
+    );
+  }
+  return Effect.succeed(trimmed);
+}
 
 /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
@@ -299,6 +350,7 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
+      const baseRef = yield* validateDelegatedBaseRef(input.isolation, input.baseRef);
       const { target } = input;
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
@@ -372,9 +424,14 @@ const make = Effect.gen(function* () {
           modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
-          // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
+          // A remote worktree branches from an explicit baseRef when given, or else from the peer project's default branch.
           ...(input.isolation === "worktree"
-            ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
+            ? {
+                workspaceStrategy:
+                  baseRef === undefined
+                    ? { type: "worktree" as const, startFromOrigin: true }
+                    : { type: "worktree" as const, baseRef, startFromOrigin: false },
+              }
             : {}),
           message: task,
           clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
@@ -389,6 +446,7 @@ const make = Effect.gen(function* () {
           Effect.catchIf(
             (error) =>
               input.isolation === "worktree" &&
+              baseRef === undefined &&
               error.code === "invalid_request" &&
               error.message.includes("baseRef"),
             () =>

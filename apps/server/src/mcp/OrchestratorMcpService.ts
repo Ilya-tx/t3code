@@ -3310,9 +3310,14 @@ const make = Effect.gen(function* () {
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const baseRef = yield* RemoteDelegation.validateDelegatedBaseRef(
+          input.isolation,
+          input.baseRef,
+        );
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
+          ...(baseRef === undefined ? {} : { baseRef }),
           ...(title === undefined ? {} : { title }),
           target: { ...input.target, environmentId },
         });
@@ -3330,6 +3335,10 @@ const make = Effect.gen(function* () {
           "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.",
         );
       }
+      const explicitBaseRef = yield* RemoteDelegation.validateDelegatedBaseRef(
+        input.isolation,
+        input.baseRef,
+      );
       const parentRun =
         ThreadManagementService.latestActiveRun(parent) ??
         (yield* backgroundSubagentRun(scope, parent.thread.id));
@@ -3391,52 +3400,71 @@ const make = Effect.gen(function* () {
         // parent's branch where it has it, and `HEAD` leaves it on its default branch.
         workspaceStrategy = {
           type: "worktree",
-          baseRef: parent.thread.branch ?? "HEAD",
+          baseRef: explicitBaseRef ?? parent.thread.branch ?? "HEAD",
+          ...(explicitBaseRef === undefined ? {} : { startFromOrigin: false }),
           ...(repositories === undefined ? {} : { repositories }),
         };
       } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
         const project = yield* requireProject(parent.thread.projectId);
-        const base = yield* gitDriver
-          .resolveCommit({
-            cwd: parent.thread.worktreePath ?? project.workspaceRoot,
-            revision: "HEAD",
-          })
-          .pipe(
-            Effect.mapError(() =>
-              failure("invalid_request", "Unable to resolve the parent checkout commit."),
-            ),
-          );
-        // Launch preparation creates the worktree from the project root, so a
-        // parent checkout in another repository (such as a Git folder inside
-        // Scratch) would hand it a commit it cannot find.
-        if (parent.thread.worktreePath !== null) {
+        if (explicitBaseRef !== undefined) {
           yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+            .resolveCommit({ cwd: project.workspaceRoot, revision: explicitBaseRef })
             .pipe(
               Effect.mapError(() =>
                 failure(
                   "invalid_request",
-                  `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  `Unable to resolve baseRef "${explicitBaseRef}" in project "${project.title}" (${project.workspaceRoot}).`,
                 ),
               ),
             );
-        }
-        // Other repositories in the project can only match a branch name, so name the
-        // parent's branch when it still points at the parent's commit.
-        const branch = parent.thread.branch;
-        const branchAtBase =
-          branch !== null &&
-          (yield* gitDriver
-            .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
+          workspaceStrategy = {
+            type: "worktree",
+            baseRef: explicitBaseRef,
+            startFromOrigin: false,
+          };
+        } else {
+          const base = yield* gitDriver
+            .resolveCommit({
+              cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+              revision: "HEAD",
+            })
             .pipe(
-              Effect.map((resolved) => resolved.commitSha === base.commitSha),
-              Effect.orElseSucceed(() => false),
-            ));
-        workspaceStrategy = {
-          type: "worktree",
-          baseRef: branchAtBase ? branch : base.commitSha,
-          startFromOrigin: false,
-        };
+              Effect.mapError(() =>
+                failure("invalid_request", "Unable to resolve the parent checkout commit."),
+              ),
+            );
+          // Launch preparation creates the worktree from the project root, so a
+          // parent checkout in another repository (such as a Git folder inside
+          // Scratch) would hand it a commit it cannot find.
+          if (parent.thread.worktreePath !== null) {
+            yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: base.commitSha })
+              .pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "invalid_request",
+                    `Isolation "worktree" creates the child checkout in project "${project.title}" (${project.workspaceRoot}), which does not contain the parent checkout's commit. Use isolation "shared" to work in the parent's checkout.`,
+                  ),
+                ),
+              );
+          }
+          // Other repositories in the project can only match a branch name, so name the
+          // parent's branch when it still points at the parent's commit.
+          const branch = parent.thread.branch;
+          const branchAtBase =
+            branch !== null &&
+            (yield* gitDriver
+              .resolveCommit({ cwd: project.workspaceRoot, revision: `refs/heads/${branch}` })
+              .pipe(
+                Effect.map((resolved) => resolved.commitSha === base.commitSha),
+                Effect.orElseSucceed(() => false),
+              ));
+          workspaceStrategy = {
+            type: "worktree",
+            baseRef: branchAtBase ? branch : base.commitSha,
+            startFromOrigin: false,
+          };
+        }
       }
       const parentNodeId = parentRun.rootNodeId;
       // The command commits the child's preparing run, which only this call

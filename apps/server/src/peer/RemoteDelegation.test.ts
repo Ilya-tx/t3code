@@ -2629,3 +2629,15 @@ it.effect("a task cancelled while the box is unreachable is stopped there after 
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("validateDelegatedBaseRef rejects leading ^ revspec negation with invalid_request", () =>
+  Effect.gen(function* () {
+    const outcome = yield* RemoteDelegation.validateDelegatedBaseRef("worktree", "^HEAD").pipe(
+      Effect.result,
+    );
+    expect(Result.isFailure(outcome)).toBe(true);
+    if (Result.isFailure(outcome)) {
+      expect(outcome.failure.code).toBe("invalid_request");
+    }
+  }),
+);

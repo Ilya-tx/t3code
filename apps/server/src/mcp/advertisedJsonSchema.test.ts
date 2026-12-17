@@ -136,3 +136,16 @@ it("advertises null for t3_queue beforeRunId, which moves a queued message to th
     anyOf: [{ type: "string" }, { type: "null" }],
   });
 });
+
+it("advertises optional baseRef on delegate_task", () => {
+  const schema = advertisedJsonSchema(OrchestratorToolkit.tools.delegate_task) as {
+    properties?: Record<string, unknown>;
+    required?: ReadonlyArray<string>;
+  };
+  expect(schema.properties?.baseRef).toMatchObject({
+    type: "string",
+    description: expect.any(String),
+  });
+  expect(schema.properties?.baseRef).not.toHaveProperty("anyOf");
+  expect(schema.required ?? []).not.toContain("baseRef");
+});

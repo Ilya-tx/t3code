@@ -2849,6 +2849,258 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       ),
   );
 
+  describe("delegateTask worktree baseRef", () => {
+    const initBaseRefRepo = Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const workspaceRoot = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-baseref-" }),
+      );
+      for (const args of [
+        ["init", "-b", "main"],
+        ["config", "user.email", "delegate@example.test"],
+        ["config", "user.name", "Delegate"],
+        ["commit", "--allow-empty", "-m", "main"],
+        ["checkout", "-b", "release"],
+        ["commit", "--allow-empty", "-m", "release"],
+        ["checkout", "main"],
+      ]) {
+        yield* git.execute({ operation: "delegate-baseref-test", cwd: workspaceRoot, args });
+      }
+      return workspaceRoot;
+    });
+
+    const baseRefLayer = (input: {
+      readonly workspaceRoot: string;
+      readonly commands: Array<OrchestrationV2ServerCommand>;
+      readonly gitCalls?: Array<string>;
+    }) => {
+      const task = makeSubagent({
+        id: taskId,
+        threadId: parentThreadId,
+        childThreadId,
+        providerInstanceId: codexInstanceId,
+        model: "gpt-5.4",
+        status: "running",
+      });
+      return layerOrchestratorMcp({
+        providers: [
+          providerSnapshot({
+            instanceId: codexInstanceId,
+            driver: ProviderDriverKind.make("codex"),
+            model: "gpt-5.4",
+          }),
+        ],
+        adapterInstanceIds: [codexInstanceId],
+        wrapThreads: (real) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...real,
+            hasReceipt: () => Effect.succeed(false),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? (() => {
+                      const parent = parentProjection(input.commands.length > 0 ? [task] : []);
+                      return {
+                        ...parent,
+                        thread: { ...parent.thread, worktreePath: null, branch: "main" },
+                      };
+                    })()
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                input.commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [subagentUpdatedEvent(1, task)],
+                };
+              }),
+          }),
+        wrapProjects: (real) =>
+          ProjectService.ProjectService.of({
+            ...real,
+            getById: () =>
+              Effect.succeedSome(
+                makeProject({ id: projectId, title: "parent", workspaceRoot: input.workspaceRoot }),
+              ),
+          }),
+        wrapThreadLaunch: (real) =>
+          ThreadLaunchService.ThreadLaunchService.of({
+            ...real,
+            isNonGitProject: () => Effect.succeed(false),
+            ...(input.gitCalls === undefined
+              ? {}
+              : {
+                  checkWorktreeBase: (checkInput) => {
+                    input.gitCalls!.push("threadLaunch.checkWorktreeBase");
+                    return real.checkWorktreeBase(checkInput);
+                  },
+                }),
+          }),
+        ...(input.gitCalls === undefined
+          ? {}
+          : {
+              wrapGit: (real) =>
+                GitVcsDriver.GitVcsDriver.of({
+                  ...real,
+                  execute: (execInput) => {
+                    input.gitCalls!.push(`execute:${execInput.args.join(" ")}`);
+                    return real.execute(execInput);
+                  },
+                  resolveCommit: (resolveInput) => {
+                    input.gitCalls!.push(`resolveCommit:${resolveInput.revision}`);
+                    return Effect.succeed({
+                      commitSha: "1111111111111111111111111111111111111111",
+                    });
+                  },
+                  resolveBranchName: (cwd, refName) => {
+                    input.gitCalls!.push(`resolveBranchName:${refName}`);
+                    return real.resolveBranchName(cwd, refName);
+                  },
+                  listLocalBranchNames: (cwd) => {
+                    input.gitCalls!.push("listLocalBranchNames");
+                    return real.listLocalBranchNames(cwd);
+                  },
+                  listRefs: (listInput) => {
+                    input.gitCalls!.push("listRefs");
+                    return real.listRefs(listInput);
+                  },
+                }),
+            }),
+      });
+    };
+
+    it.effect("resolves an explicit baseRef and dispatches it in workspaceStrategy", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const workspaceRoot = yield* initBaseRefRepo;
+          const commands: Array<OrchestrationV2ServerCommand> = [];
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const result = yield* service
+              .delegateTask(scope, {
+                task: "Prepare release hotfix.",
+                isolation: "worktree",
+                baseRef: "release",
+                mode: "async",
+                clientRequestId: "worktree-explicit-baseref",
+              })
+              .pipe(Effect.result);
+            assert.isTrue(
+              Result.isSuccess(result),
+              `explicit baseRef was refused: ${Result.isFailure(result) ? result.failure.message : ""}`,
+            );
+            assert.equal(commands.length, 1);
+            assert.deepEqual((commands[0] as { workspaceStrategy?: unknown }).workspaceStrategy, {
+              type: "worktree",
+              baseRef: "release",
+              startFromOrigin: false,
+            });
+          }).pipe(Effect.provide(baseRefLayer({ workspaceRoot, commands })));
+        }),
+      ),
+    );
+
+    it.effect.each([
+      { label: 'isolation: "shared"', isolation: "shared" as const },
+      { label: "omitted isolation", isolation: undefined },
+    ])("rejects baseRef with $label before dispatching", ({ label, isolation }) =>
+      Effect.gen(function* () {
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const gitCalls: Array<string> = [];
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const outcome = yield* service
+            .delegateTask(scope, {
+              task: "Inspect release branch.",
+              ...(isolation === undefined ? {} : { isolation }),
+              baseRef: "release",
+              mode: "async",
+              clientRequestId: `baseref-wrong-isolation-${isolation ?? "omitted"}`,
+            })
+            .pipe(Effect.result);
+          assert.isTrue(
+            Result.isFailure(outcome),
+            `expected baseRef with ${label} to fail with invalid_request`,
+          );
+          if (Result.isFailure(outcome)) {
+            assert.equal(outcome.failure.code, "invalid_request");
+          }
+          assert.deepEqual(gitCalls, []);
+          assert.deepEqual(commands, []);
+        }).pipe(Effect.provide(baseRefLayer({ workspaceRoot: "/work/repo", commands, gitCalls })));
+      }),
+    );
+
+    it.effect.each([
+      { label: "lone dash", baseRef: "-" },
+      { label: "option flag", baseRef: "--upload-pack=evil" },
+      { label: "revspec search", baseRef: ":/x" },
+      { label: "embedded newline", baseRef: "main\n--upload-pack=evil" },
+      { label: "NUL control character", baseRef: "main\u0000evil" },
+    ])(
+      "rejects $label baseRef with invalid_request before calling git or dispatching",
+      ({ label, baseRef }) =>
+        Effect.gen(function* () {
+          const commands: Array<OrchestrationV2ServerCommand> = [];
+          const gitCalls: Array<string> = [];
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const outcome = yield* service
+              .delegateTask(scope, {
+                task: "Attempt unsafe baseRef.",
+                isolation: "worktree",
+                baseRef,
+                mode: "async",
+                clientRequestId: `baseref-unsafe-${label}`,
+              })
+              .pipe(Effect.result);
+            assert.isTrue(
+              Result.isFailure(outcome),
+              `expected ${label} baseRef to fail with invalid_request`,
+            );
+            if (Result.isFailure(outcome)) {
+              assert.equal(outcome.failure.code, "invalid_request");
+            }
+            assert.deepEqual(gitCalls, []);
+            assert.deepEqual(commands, []);
+          }).pipe(
+            Effect.provide(baseRefLayer({ workspaceRoot: "/work/repo", commands, gitCalls })),
+          );
+        }),
+    );
+
+    it.effect("rejects a non-existent baseRef before dispatching", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const workspaceRoot = yield* initBaseRefRepo;
+          const commands: Array<OrchestrationV2ServerCommand> = [];
+          yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const outcome = yield* service
+              .delegateTask(scope, {
+                task: "Run on missing baseRef.",
+                isolation: "worktree",
+                baseRef: "does-not-exist",
+                mode: "async",
+                clientRequestId: "worktree-missing-baseref",
+              })
+              .pipe(Effect.result);
+            assert.isTrue(
+              Result.isFailure(outcome),
+              "expected non-existent baseRef to fail before dispatching",
+            );
+            if (Result.isFailure(outcome)) {
+              assert.equal(outcome.failure.code, "invalid_request");
+            }
+            assert.deepEqual(commands, []);
+          }).pipe(Effect.provide(baseRefLayer({ workspaceRoot, commands })));
+        }),
+      ),
+    );
+  });
+
   it.effect("driver-only delegation skips an instance the project turned off", () =>
     Effect.gen(function* () {
       const altInstanceId = ProviderInstanceId.make("codex-alt");
