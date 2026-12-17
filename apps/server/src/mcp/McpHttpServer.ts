@@ -1726,6 +1726,25 @@ export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceScreenshotRegistration,
 );
 
+export const layerPhase2Toolkits = Layer.mergeAll(
+  servedToolkitRegistration(
+    Phase2McpToolkits.toolkits.control.toolkit,
+    Phase2McpToolkits.toolkits.control.handlers,
+  ),
+  servedToolkitRegistration(
+    Phase2McpToolkits.toolkits.search.toolkit,
+    Phase2McpToolkits.toolkits.search.handlers,
+  ),
+  servedToolkitRegistration(
+    Phase2McpToolkits.toolkits.failover.toolkit,
+    Phase2McpToolkits.toolkits.failover.handlers,
+  ),
+  servedToolkitRegistration(
+    Phase2McpToolkits.toolkits.automation.toolkit,
+    Phase2McpToolkits.toolkits.automation.handlers,
+  ),
+).pipe(Layer.provide(Phase2McpToolkits.layerServices));
+
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
  * around `callTool` as the auth middleware does for each /mcp request.
@@ -1776,7 +1795,7 @@ export const layerTools = Layer.mergeAll(
   layerHtmlToolkit,
   layerMessageToolkit,
   layerBoardToolkit,
-  Phase2McpToolkits.layer,
+  layerPhase2Toolkits,
 );
 
 const enabledWhenFallbackClient = {

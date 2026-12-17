@@ -7120,6 +7120,186 @@
       }
     ]
   ],
+  "c64dc6177aadc324": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Respondeu a ", ["count"], " aprovação secundária"],
+        "other": ["Respondeu a ", ["count"], " aprovações secundárias"]
+      }
+    ]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou responder a ", ["count"], " aprovação secundária"],
+        "other": ["Tentou responder a ", ["count"], " aprovações secundárias"]
+      }
+    ]
+  ],
+  "dc78de041c12a7d0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Reconciliou ", ["count"], " aresta de tarefa"],
+        "other": ["Reconciliou ", ["count"], " arestas de tarefa"]
+      }
+    ]
+  ],
+  "dd0498072910917f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou reconciliar ", ["count"], " aresta de tarefa"],
+        "other": ["Tentou reconciliar ", ["count"], " arestas de tarefa"]
+      }
+    ]
+  ],
+  "eeb1e2222dbdd235": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Executou ", ["count"], " ferramenta MCP com segredos"],
+        "other": ["Executou ", ["count"], " ferramentas MCP com segredos"]
+      }
+    ]
+  ],
+  "0d108c2099e84e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou executar ", ["count"], " ferramenta MCP com segredos"],
+        "other": ["Tentou executar ", ["count"], " ferramentas MCP com segredos"]
+      }
+    ]
+  ],
+  "6f3487f751641bb2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Pesquisou no histórico de sessões ", ["count"], " vez"],
+        "other": ["Pesquisou no histórico de sessões ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "e21151f3a60c2734": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou pesquisar no histórico de sessões ", ["count"], " vez"],
+        "other": ["Tentou pesquisar no histórico de sessões ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "dbeaed392d764a29": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Verificou o status de failover de conta ", ["count"], " vez"],
+        "other": ["Verificou o status de failover de conta ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou verificar o status de failover de conta ", ["count"], " vez"],
+        "other": ["Tentou verificar o status de failover de conta ", ["count"], " vezes"]
+      }
+    ]
+  ],
+  "877be136240c1df3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Gerenciou ", ["count"], " gatilho de automação"],
+        "other": ["Gerenciou ", ["count"], " gatilhos de automação"]
+      }
+    ]
+  ],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou gerenciar ", ["count"], " gatilho de automação"],
+        "other": ["Tentou gerenciar ", ["count"], " gatilhos de automação"]
+      }
+    ]
+  ],
+  "cb1e4a78186f70f3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Desativou ", ["count"], " automação"],
+        "other": ["Desativou ", ["count"], " automações"]
+      }
+    ]
+  ],
+  "897316ce2d361ee8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou desativar ", ["count"], " automação"],
+        "other": ["Tentou desativar ", ["count"], " automações"]
+      }
+    ]
+  ],
+  "53ca7dac1079bc7c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Leu ", ["count"], " memória de automação"],
+        "other": ["Leu ", ["count"], " memórias de automação"]
+      }
+    ]
+  ],
+  "a00c927b55f8a477": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou ler ", ["count"], " memória de automação"],
+        "other": ["Tentou ler ", ["count"], " memórias de automação"]
+      }
+    ]
+  ],
+  "085fd876c27f62cf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Atualizou ", ["count"], " memória de automação"],
+        "other": ["Atualizou ", ["count"], " memórias de automação"]
+      }
+    ]
+  ],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentou atualizar ", ["count"], " memória de automação"],
+        "other": ["Tentou atualizar ", ["count"], " memórias de automação"]
+      }
+    ]
+  ],
   "5887433c45d03e78": "Thread copiada",
   "f8dd92a3549f906f": "Falha ao copiar a thread",
   "86dc00963b0c0848": "Link do PR copiado",
@@ -8071,7 +8251,13 @@
   "82aeb2358dc16045": ["Aguardando ", ["groups"]],
   "1bd9dfcadea4c554": ["Executando ", ["groups"]],
   "5caab9cd43475707": ["Aguardando você · ", ["kind"]],
-  "ece450a743ee54dc": ["Aguardando você · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "Aguardando você · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Precisa de você",
   "94d9357656f20c22": ["Aguardando você · ", ["tasks"]],
   "d0a56145cb89b208": "Aguardando um subagente",
@@ -13539,7 +13725,10 @@
     [
       "count",
       "plural",
-      { "one": [["count"], " pasta inativa"], "other": [["count"], " pastas inativas"] }
+      {
+        "one": [["count"], " pasta inativa"],
+        "other": [["count"], " pastas inativas"]
+      }
     ]
   ],
   "97979066245a093e": ["Mostrar mais ", ["count"]],
@@ -13641,7 +13830,14 @@
   "9f93cd2411723c4a": "Toque e segure uma thread. Escolha “Mais” → “Adicionar ao grupo” ou, se já estiver em um grupo, “Mais” → “Grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "3842b7c563d94e76": "Toque e segure uma thread. Em “Mais” e depois “Organizar”, se aparecer, escolha “Adicionar ao grupo” ou “Mover para o grupo”. Forks e threads iniciadas pelo agente entram automaticamente. Os subagentes ficam separados.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " thread"], "other": [["shown"], " threads"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " thread"],
+        "other": [["shown"], " threads"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests: ", ["count"]],
   "3e9a8eef15d24479": "Mostra as threads do grupo.",

@@ -7159,6 +7159,194 @@
       }
     ]
   ],
+  "c64dc6177aadc324": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Réponse envoyée à ", ["count"], " approbation enfant"],
+        "other": ["Réponse envoyée à ", ["count"], " approbations enfants"]
+      }
+    ]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de réponse à ", ["count"], " approbation enfant"],
+        "other": ["Tentative de réponse à ", ["count"], " approbations enfants"]
+      }
+    ]
+  ],
+  "dc78de041c12a7d0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " lien de tâche réconcilié"],
+        "other": [["count"], " liens de tâche réconciliés"]
+      }
+    ]
+  ],
+  "dd0498072910917f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de réconciliation de ", ["count"], " lien de tâche"],
+        "other": ["Tentative de réconciliation de ", ["count"], " liens de tâche"]
+      }
+    ]
+  ],
+  "eeb1e2222dbdd235": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " outil MCP à secrets exécuté"],
+        "other": [["count"], " outils MCP à secrets exécutés"]
+      }
+    ]
+  ],
+  "0d108c2099e84e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative d’exécution de ", ["count"], " outil MCP à secrets"],
+        "other": ["Tentative d’exécution de ", ["count"], " outils MCP à secrets"]
+      }
+    ]
+  ],
+  "6f3487f751641bb2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Historique des sessions recherché ", ["count"], " fois"],
+        "other": ["Historique des sessions recherché ", ["count"], " fois"]
+      }
+    ]
+  ],
+  "e21151f3a60c2734": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de recherche dans l’historique des sessions ", ["count"], " fois"],
+        "other": ["Tentative de recherche dans l’historique des sessions ", ["count"], " fois"]
+      }
+    ]
+  ],
+  "dbeaed392d764a29": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["État du basculement de compte vérifié ", ["count"], " fois"],
+        "other": ["État du basculement de compte vérifié ", ["count"], " fois"]
+      }
+    ]
+  ],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Tentative de vérification de l’état du basculement de compte ",
+          ["count"],
+          " fois"
+        ],
+        "other": [
+          "Tentative de vérification de l’état du basculement de compte ",
+          ["count"],
+          " fois"
+        ]
+      }
+    ]
+  ],
+  "877be136240c1df3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " déclencheur d’automatisation géré"],
+        "other": [["count"], " déclencheurs d’automatisation gérés"]
+      }
+    ]
+  ],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de gestion de ", ["count"], " déclencheur d’automatisation"],
+        "other": ["Tentative de gestion de ", ["count"], " déclencheurs d’automatisation"]
+      }
+    ]
+  ],
+  "cb1e4a78186f70f3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " automatisation désactivée"],
+        "other": [["count"], " automatisations désactivées"]
+      }
+    ]
+  ],
+  "897316ce2d361ee8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de désactivation de ", ["count"], " automatisation"],
+        "other": ["Tentative de désactivation de ", ["count"], " automatisations"]
+      }
+    ]
+  ],
+  "53ca7dac1079bc7c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " mémoire d’automatisation lue"],
+        "other": [["count"], " mémoires d’automatisation lues"]
+      }
+    ]
+  ],
+  "a00c927b55f8a477": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de lecture de ", ["count"], " mémoire d’automatisation"],
+        "other": ["Tentative de lecture de ", ["count"], " mémoires d’automatisation"]
+      }
+    ]
+  ],
+  "085fd876c27f62cf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " mémoire d’automatisation mise à jour"],
+        "other": [["count"], " mémoires d’automatisation mises à jour"]
+      }
+    ]
+  ],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de mise à jour de ", ["count"], " mémoire d’automatisation"],
+        "other": ["Tentative de mise à jour de ", ["count"], " mémoires d’automatisation"]
+      }
+    ]
+  ],
   "5887433c45d03e78": "Fil copié",
   "f8dd92a3549f906f": "Échec de la copie du fil",
   "86dc00963b0c0848": "Lien de la PR copié",
@@ -8118,7 +8306,13 @@
   "82aeb2358dc16045": ["En attente de ", ["groups"]],
   "1bd9dfcadea4c554": ["Exécution de ", ["groups"]],
   "5caab9cd43475707": ["En attente de toi · ", ["kind"]],
-  "ece450a743ee54dc": ["En attente de toi · ", { "i": 1, "v": "v" }],
+  "ece450a743ee54dc": [
+    "En attente de toi · ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3e1325a7c4923f84": "Attend ton action",
   "94d9357656f20c22": ["En attente de toi · ", ["tasks"]],
   "d0a56145cb89b208": "En attente d’un sous-agent",
@@ -13592,7 +13786,10 @@
     [
       "count",
       "plural",
-      { "one": [["count"], " dossier inactif"], "other": [["count"], " dossiers inactifs"] }
+      {
+        "one": [["count"], " dossier inactif"],
+        "other": [["count"], " dossiers inactifs"]
+      }
     ]
   ],
   "97979066245a093e": ["Afficher ", ["count"], " de plus"],
@@ -13694,7 +13891,14 @@
   "9f93cd2411723c4a": "Appuyez longuement sur un fil. Choisissez « Plus » → « Ajouter au groupe » ou, s’il est déjà groupé, « Plus » → « Groupe ». Les forks et les fils lancés par l’agent rejoignent automatiquement le groupe. Les sous-agents restent à part.",
   "3842b7c563d94e76": "Appuyez longuement sur un fil. Dans « Plus » puis « Organiser » si présent, choisissez « Ajouter au groupe » ou « Déplacer vers le groupe ». Les forks et les fils lancés par l’agent rejoignent automatiquement le groupe. Les sous-agents restent à part.",
   "47cd1f3aafc890ef": [
-    ["count", "plural", { "one": [["shown"], " fil"], "other": [["shown"], " fils"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["shown"], " fil"],
+        "other": [["shown"], " fils"]
+      }
+    ]
   ],
   "5ca008b1629ffacb": ["Pull requests : ", ["count"]],
   "3e9a8eef15d24479": "Affiche les fils du groupe.",

@@ -1,8 +1,9 @@
 import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
-  ScopedSearchInput,
+  ProjectId,
   ScopedSearchResult,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -11,14 +12,28 @@ import { Tool, Toolkit } from "effect/ai";
 import * as SearchService from "../../../phase2/search/service.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
+const describedString = <A, RD, RE>(schema: Schema.Codec<A, string, RD, RE>, description: string) =>
+  Schema.String.annotate({ description }).pipe(Schema.decodeTo(schema));
+
 const SessionSearchTool = Tool.make("t3_session_search", {
   description:
-    "Search provider-neutral session history (messages, turn items, and subagents) within your granted project scope. Returns redacted snippets and provenance metadata. Pass `environmentId` to search a linked machine.",
+    "FTS5 search across Claude, Codex, and Antigravity sessions (messages, turn items, subagents) inside your granted sensitivity scope. Prefer over t3_thread_search for subagents, tool output, or cross-provider history. Unknown provenance or revoked grants return SUPPRESS_ALL (fail closed); never read raw transcripts or SQLite.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
-    query: ScopedSearchInput.fields.query,
-    projectIds: ScopedSearchInput.fields.projectIds,
-    limit: ScopedSearchInput.fields.limit,
+    query: describedString(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+      "FTS5 query (supports _.-/+ tokens, <=200 chars).",
+    ),
+    projectIds: Schema.optionalKey(
+      Schema.Array(ProjectId).annotate({
+        description: "Restrict to granted projects; omit for caller scope.",
+      }),
+    ),
+    limit: Schema.optionalKey(
+      Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })).annotate({
+        description: "Max hits (1-50).",
+      }),
+    ),
   }),
   success: ScopedSearchResult,
   failure: OrchestratorMcpFailure,
@@ -29,7 +44,7 @@ const SessionSearchTool = Tool.make("t3_session_search", {
     SqlClient.SqlClient,
   ],
 })
-  .annotate(Tool.Title, "Search scoped session history")
+  .annotate(Tool.Title, "Search indexed sessions")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);

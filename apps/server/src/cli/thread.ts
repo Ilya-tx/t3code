@@ -12,6 +12,7 @@ import {
   ProjectId,
   RunId,
   RuntimeRequestId,
+  ScopedSearchResult,
   ThreadId,
   TrimmedNonEmptyString,
   type OrchestratorMcpThreadDetail,
@@ -1034,6 +1035,10 @@ const modelOptionFlag = Flag.String("option").pipe(
 
 const decodeThreadIdValue = Schema.decodeUnknownEffect(ThreadId);
 const decodeTitle = Schema.decodeUnknownEffect(TrimmedNonEmptyString);
+const decodeSearchQuery = Schema.decodeUnknownEffect(
+  TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+);
+const SearchLimit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }));
 const decodeThreadId = (value: string) =>
   decodeThreadIdValue(value.trim()).pipe(
     Effect.mapError(
@@ -1432,13 +1437,86 @@ const threadConfigureCommand = Command.make("configure", {
   ),
 );
 
+const threadSearchCommand = Command.make("search", {
+  ...projectLocationFlags,
+  query: Argument.String("query").pipe(
+    Argument.withDescription("FTS5 search query across indexed sessions (<=200 chars)."),
+  ),
+  project: Flag.String("project").pipe(
+    Flag.withDescription(
+      "Restrict results to a project id or a path inside a project. Repeat for more.",
+    ),
+    Flag.atLeast(0),
+  ),
+  limit: Flag.Int("limit").pipe(
+    Flag.withSchema(SearchLimit),
+    Flag.withDescription("Maximum number of hits to return (1-50)."),
+    Flag.optional,
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Search indexed cross-provider session history within your granted project scope.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const query = yield* decodeSearchQuery(flags.query).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ThreadUsageError({
+              detail: "The search query must be non-empty and at most 200 characters.",
+              cause,
+            }),
+        ),
+      );
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.search")(function* (tools) {
+          const projectIds =
+            flags.project.length === 0
+              ? undefined
+              : yield* Effect.forEach(flags.project, (identifier) =>
+                  Effect.map(resolveProject(tools, identifier), (project) => project.id),
+                );
+          const result = yield* tools.call(
+            "t3_session_search",
+            {
+              query,
+              ...(projectIds === undefined ? {} : { projectIds }),
+              ...Option.match(flags.limit, {
+                onNone: () => ({}),
+                onSome: (limit) => ({ limit }),
+              }),
+            },
+            ScopedSearchResult,
+          );
+          if (flags.json) {
+            return yield* printJson(result);
+          }
+          if (result.verificationState === "SUPPRESS_ALL") {
+            return yield* Console.log(
+              "Search results suppressed because the grant or provenance scope is restricted.",
+            );
+          }
+          for (const hit of result.hits) {
+            yield* Console.log(
+              `${hit.threadId}  ${hit.providerDriver.padEnd(11)}  ${hit.sourceKind.padEnd(9)}  ${hit.snippet}`,
+            );
+          }
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
-  Command.withDescription("Start, message, and read threads on the running server."),
+  Command.withDescription("Start, message, search, and read threads on the running server."),
   Command.withSubcommands([
     threadListCommand,
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
     threadConfigureCommand,
+    threadSearchCommand,
   ]),
 );

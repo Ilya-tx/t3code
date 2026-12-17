@@ -11,13 +11,19 @@ import { Tool, Toolkit } from "effect/ai";
 import * as FailoverService from "../../../phase2/failover/service.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
+const describedString = <A, RD, RE>(schema: Schema.Codec<A, string, RD, RE>, description: string) =>
+  Schema.String.annotate({ description }).pipe(Schema.decodeTo(schema));
+
 const AccountFailoverStatusTool = Tool.make("t3_account_failover_status", {
   description:
-    "Read a thread's multi-account failover state, active handle, account and human-override epochs, and active cooldowns for a provider driver. Omit `threadId` for this thread.",
+    "Read multi-account failover state for a thread: active opaque handleId, accountEpoch, humanFloorEpoch, state (BOUND..PAUSED_EXHAUSTED), and resetsAt cooldowns. Check on rate limits before retrying. On PAUSED_EXHAUSTED or human override floor, report resetsAt and pause; never switch models silently.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
-    threadId: Schema.optional(ThreadId),
-    providerDriver: ProviderDriverKind,
+    threadId: Schema.optionalKey(describedString(ThreadId, "Omit for this thread.")),
+    providerDriver: describedString(
+      ProviderDriverKind,
+      "Driver slug: claudeAgent, codex, or antigravity.",
+    ),
   }),
   success: FailoverStatus,
   failure: OrchestratorMcpFailure,

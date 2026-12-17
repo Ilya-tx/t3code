@@ -41,7 +41,7 @@ const modelForDriver = (driver: ProviderDriverKind) => {
     case CODEX_DRIVER:
       return "codex-default";
     case ANTIGRAVITY_DRIVER:
-      return "gemini-pro-neon";
+      return "antigravity-default";
     default:
       return "default-model";
   }

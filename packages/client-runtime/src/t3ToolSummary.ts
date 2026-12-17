@@ -2716,6 +2716,213 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "approval-respond": {
+      const count = countEntities(entityIds("requestId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Responded to ${{ count }} child approval`,
+                other: part`Responded to ${{ count }} child approvals`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to respond to ${{ count }} child approval`,
+                other: part`Tried to respond to ${{ count }} child approvals`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "edge-reconcile": {
+      const count = countEntities(entityIds("edgeId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Reconciled ${{ count }} task edge`,
+                other: part`Reconciled ${{ count }} task edges`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to reconcile ${{ count }} task edge`,
+                other: part`Tried to reconcile ${{ count }} task edges`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "mcp-exec": {
+      const count = countEntities(entityIds("operationId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Ran ${{ count }} secret-scoped MCP tool`,
+                other: part`Ran ${{ count }} secret-scoped MCP tools`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to run ${{ count }} secret-scoped MCP tool`,
+                other: part`Tried to run ${{ count }} secret-scoped MCP tools`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "session-search": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Searched session history ${{ count }} time`,
+                other: part`Searched session history ${{ count }} times`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to search session history ${{ count }} time`,
+                other: part`Tried to search session history ${{ count }} times`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "account-failover-status": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Checked account failover status ${{ count }} time`,
+                other: part`Checked account failover status ${{ count }} times`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to check account failover status ${{ count }} time`,
+                other: part`Tried to check account failover status ${{ count }} times`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "automation-trigger": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Managed ${{ count }} automation trigger`,
+                other: part`Managed ${{ count }} automation triggers`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to manage ${{ count }} automation trigger`,
+                other: part`Tried to manage ${{ count }} automation triggers`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "automation-disable": {
+      const count = countEntities(entityIds("taskId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Disabled ${{ count }} automation`,
+                other: part`Disabled ${{ count }} automations`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to disable ${{ count }} automation`,
+                other: part`Tried to disable ${{ count }} automations`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "automation-memory-read": {
+      const count = countEntities(entityIds("taskId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Read ${{ count }} automation memory`,
+                other: part`Read ${{ count }} automation memories`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to read ${{ count }} automation memory`,
+                other: part`Tried to read ${{ count }} automation memories`,
+              },
+            )}`,
+          );
+      break;
+    }
+    case "automation-memory-write": {
+      const count = countEntities(entityIds("taskId"));
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Updated ${{ count }} automation memory`,
+                other: part`Updated ${{ count }} automation memories`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to update ${{ count }} automation memory`,
+                other: part`Tried to update ${{ count }} automation memories`,
+              },
+            )}`,
+          );
+      break;
+    }
   }
   return { label, failedCount };
 }

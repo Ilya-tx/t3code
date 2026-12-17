@@ -82,6 +82,10 @@ import { HtmlToolkit } from "../../apps/server/src/mcp/toolkits/html/tools.ts";
 import { IssuesToolkit } from "../../apps/server/src/mcp/toolkits/issues/tools.ts";
 import { MessageToolkit } from "../../apps/server/src/mcp/toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
+import { Phase2AutomationToolkit } from "../../apps/server/src/mcp/toolkits/phase2Automation/tools.ts";
+import { Phase2ControlToolkit } from "../../apps/server/src/mcp/toolkits/phase2Control/tools.ts";
+import { Phase2FailoverToolkit } from "../../apps/server/src/mcp/toolkits/phase2Failover/tools.ts";
+import { Phase2SearchToolkit } from "../../apps/server/src/mcp/toolkits/phase2Search/tools.ts";
 import { PreviewToolkit } from "../../apps/server/src/mcp/toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "../../apps/server/src/mcp/toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "../../apps/server/src/mcp/toolkits/project/tools.ts";
@@ -562,6 +566,10 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   DeviceToolkit,
   HtmlToolkit,
   MessageToolkit,
+  Phase2ControlToolkit,
+  Phase2SearchToolkit,
+  Phase2FailoverToolkit,
+  Phase2AutomationToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const t3InputDecoders = new Map(

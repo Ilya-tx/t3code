@@ -2651,6 +2651,186 @@
       }
     ]
   ],
+  "c64dc6177aadc324": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Respondió a ", ["count"], " aprobación secundaria"],
+        "other": ["Respondió a ", ["count"], " aprobaciones secundarias"]
+      }
+    ]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó responder a ", ["count"], " aprobación secundaria"],
+        "other": ["Intentó responder a ", ["count"], " aprobaciones secundarias"]
+      }
+    ]
+  ],
+  "dc78de041c12a7d0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Reconcilió ", ["count"], " enlace de tarea"],
+        "other": ["Reconcilió ", ["count"], " enlaces de tarea"]
+      }
+    ]
+  ],
+  "dd0498072910917f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó reconciliar ", ["count"], " enlace de tarea"],
+        "other": ["Intentó reconciliar ", ["count"], " enlaces de tarea"]
+      }
+    ]
+  ],
+  "eeb1e2222dbdd235": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Ejecutó ", ["count"], " herramienta MCP con secretos"],
+        "other": ["Ejecutó ", ["count"], " herramientas MCP con secretos"]
+      }
+    ]
+  ],
+  "0d108c2099e84e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó ejecutar ", ["count"], " herramienta MCP con secretos"],
+        "other": ["Intentó ejecutar ", ["count"], " herramientas MCP con secretos"]
+      }
+    ]
+  ],
+  "6f3487f751641bb2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Buscó en el historial de sesiones ", ["count"], " vez"],
+        "other": ["Buscó en el historial de sesiones ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "e21151f3a60c2734": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó buscar en el historial de sesiones ", ["count"], " vez"],
+        "other": ["Intentó buscar en el historial de sesiones ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "dbeaed392d764a29": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Comprobó el estado de conmutación de cuentas ", ["count"], " vez"],
+        "other": ["Comprobó el estado de conmutación de cuentas ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " vez"],
+        "other": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "877be136240c1df3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Gestionó ", ["count"], " disparador de automatización"],
+        "other": ["Gestionó ", ["count"], " disparadores de automatización"]
+      }
+    ]
+  ],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó gestionar ", ["count"], " disparador de automatización"],
+        "other": ["Intentó gestionar ", ["count"], " disparadores de automatización"]
+      }
+    ]
+  ],
+  "cb1e4a78186f70f3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Desactivó ", ["count"], " automatización"],
+        "other": ["Desactivó ", ["count"], " automatizaciones"]
+      }
+    ]
+  ],
+  "897316ce2d361ee8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó desactivar ", ["count"], " automatización"],
+        "other": ["Intentó desactivar ", ["count"], " automatizaciones"]
+      }
+    ]
+  ],
+  "53ca7dac1079bc7c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Leyó ", ["count"], " memoria de automatización"],
+        "other": ["Leyó ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "a00c927b55f8a477": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó leer ", ["count"], " memoria de automatización"],
+        "other": ["Intentó leer ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "085fd876c27f62cf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Actualizó ", ["count"], " memoria de automatización"],
+        "other": ["Actualizó ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó actualizar ", ["count"], " memoria de automatización"],
+        "other": ["Intentó actualizar ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
   "5887433c45d03e78": "Hilo copiado",
   "f8dd92a3549f906f": "No se pudo copiar el hilo",
   "86dc00963b0c0848": "Enlace de la PR copiado",
@@ -10898,7 +11078,10 @@
     [
       "count",
       "plural",
-      { "one": [["count"], " carpeta inactiva"], "other": [["count"], " carpetas inactivas"] }
+      {
+        "one": [["count"], " carpeta inactiva"],
+        "other": [["count"], " carpetas inactivas"]
+      }
     ]
   ],
   "97979066245a093e": ["Mostrar ", ["count"], " más"],
@@ -22929,7 +23112,10 @@
   "7378cc45da66e5cd": "Se cambió a otra cuenta",
   "9e923c9cd8e46730": [
     "Continuando con ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " tras alcanzar un límite de uso."
   ],
   "4696e6a4a0b1fccb": "Requiere tu revisión",

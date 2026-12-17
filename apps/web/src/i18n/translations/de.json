@@ -2666,6 +2666,186 @@
       }
     ]
   ],
+  "c64dc6177aadc324": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " untergeordnete Genehmigung beantwortet"],
+        "other": [["count"], " untergeordnete Genehmigungen beantwortet"]
+      }
+    ]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " untergeordnete Genehmigung zu beantworten"],
+        "other": ["Versucht, ", ["count"], " untergeordnete Genehmigungen zu beantworten"]
+      }
+    ]
+  ],
+  "dc78de041c12a7d0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Aufgabenkante abgeglichen"],
+        "other": [["count"], " Aufgabenkanten abgeglichen"]
+      }
+    ]
+  ],
+  "dd0498072910917f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Aufgabenkante abzugleichen"],
+        "other": ["Versucht, ", ["count"], " Aufgabenkanten abzugleichen"]
+      }
+    ]
+  ],
+  "eeb1e2222dbdd235": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " geheimnisgebundenes MCP-Tool ausgeführt"],
+        "other": [["count"], " geheimnisgebundene MCP-Tools ausgeführt"]
+      }
+    ]
+  ],
+  "0d108c2099e84e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " geheimnisgebundenes MCP-Tool auszuführen"],
+        "other": ["Versucht, ", ["count"], " geheimnisgebundene MCP-Tools auszuführen"]
+      }
+    ]
+  ],
+  "6f3487f751641bb2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Sitzungsverlauf ", ["count"], "-mal durchsucht"],
+        "other": ["Sitzungsverlauf ", ["count"], "-mal durchsucht"]
+      }
+    ]
+  ],
+  "e21151f3a60c2734": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, Sitzungsverlauf ", ["count"], "-mal zu durchsuchen"],
+        "other": ["Versucht, Sitzungsverlauf ", ["count"], "-mal zu durchsuchen"]
+      }
+    ]
+  ],
+  "dbeaed392d764a29": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Konto-Failover-Status ", ["count"], "-mal geprüft"],
+        "other": ["Konto-Failover-Status ", ["count"], "-mal geprüft"]
+      }
+    ]
+  ],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], "-mal versucht, den Konto-Failover-Status zu prüfen"],
+        "other": [["count"], "-mal versucht, den Konto-Failover-Status zu prüfen"]
+      }
+    ]
+  ],
+  "877be136240c1df3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Automatisierungsauslöser verwaltet"],
+        "other": [["count"], " Automatisierungsauslöser verwaltet"]
+      }
+    ]
+  ],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Automatisierungsauslöser zu verwalten"],
+        "other": ["Versucht, ", ["count"], " Automatisierungsauslöser zu verwalten"]
+      }
+    ]
+  ],
+  "cb1e4a78186f70f3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Automatisierung deaktiviert"],
+        "other": [["count"], " Automatisierungen deaktiviert"]
+      }
+    ]
+  ],
+  "897316ce2d361ee8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Automatisierung zu deaktivieren"],
+        "other": ["Versucht, ", ["count"], " Automatisierungen zu deaktivieren"]
+      }
+    ]
+  ],
+  "53ca7dac1079bc7c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Automatisierungsspeicher gelesen"],
+        "other": [["count"], " Automatisierungsspeicher gelesen"]
+      }
+    ]
+  ],
+  "a00c927b55f8a477": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Automatisierungsspeicher zu lesen"],
+        "other": ["Versucht, ", ["count"], " Automatisierungsspeicher zu lesen"]
+      }
+    ]
+  ],
+  "085fd876c27f62cf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Automatisierungsspeicher aktualisiert"],
+        "other": [["count"], " Automatisierungsspeicher aktualisiert"]
+      }
+    ]
+  ],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Automatisierungsspeicher zu aktualisieren"],
+        "other": ["Versucht, ", ["count"], " Automatisierungsspeicher zu aktualisieren"]
+      }
+    ]
+  ],
   "5887433c45d03e78": "Thread kopiert",
   "f8dd92a3549f906f": "Thread konnte nicht kopiert werden",
   "86dc00963b0c0848": "PR-Link kopiert",
@@ -11033,7 +11213,10 @@
     [
       "count",
       "plural",
-      { "one": [["count"], " inaktiver Ordner"], "other": [["count"], " inaktive Ordner"] }
+      {
+        "one": [["count"], " inaktiver Ordner"],
+        "other": [["count"], " inaktive Ordner"]
+      }
     ]
   ],
   "97979066245a093e": [["count"], " weitere anzeigen"],
@@ -23006,7 +23189,14 @@
   "27534c99e5122dba": ["Bei ", ["event"]],
   "68384502ebdcdcef": "Trigger nicht verfügbar",
   "7378cc45da66e5cd": "Zu einem anderen Konto gewechselt",
-  "9e923c9cd8e46730": ["Weiter mit ", { "i": 1, "v": "v" }, " nach einem Nutzungslimit."],
+  "9e923c9cd8e46730": [
+    "Weiter mit ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " nach einem Nutzungslimit."
+  ],
   "4696e6a4a0b1fccb": "Bitte prüfen",
   "b6b46a9fb4e0cbb5": "Ein Schritt wurde möglicherweise ausgeführt, bevor die Verbindung abbrach. Prüfe ihn, bevor du fortsetzt.",
   "8e6ecb76d11c9279": [["ready"], " von ", ["total"], " bereit"],

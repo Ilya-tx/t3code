@@ -88,7 +88,7 @@ const buildThreadPayloadJson = (
     title: `Thread ${threadId}`,
     providerInstanceId: driver,
     driver,
-    modelSelection: { instanceId: driver, model: "gemini-pro-neon" },
+    modelSelection: { instanceId: driver, model: "default-model" },
     runtimeMode: "full-access",
     interactionMode: "default",
     createdBy: "user",

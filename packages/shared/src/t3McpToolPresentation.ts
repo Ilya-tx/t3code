@@ -97,7 +97,16 @@ export type T3McpToolSummaryAction =
   | "html-render"
   | "send-to-user"
   | "feedback"
-  | "tool-search";
+  | "tool-search"
+  | "approval-respond"
+  | "edge-reconcile"
+  | "mcp-exec"
+  | "session-search"
+  | "account-failover-status"
+  | "automation-trigger"
+  | "automation-disable"
+  | "automation-memory-read"
+  | "automation-memory-write";
 
 export interface T3McpToolDefinition {
   readonly displayName: string;
@@ -488,6 +497,28 @@ const T3_MCP_TOOL_DEFINITIONS = {
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
+  t3_approval_respond: tool(
+    ["Respond to", "Responding to", "Responded to", "a child approval"],
+    "approval-respond",
+  ),
+  t3_edge_reconcile: tool(
+    ["Reconcile", "Reconciling", "Reconciled", "a task edge"],
+    "edge-reconcile",
+  ),
+  t3_mcp_exec: tool(["Run", "Running", "Ran", "a secret-scoped MCP tool"], "mcp-exec"),
+  t3_session_search: tool(["Search", "Searching", "Searched", "session history"], "session-search"),
+  t3_account_failover_status: tool(
+    ["Check", "Checking", "Checked", "account failover status"],
+    "account-failover-status",
+  ),
+  t3_automation_trigger: tool(
+    ["Manage", "Managing", "Managed", "an automation trigger"],
+    "automation-trigger",
+  ),
+  t3_automation_memory: tool(
+    ["Use", "Using", "Used", "automation memory"],
+    "automation-memory-read",
+  ),
 } satisfies Record<string, T3McpToolDefinition>;
 
 /** Every T3 MCP tool with row and summary copy; the server type-checks its toolkits against it. */
@@ -603,6 +634,12 @@ const ACTION_SUMMARIES: Readonly<
     modelSelection === undefined ? "thread-configuration" : "thread-configure",
   schedule_task: ({ scheduledTaskId }) =>
     scheduledTaskId === undefined ? "schedule-create" : "schedule-update",
+  t3_automation_trigger: ({ action }) =>
+    action === "disable" ? "automation-disable" : "automation-trigger",
+  t3_automation_memory: ({ action, contentMd }) =>
+    action === "write" || (action === undefined && contentMd !== undefined)
+      ? "automation-memory-write"
+      : "automation-memory-read",
 };
 
 export function resolveT3McpSummaryAction(
