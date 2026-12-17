@@ -259,11 +259,14 @@ function DerivedAccountPoolRow(props: {
   const activeHandleId =
     activeInstance === undefined ? undefined : AccountHandleId.make(activeInstance.instanceId);
   const pinMatchesThread = activeHandleId === undefined || activeHandleId === pool.pinnedHandleId;
+  // Held, queued, unpermitted, or older hosts omit or clear this, leaving the pool read-only.
+  const canSwitch = status.canSwitchAccount === true;
   // A first pin binds only a never-bound thread; later unpinned epochs have no fence to pin on.
   const pinHandleId =
     props.soleActive &&
     activeHandleId !== undefined &&
     !props.readOnly &&
+    canSwitch &&
     status.state === "BOUND" &&
     status.activeHandleId === null &&
     status.accountEpoch === 0 &&
@@ -277,7 +280,7 @@ function DerivedAccountPoolRow(props: {
     <AccountPoolRow
       pool={pool}
       // A running turn, or a pin other than the thread's current instance, disables Release.
-      readOnly={props.readOnly || status.activeRunId !== null || !pinMatchesThread}
+      readOnly={props.readOnly || !canSwitch || status.activeRunId !== null || !pinMatchesThread}
       commands={props.commands}
       currentHandleId={status.activeHandleId}
       guard={

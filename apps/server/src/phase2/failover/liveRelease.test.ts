@@ -43,7 +43,12 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
-import { makeMessage, messageUpdatedEvent } from "../../../testkit/PersistenceFixtures.ts";
+import {
+  makeMessage,
+  makeRun,
+  messageUpdatedEvent,
+  runEvent,
+} from "../../../testkit/PersistenceFixtures.ts";
 import * as RpcAuthorization from "../../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../../config.ts";
 import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
@@ -390,6 +395,7 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
             providerDriver: CLAUDE_DRIVER,
           });
           assert.strictEqual(statusExit._tag, "Success");
+          assert.deepInclude(statusExit.value, { canSwitchAccount: true });
           assert.deepStrictEqual(
             statusExit.value && {
               activeHandleId: (statusExit.value as { activeHandleId: unknown }).activeHandleId,
@@ -438,6 +444,22 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
           });
           assert.strictEqual(missingEpoch._tag, "Failure");
           assert.strictEqual(firstFailureTag(missingEpoch), "StaleAccountFencedError");
+
+          const failover = yield* FailoverService.AccountFailoverService;
+          yield* failover.recordCooldown({
+            handleId: ACCT_CLAUDE_A,
+            providerDriver: CLAUDE_DRIVER,
+            resetsAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 5 })),
+          });
+          const cooling = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(0),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(firstFailureTag(cooling), "StaleAccountFencedError");
 
           const rowsAfterRejects = yield* sql<{ readonly thread_id: string }>`
             SELECT thread_id FROM phase2_account_epochs WHERE thread_id = ${threadId}
@@ -1054,6 +1076,33 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
             finalProj.runs.find((run) => run.id === turnA.turn.runId)?.status,
             "completed",
           );
+          const held = makeRun(threadId, RunId.make("held-on-a"), now, {
+            ordinal: turnA.turn.runOrdinal + 1,
+            status: "queued",
+            queueHeld: true,
+            queuePosition: 1,
+            providerInstanceId: INSTANCE_CLAUDE_A,
+            modelSelection: finalProj.thread.modelSelection,
+          });
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: [runEvent("held-on-a-created", "run.created", held)] });
+          const heldRelease = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            activeRunId: null,
+            targetHandleId: ACCT_CLAUDE_B,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(firstFailureTag(heldRelease), "StaleAccountFencedError");
+          assert.strictEqual(drainCalls, 0);
+          assert.strictEqual(yield* fenceGuard.activeEpoch(threadId), AccountEpoch.make(1));
+          const heldStatus = yield* callPhase2Ws(WS_METHODS.phase2FailoverGetStatus, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+          });
+          assert.strictEqual(heldStatus._tag, "Success");
+          assert.deepInclude(heldStatus.value, { activeRunId: null, canSwitchAccount: false });
         }).pipe(Effect.scoped, Effect.provide(testLayer));
       }),
   );

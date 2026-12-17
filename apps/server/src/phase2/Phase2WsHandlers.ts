@@ -47,7 +47,6 @@ export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession,
       const control = yield* ControlService.TaskControlService;
       const search = yield* SearchService.ScopedSearchService;
       const failover = yield* FailoverService.AccountFailoverService;
-      const fenceGuard = yield* FailoverService.AdapterFenceGuard;
       const liveFailoverDeps = yield* LiveRelease.captureLiveFailoverDeps;
       const automation = yield* AutomationService.AutomationTriggerService;
       const sessionPrincipalId = wsSearchPrincipalForSession(currentSession);
@@ -65,9 +64,7 @@ export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession,
         [WS_METHODS.phase2SearchGrantScope]: (input) => search.grantScope(input),
         [WS_METHODS.phase2SearchReclassifyScope]: (input) => search.reclassifyScope(input),
         [WS_METHODS.phase2FailoverGetStatus]: (input) =>
-          fenceGuard
-            .activeEpoch(input.threadId)
-            .pipe(Effect.andThen(LiveRelease.getLiveStatus(failover, input, liveFailoverDeps))),
+          LiveRelease.getLiveStatus(failover, input, liveFailoverDeps),
         [WS_METHODS.phase2FailoverSwitchHumanAccount]: (input) =>
           LiveRelease.releaseLiveHumanAccount(failover, input, liveFailoverDeps),
         [WS_METHODS.phase2AutomationIngestEvent]: (input) => automation.ingestEvent(input),

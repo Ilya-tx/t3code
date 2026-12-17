@@ -845,8 +845,14 @@ describe("phase 2 inline slots", () => {
       ];
       const workHandle = AccountHandleId.make("claude_work");
       const spareHandle = AccountHandleId.make("claude_spare");
-      const liveStatus = (overrides: { activeRunId?: RunId | null } = {}) =>
-        fakeCommand(() =>
+      const liveStatus = (
+        overrides: {
+          activeRunId?: RunId | null;
+          canSwitchAccount?: boolean | "absent";
+        } = {},
+      ) => {
+        const { canSwitchAccount = true } = overrides;
+        return fakeCommand(() =>
           Effect.succeed({
             threadId,
             providerDriver: claude,
@@ -857,8 +863,10 @@ describe("phase 2 inline slots", () => {
             state: "BOUND" as const,
             cooldowns: [],
             updatedAt: "2026-12-16T12:00:00.000Z",
+            ...(canSwitchAccount === "absent" ? {} : { canSwitchAccount }),
           }),
         );
+      };
       const rejectSwitch = () =>
         fakeCommand(() => Effect.fail(new FakeRpcError({ reason: "must not be called" })));
 
@@ -873,6 +881,7 @@ describe("phase 2 inline slots", () => {
             humanFloorEpoch: AccountEpoch.make(2),
             activeRunId: null,
             state: "BOUND" as const,
+            canSwitchAccount: true,
             cooldowns: [
               {
                 handleId: spareHandle,
@@ -1107,6 +1116,35 @@ describe("phase 2 inline slots", () => {
         expect(switchHumanAccount.calls).toHaveLength(0);
       });
 
+      it.each([
+        ["an older host without the switch flag", "absent" as const],
+        ["a host that cannot switch now", false],
+      ])("keeps the pool read-only for %s", async (_name, canSwitchAccount) => {
+        using _state = seedPhase2({});
+        const switchHumanAccount = rejectSwitch();
+        await using screen = await renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+            threadId={threadId}
+            commands={{
+              getStatus: liveStatus({ canSwitchAccount }).command,
+              switchHumanAccount: switchHumanAccount.command,
+            }}
+          />,
+        );
+
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect
+          .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
+          .toContain("Work");
+        expect(currentRows(screen)).toEqual([expect.stringContaining("Work")]);
+        await expect.element(screen.getByRole("button", { name: "Release" })).toBeDisabled();
+        expect(switchHumanAccount.calls).toHaveLength(0);
+      });
+
       it("stays quiet without a thread, without permission, or when status fails", async () => {
         using _state = seedPhase2({});
         const denied = liveStatus();
@@ -1206,6 +1244,7 @@ describe("phase 2 inline slots", () => {
           humanFloorEpoch: AccountEpoch.make(1),
         };
         const renderPin = (options: {
+          readonly canSwitchAccount?: boolean | "absent";
           readonly status?: Partial<FailoverStatus>;
           readonly instances?: readonly AccountPoolInstance[];
           readonly readOnly?: boolean;
@@ -1216,6 +1255,12 @@ describe("phase 2 inline slots", () => {
             () => options.answer ?? Effect.succeed(pinned),
             Atom.make(options.maySwitch ?? true),
           );
+          const { canSwitchAccount = true } = options;
+          const status: FailoverStatus = {
+            ...neutral,
+            ...(canSwitchAccount === "absent" ? {} : { canSwitchAccount }),
+            ...options.status,
+          };
           const mounted = renderSlot(
             <AccountPoolSlot
               environmentId={environmentId}
@@ -1223,8 +1268,7 @@ describe("phase 2 inline slots", () => {
               instances={options.instances ?? activeWork}
               threadId={threadId}
               commands={{
-                getStatus: fakeCommand(() => Effect.succeed({ ...neutral, ...options.status }))
-                  .command,
+                getStatus: fakeCommand(() => Effect.succeed(status)).command,
                 switchHumanAccount: switchHumanAccount.command,
               }}
             />,
@@ -1305,6 +1349,8 @@ describe("phase 2 inline slots", () => {
           ["a paused pool", { status: { state: "PAUSED_EXHAUSTED" } }],
           ["a read-only viewer", { readOnly: true }],
           ["no switch permission", { maySwitch: false }],
+          ["an older host without the switch flag", { canSwitchAccount: "absent" }],
+          ["a host that cannot switch now", { canSwitchAccount: false }],
         ])("offers no Pin with %s", async (_name, options) => {
           using _state = seedPhase2({});
           const { switchHumanAccount, mounted } = renderPin(options);

@@ -4,6 +4,7 @@ import {
   isProviderNativeSubagentThread,
   type ProviderDriverKind,
   type SwitchHumanAccountInput,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -47,6 +48,35 @@ const resolveLiveFailoverDeps = Effect.fn("Phase2Failover.resolveLiveDeps")(func
   return { orchestrator, serverSettings, providerInstances };
 });
 
+const readAccountThread = Effect.fn("Phase2Failover.readAccountThread")(function* (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  threadId: ThreadId,
+) {
+  const { thread, runs, runtimeRequests } = yield* orchestrator.getThreadRecords(
+    threadId,
+    ["runs", "runtimeRequests"],
+    {
+      runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+      runtimeRequestStatuses: ["pending"],
+    },
+  );
+  return {
+    projectId: thread.projectId,
+    modelSelection: thread.modelSelection,
+    providerInstanceId: thread.providerInstanceId,
+    isEligible:
+      thread.id === threadId &&
+      thread.deletedAt === null &&
+      thread.archivedAt === null &&
+      !isProviderNativeSubagentThread(thread) &&
+      (thread.handoff === undefined || thread.handoff.state === "failed"),
+    isIdle:
+      !Orchestrator.threadHasUnfinishedWork({ runs, runtimeRequests }) &&
+      thread.limitRecovery == null,
+    activeRunId: runs.findLast(isActiveRun)?.id ?? null,
+  };
+});
+
 const makeReleaseRuntime = (
   deps: CapturedLiveFailoverDeps,
 ): FailoverService.LiveHumanAccountReleaseRuntime | undefined => {
@@ -64,21 +94,7 @@ const makeReleaseRuntime = (
     withThreadLock: (threadId, run) =>
       withOrchestratorThreadLock(threadId, (locked) =>
         run({
-          getThreadState: orchestrator.getThreadRecords(threadId, ["runs", "runtimeRequests"]).pipe(
-            Effect.map(({ thread, runs, runtimeRequests }) => ({
-              projectId: thread.projectId,
-              modelSelection: thread.modelSelection,
-              providerInstanceId: thread.providerInstanceId,
-              isEligible:
-                thread.id === threadId &&
-                thread.deletedAt === null &&
-                thread.archivedAt === null &&
-                !isProviderNativeSubagentThread(thread) &&
-                (thread.handoff === undefined || thread.handoff.state === "failed"),
-              isIdle:
-                !runs.some(isActiveRun) &&
-                !runtimeRequests.some((request) => request.status === "pending"),
-            })),
+          getThreadState: readAccountThread(orchestrator, threadId).pipe(
             Effect.orElseSucceed(() => undefined),
           ),
           getProviderInstanceInfo: locked.getProviderInstanceInfo,
@@ -141,6 +157,7 @@ export const getLiveStatus = Effect.fn("Phase2Failover.getLiveStatus")(function*
   const stored = yield* failover.getStatus(input);
   const status = {
     ...stored,
+    canSwitchAccount: false,
     rotatedFromRunId: stored.state === "ROTATED" ? stored.activeRunId : null,
   };
   const deps = yield* resolveLiveFailoverDeps(captured);
@@ -148,14 +165,12 @@ export const getLiveStatus = Effect.fn("Phase2Failover.getLiveStatus")(function*
     return status;
   }
 
-  const records = yield* deps.orchestrator.value
-    .getThreadRecords(input.threadId, ["runs"])
-    .pipe(Effect.option);
-  if (Option.isNone(records)) {
-    return { ...status, activeRunId: null };
-  }
-
-  const threadInstanceId = records.value.thread.modelSelection.instanceId;
+  const records = yield* readAccountThread(deps.orchestrator.value, input.threadId).pipe(
+    Effect.option,
+  );
+  if (Option.isNone(records)) return { ...status, activeRunId: null };
+  const thread = records.value;
+  const threadInstanceId = thread.modelSelection.instanceId;
   let threadDriver: ProviderDriverKind | undefined;
   if (Option.isSome(deps.providerInstances)) {
     const liveInstance = yield* deps.providerInstances.value.getInstance(threadInstanceId);
@@ -182,14 +197,17 @@ export const getLiveStatus = Effect.fn("Phase2Failover.getLiveStatus")(function*
     return { ...status, activeRunId: null };
   }
 
-  const liveActiveRun =
-    records.value.runs
-      .filter(isActiveRun)
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
-
   return {
     ...status,
-    activeRunId: liveActiveRun?.id ?? null,
+    activeRunId: thread.activeRunId,
+    canSwitchAccount:
+      thread.isEligible &&
+      thread.isIdle &&
+      thread.providerInstanceId === threadInstanceId &&
+      deps.orchestrator.value.withThreadLock !== undefined &&
+      Option.isSome(deps.serverSettings) &&
+      (status.activeHandleId === null ||
+        status.activeHandleId === AccountHandleId.make(threadInstanceId)),
   };
 });
 

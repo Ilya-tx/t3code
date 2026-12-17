@@ -58,6 +58,7 @@ export const FailoverStatus = Schema.Struct({
   activeRunId: Schema.NullOr(RunId),
   /** The turn that hit the limit, independent of the currently running continuation. */
   rotatedFromRunId: Schema.optionalKey(Schema.NullOr(RunId)),
+  canSwitchAccount: Schema.optionalKey(Schema.Boolean),
   state: FailoverState,
   cooldowns: Schema.Array(AccountCooldown),
   updatedAt: IsoDateTime,

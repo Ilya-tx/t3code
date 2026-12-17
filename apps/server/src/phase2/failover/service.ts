@@ -759,6 +759,13 @@ const makeAccountFailover = Effect.gen(function* () {
             }
           }
 
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const targetCooldown = yield* readCooldownByHandle(sql, input.targetHandleId);
+          if (targetCooldown !== undefined && isCooldownActive(targetCooldown.resets_at, nowMs)) {
+            return yield* fail();
+          }
+
           if (expectedEpoch === 0) {
             if (row !== undefined || input.targetHandleId !== currentHandleId) {
               return yield* fail();
@@ -797,13 +804,6 @@ const makeAccountFailover = Effect.gen(function* () {
             currentHumanFloorEpoch !== currentEpoch ||
             input.targetHandleId === currentHandleId
           ) {
-            return yield* fail();
-          }
-
-          const now = yield* DateTime.now;
-          const nowMs = DateTime.toEpochMillis(now);
-          const targetCooldown = yield* readCooldownByHandle(sql, input.targetHandleId);
-          if (targetCooldown !== undefined && isCooldownActive(targetCooldown.resets_at, nowMs)) {
             return yield* fail();
           }
 
