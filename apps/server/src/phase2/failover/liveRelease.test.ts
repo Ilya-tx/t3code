@@ -28,12 +28,15 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { Headers } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMessage from "effect/rpc/RpcMessage";
@@ -1349,6 +1352,444 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
           const finalProj = yield* orchestrator.getThreadProjection(threadId);
           assert.strictEqual(finalProj.thread.providerInstanceId, INSTANCE_CLAUDE_A);
         }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "preserves selection/epoch consistency across overlapping interrupts, blocked drain cancellation, fail-closed rollback, and sanitized logging",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-cancellation-safeguard");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const capturedLogs: Array<string> = [];
+        const captureLogger = Logger.make((entry) => {
+          capturedLogs.push(Logger.formatLogFmt.log(entry));
+        });
+
+        const selectionWritten = yield* Deferred.make<void>();
+        const allowSelectionReturn = yield* Deferred.make<void>();
+        const drainEntered = yield* Deferred.make<void>();
+        const neverReleasedDrain = yield* Deferred.make<void>();
+        const drainEnteredDie = yield* Deferred.make<void>();
+        const neverReleasedDrainDie = yield* Deferred.make<void>();
+        const commitWritten = yield* Deferred.make<void>();
+        const allowCommitReturn = yield* Deferred.make<void>();
+
+        let drainMode: "noop" | "block" | "block-die" | "die-private" = "noop";
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-cancel-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-test", cwd, turnsB),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+            },
+          },
+          hooks: {
+            onEpochDrain: () => {
+              if (drainMode === "block") {
+                return Deferred.succeed(drainEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(neverReleasedDrain)),
+                );
+              }
+              if (drainMode === "block-die") {
+                return Deferred.succeed(drainEnteredDie, undefined).pipe(
+                  Effect.andThen(Deferred.await(neverReleasedDrainDie)),
+                );
+              }
+              if (drainMode === "die-private") {
+                return Effect.die(new Error("private-drain-secret-9f3a"));
+              }
+              return Effect.void;
+            },
+          },
+        }).pipe(Layer.provideMerge(Logger.layer([captureLogger], { mergeWithExisting: false })));
+
+        const makeControlledRuntime = (
+          orchestrator: Orchestrator.OrchestratorV2["Service"],
+          serverSettings: ServerSettings.ServerSettingsService["Service"],
+          controls: {
+            readonly afterSelectionWrite?: {
+              readonly entered: Deferred.Deferred<void>;
+              readonly release: Deferred.Deferred<void>;
+            };
+            readonly rollbackBehavior?: "normal" | "return-false" | "die-private";
+          },
+        ): FailoverService.LiveHumanAccountReleaseRuntime => {
+          const withOrchestratorThreadLock = orchestrator.withThreadLock!;
+          return {
+            withThreadLock: (threadId, run) =>
+              withOrchestratorThreadLock(threadId, (locked) =>
+                run({
+                  getThreadState: orchestrator.getThreadRecords(threadId, ["runs"]).pipe(
+                    Effect.map(({ thread, runs }) => ({
+                      projectId: thread.projectId,
+                      modelSelection: thread.modelSelection,
+                      providerInstanceId: thread.providerInstanceId,
+                      isEligible:
+                        thread.id === threadId &&
+                        thread.deletedAt === null &&
+                        thread.archivedAt === null,
+                      isIdle: runs.length === 0,
+                    })),
+                    Effect.orElseSucceed(() => undefined),
+                  ),
+                  getProviderInstanceInfo: locked.getProviderInstanceInfo,
+                  setModelSelection: (req) => {
+                    if (req.commandName === "release-rollback") {
+                      if (controls.rollbackBehavior === "return-false") {
+                        return Effect.succeed(false);
+                      }
+                      if (controls.rollbackBehavior === "die-private") {
+                        return Effect.die(new Error("private-rollback-secret-7c2b"));
+                      }
+                    }
+                    return locked.setModelSelection(req).pipe(
+                      Effect.as(true),
+                      Effect.tap(() => {
+                        const gate =
+                          req.commandName === "release" ? controls.afterSelectionWrite : undefined;
+                        return gate === undefined
+                          ? Effect.void
+                          : Deferred.succeed(gate.entered, undefined).pipe(
+                              Effect.andThen(Deferred.await(gate.release)),
+                            );
+                      }),
+                      Effect.catchCause((cause) =>
+                        Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(false),
+                      ),
+                    );
+                  },
+                }),
+              ),
+            getServerSettings: serverSettings.getSettings.pipe(
+              Effect.orElseSucceed(() => undefined),
+            ),
+          };
+        };
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const serverSettings = yield* ServerSettings.ServerSettingsService;
+          const failover = yield* FailoverService.AccountFailoverService;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project:cancel-safeguard");
+
+          const createPinnedThread = Effect.fnUntraced(function* (
+            threadId: ThreadId,
+            suffix: string,
+          ) {
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create-${suffix}`),
+              threadId,
+              projectId,
+              title: `Cancel Safeguard ${suffix}`,
+              modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-test" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const pinExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+              threadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_A,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(0),
+              expectedHandleId: ACCT_CLAUDE_A,
+            });
+            assert.strictEqual(pinExit._tag, "Success");
+          });
+
+          const readEpochRow = Effect.fnUntraced(function* (threadId: ThreadId) {
+            const rows = yield* sql<{
+              readonly active_handle_id: string | null;
+              readonly account_epoch: number;
+              readonly human_floor_epoch: number;
+            }>`
+              SELECT active_handle_id, account_epoch, human_floor_epoch
+              FROM phase2_account_epochs
+              WHERE thread_id = ${threadId}
+            `;
+            return rows[0];
+          });
+
+          // 1. Interrupt overlapping durable selection write must not split modelSelection and epoch.
+          const selectionThreadId = ThreadId.make("thread-cancel-selection");
+          yield* createPinnedThread(selectionThreadId, "cancel-selection");
+          drainMode = "noop";
+          const selectionReleaseFiber = yield* failover
+            .releaseHumanAccount(
+              {
+                threadId: selectionThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+              makeControlledRuntime(orchestrator, serverSettings, {
+                afterSelectionWrite: {
+                  entered: selectionWritten,
+                  release: allowSelectionReturn,
+                },
+              }),
+            )
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.await(selectionWritten);
+          const cancelSelection = yield* Fiber.interrupt(selectionReleaseFiber).pipe(
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(allowSelectionReturn, undefined);
+          yield* Fiber.join(cancelSelection);
+          const selectionExit = yield* Fiber.await(selectionReleaseFiber);
+          assert.isTrue(
+            Exit.isFailure(selectionExit) && Cause.hasInterruptsOnly(selectionExit.cause),
+          );
+
+          const projAfterSelectionCancel =
+            yield* orchestrator.getThreadProjection(selectionThreadId);
+          assert.strictEqual(projAfterSelectionCancel.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+          assert.strictEqual(
+            projAfterSelectionCancel.thread.modelSelection.instanceId,
+            INSTANCE_CLAUDE_A,
+          );
+          assert.deepStrictEqual(yield* readEpochRow(selectionThreadId), {
+            active_handle_id: ACCT_CLAUDE_A,
+            account_epoch: 1,
+            human_floor_epoch: 1,
+          });
+
+          // 2. Interrupt during blocked drain cancels immediately, rolls back under lock, and allows retry.
+          drainMode = "block";
+          const blockedDrainFiber = yield* failover
+            .releaseHumanAccount(
+              {
+                threadId: selectionThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+              makeControlledRuntime(orchestrator, serverSettings, {}),
+            )
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.await(drainEntered);
+          yield* Fiber.interrupt(blockedDrainFiber);
+          const blockedDrainExit = yield* Fiber.await(blockedDrainFiber);
+          assert.isTrue(
+            Exit.isFailure(blockedDrainExit) && Cause.hasInterruptsOnly(blockedDrainExit.cause),
+          );
+          const projAfterDrainCancel = yield* orchestrator.getThreadProjection(selectionThreadId);
+          assert.strictEqual(projAfterDrainCancel.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+          assert.deepStrictEqual(yield* readEpochRow(selectionThreadId), {
+            active_handle_id: ACCT_CLAUDE_A,
+            account_epoch: 1,
+            human_floor_epoch: 1,
+          });
+
+          drainMode = "noop";
+          const retryResult = yield* failover.releaseHumanAccount(
+            {
+              threadId: selectionThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(1),
+              expectedHandleId: ACCT_CLAUDE_A,
+            },
+            makeControlledRuntime(orchestrator, serverSettings, {}),
+          );
+          assert.strictEqual(retryResult.activeHandleId, ACCT_CLAUDE_B);
+          assert.strictEqual(retryResult.accountEpoch, AccountEpoch.make(2));
+
+          // 3. Interrupt overlapping final SQL commit must not clobber the committed epoch.
+          const commitThreadId = ThreadId.make("thread-cancel-commit");
+          yield* createPinnedThread(commitThreadId, "cancel-commit");
+          let gateAfterFinalCommit = false;
+          const gatedSql: SqlClient.SqlClient = new Proxy(sql, {
+            get(target, prop) {
+              if (prop === "withTransaction") {
+                return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+                  target.withTransaction(effect).pipe(
+                    Effect.tap(() => {
+                      if (!gateAfterFinalCommit) return Effect.void;
+                      gateAfterFinalCommit = false;
+                      return Deferred.succeed(commitWritten, undefined).pipe(
+                        Effect.andThen(Deferred.await(allowCommitReturn)),
+                      );
+                    }),
+                  );
+              }
+              return Reflect.get(target, prop, target);
+            },
+          });
+          const gatedLayer = FailoverService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(SqlClient.SqlClient, gatedSql),
+                Layer.succeed(
+                  FailoverTestHooks.AccountFailoverTestHooks,
+                  FailoverTestHooks.AccountFailoverTestHooks.of({
+                    onEpochDrain: () =>
+                      Effect.sync(() => {
+                        gateAfterFinalCommit = true;
+                      }),
+                  }),
+                ),
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const gatedFailover = yield* FailoverService.AccountFailoverService;
+            const commitReleaseFiber = yield* gatedFailover
+              .releaseHumanAccount(
+                {
+                  threadId: commitThreadId,
+                  providerDriver: CLAUDE_DRIVER,
+                  targetHandleId: ACCT_CLAUDE_B,
+                  activeRunId: null,
+                  expectedEpoch: AccountEpoch.make(1),
+                  expectedHandleId: ACCT_CLAUDE_A,
+                },
+                makeControlledRuntime(orchestrator, serverSettings, {}),
+              )
+              .pipe(Effect.forkChild);
+
+            yield* Deferred.await(commitWritten);
+            const cancelCommit = yield* Fiber.interrupt(commitReleaseFiber).pipe(
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* Deferred.succeed(allowCommitReturn, undefined);
+            yield* Fiber.join(cancelCommit);
+          }).pipe(Effect.provide(gatedLayer));
+
+          const projAfterCommitCancel = yield* orchestrator.getThreadProjection(commitThreadId);
+          assert.strictEqual(projAfterCommitCancel.thread.providerInstanceId, INSTANCE_CLAUDE_B);
+          assert.strictEqual(
+            projAfterCommitCancel.thread.modelSelection.instanceId,
+            INSTANCE_CLAUDE_B,
+          );
+          assert.deepStrictEqual(yield* readEpochRow(commitThreadId), {
+            active_handle_id: ACCT_CLAUDE_B,
+            account_epoch: 2,
+            human_floor_epoch: 1,
+          });
+          assert.strictEqual(yield* fenceGuard.activeEpoch(commitThreadId), AccountEpoch.make(2));
+
+          // 4. Failed/rejected rollback model write must fail closed (never set a mismatched epoch) and sanitize logs.
+          const rollbackFalseThreadId = ThreadId.make("thread-cancel-rollback-false");
+          yield* createPinnedThread(rollbackFalseThreadId, "rollback-false");
+          drainMode = "die-private";
+          const rollbackFalseExit = yield* failover
+            .releaseHumanAccount(
+              {
+                threadId: rollbackFalseThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+              makeControlledRuntime(orchestrator, serverSettings, {
+                rollbackBehavior: "return-false",
+              }),
+            )
+            .pipe(Effect.exit);
+          assert.isTrue(Exit.isFailure(rollbackFalseExit));
+          if (Exit.isFailure(rollbackFalseExit)) {
+            assert.strictEqual(
+              (Cause.squash(rollbackFalseExit.cause) as { readonly _tag?: string })?._tag,
+              "StaleAccountFencedError",
+            );
+          }
+          const projAfterRollbackFalse =
+            yield* orchestrator.getThreadProjection(rollbackFalseThreadId);
+          assert.strictEqual(
+            projAfterRollbackFalse.thread.modelSelection.instanceId,
+            INSTANCE_CLAUDE_B,
+          );
+          assert.deepStrictEqual(yield* readEpochRow(rollbackFalseThreadId), {
+            active_handle_id: null,
+            account_epoch: 1,
+            human_floor_epoch: 1,
+          });
+          const fenceA = yield* fenceGuard
+            .verifyLiveBoundary({
+              threadId: rollbackFalseThreadId,
+              boundary: "event_sink",
+              handleId: ACCT_CLAUDE_A,
+              expectedEpoch: AccountEpoch.make(1),
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(fenceA._tag, "StaleAccountFencedError");
+          const fenceB = yield* fenceGuard
+            .verifyLiveBoundary({
+              threadId: rollbackFalseThreadId,
+              boundary: "event_sink",
+              handleId: ACCT_CLAUDE_B,
+              expectedEpoch: AccountEpoch.make(1),
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(fenceB._tag, "StaleAccountFencedError");
+
+          const rollbackDieThreadId = ThreadId.make("thread-cancel-rollback-die");
+          yield* createPinnedThread(rollbackDieThreadId, "rollback-die");
+          drainMode = "block-die";
+          const rollbackDieFiber = yield* failover
+            .releaseHumanAccount(
+              {
+                threadId: rollbackDieThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+              makeControlledRuntime(orchestrator, serverSettings, {
+                rollbackBehavior: "die-private",
+              }),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(drainEnteredDie);
+          yield* Fiber.interrupt(rollbackDieFiber);
+          assert.deepStrictEqual(yield* readEpochRow(rollbackDieThreadId), {
+            active_handle_id: null,
+            account_epoch: 1,
+            human_floor_epoch: 1,
+          });
+
+          const renderedLogs = capturedLogs.join("\n");
+          assert.include(renderedLogs, "phase2.failover.live-release-model-rollback-failed");
+          assert.include(renderedLogs, "phase2.failover.live-release-commit-failed");
+          assert.notInclude(renderedLogs, "private-drain-secret-9f3a");
+          assert.notInclude(renderedLogs, "private-rollback-secret-7c2b");
+        }).pipe(
+          Effect.ensuring(
+            Effect.all([
+              Deferred.succeed(allowSelectionReturn, undefined).pipe(Effect.ignore),
+              Deferred.succeed(neverReleasedDrain, undefined).pipe(Effect.ignore),
+              Deferred.succeed(neverReleasedDrainDie, undefined).pipe(Effect.ignore),
+              Deferred.succeed(allowCommitReturn, undefined).pipe(Effect.ignore),
+            ]),
+          ),
+          Effect.scoped,
+          Effect.provide(testLayer),
+        );
       }),
   );
 
