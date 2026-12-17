@@ -897,7 +897,8 @@ it.effect(
               schedule: {
                 type: "interval",
                 everyMs: 60_000,
-                missedRunPolicy: { graceMs: 600_000, spreadMs: 25_000, coalescePolicy: "latest" },
+                // The 21.624s wait fits at +30s. Later ticks must not charge it again.
+                missedRunPolicy: { graceMs: 55_000, spreadMs: 25_000, coalescePolicy: "latest" },
               },
             },
             {
@@ -985,8 +986,12 @@ it.effect(
             beforeSpreadLaunches.filter((item) => item.title === "Missed expired once"),
           ).toHaveLength(0);
 
+          yield* TestClock.adjust("10 seconds");
+          expect((yield* service.findSettled(spreadId))?.nextRunAt).toBe(
+            "2026-07-01T09:01:00.000Z",
+          );
           // Advance past spreadDelayMs while staying before the 09:06:00Z slot.
-          yield* TestClock.adjust("24 seconds");
+          yield* TestClock.adjust("14 seconds");
           yield* Deferred.await(spreadLaunched);
 
           const [latest, runOnce, spread, skipped, expiredInterval, expiredOnce, ordinary] =

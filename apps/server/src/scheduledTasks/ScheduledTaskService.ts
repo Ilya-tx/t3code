@@ -1856,6 +1856,13 @@ export const layer = Layer.effect(
       if ((yield* Ref.get(activeRuns)).has(task.id)) {
         return;
       }
+      const matchesPending = (pending: PendingMissedRun | undefined) =>
+        pending !== undefined &&
+        pending.nextRunAt === task.nextRunAt &&
+        pending.updatedAt === task.updatedAt &&
+        sameStoredSchedule(pending.schedule, task.schedule);
+      // An armed timer already owns its deadline. Reapplying its full delay can expire it early.
+      if (matchesPending((yield* Ref.get(pendingMissedRuns)).get(task.id))) return;
       if (isNormalDueRun(dueAt, now)) {
         yield* cancelPendingMissedRun(task.id);
         yield* runTask(task, "scheduled", undefined, dueAt);
@@ -2014,15 +2021,7 @@ export const layer = Layer.effect(
       yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const claimed = yield* Ref.modify(pendingMissedRuns, (current) => {
-            const existing = current.get(task.id);
-            if (
-              existing !== undefined &&
-              existing.nextRunAt === expectedNextRunAt &&
-              sameStoredSchedule(existing.schedule, task.schedule) &&
-              existing.updatedAt === expectedUpdatedAt
-            ) {
-              return [false, current] as const;
-            }
+            if (matchesPending(current.get(task.id))) return [false, current] as const;
             const next = new Map(current);
             next.set(task.id, {
               token,
