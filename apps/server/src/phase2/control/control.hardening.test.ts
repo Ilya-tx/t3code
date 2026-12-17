@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthorityDeniedError,
@@ -6,6 +7,7 @@ import {
   EffectiveAuthority,
   EnvironmentId,
   EventId,
+  type GuardFile,
   LeaseGeneration,
   MessageId,
   NodeId,
@@ -23,18 +25,23 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import type { GuardCall } from "@t3tools/provider-core/server/guard";
 import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import * as ServerConfig from "../../config.ts";
 import * as Guard from "../../guard/Guard.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
@@ -42,6 +49,7 @@ import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/Codex
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
@@ -2913,5 +2921,365 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           "stdio-mcp:vault-stdio:other_release_tool",
         );
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "execSecretMcp with real stateful Guard keeps ordinary calls single-use, lets verified receipt reads replay without spending approvals, and denies on revocation or policy drift",
+    () =>
+      Effect.gen(function* () {
+        const projectId = ProjectId.make("project-harden-real-guard");
+        const parentId = ThreadId.make("thread-harden-real-guard-parent");
+        const childId = ThreadId.make("thread-harden-real-guard-child");
+        const edgeId = ParentEdgeId.make("edge-harden-real-guard");
+        const ref1 = SecretRef.make("secret-ref:10101010101010101010101010101010");
+        const ref2 = SecretRef.make("secret-ref:20202020202020202020202020202020");
+        const ref3 = SecretRef.make("secret-ref:30303030303030303030303030303030");
+        const ref4 = SecretRef.make("secret-ref:40404040404040404040404040404040");
+        const ref5 = SecretRef.make("secret-ref:50505050505050505050505050505050");
+
+        const availableSecrets = new Map<SecretRef, string>([
+          [ref1, "real-guard-secret-1"],
+          [ref2, "real-guard-secret-2"],
+          [ref3, "real-guard-secret-3"],
+          [ref4, "real-guard-secret-4"],
+          [ref5, "real-guard-secret-5"],
+        ]);
+        let consumeCount = 0;
+        let execCount = 0;
+        let validateTargetCount = 0;
+        let targetValid = true;
+
+        const secretRequestsLayer = Layer.succeed(
+          SecretRequests.SecretRequests,
+          SecretRequests.SecretRequests.of({
+            answer: () => Effect.void,
+            savedRef: () => Effect.succeedNone,
+            consume: ({ ref, projectId: reqProjectId }) =>
+              Effect.suspend(() => {
+                const value = reqProjectId === projectId ? availableSecrets.get(ref) : undefined;
+                if (value === undefined) {
+                  return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+                }
+                availableSecrets.delete(ref);
+                consumeCount += 1;
+                return Effect.succeed(value);
+              }),
+            consumeMany: ({ refs, projectId: reqProjectId }) =>
+              Effect.suspend(() => {
+                const resolved = new Map<SecretRef, string>();
+                for (const ref of refs) {
+                  const value = reqProjectId === projectId ? availableSecrets.get(ref) : undefined;
+                  if (value === undefined) {
+                    return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+                  }
+                  resolved.set(ref, value);
+                }
+                for (const ref of refs) {
+                  availableSecrets.delete(ref);
+                }
+                consumeCount += 1;
+                return Effect.succeed(resolved);
+              }),
+            saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+            savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
+          }),
+        );
+
+        const executorLayer = Layer.succeed(
+          ControlService.SecretMcpExecutor,
+          ControlService.SecretMcpExecutor.of({
+            validateTarget: (input) =>
+              Effect.suspend(() => {
+                validateTargetCount += 1;
+                return targetValid
+                  ? Effect.void
+                  : Effect.fail(
+                      new AuthorityDeniedError({
+                        action: "secrets_access",
+                        reason: "Target MCP server is no longer authorized.",
+                        threadId: input.threadId,
+                      }),
+                    );
+              }),
+            execute: (input) =>
+              Effect.suspend(() => {
+                execCount += 1;
+                return Effect.succeed({
+                  output: JSON.stringify({
+                    op: input.operationId,
+                    server: input.serverName,
+                    tool: input.toolName,
+                  }),
+                  provenance: `stdio-mcp:${input.serverName}:${input.toolName}`,
+                });
+              }),
+          }),
+        );
+
+        const persistenceLayer = Layer.mergeAll(ProjectionStore.layer, ProjectStore.layer).pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        );
+        const guardLayer = Guard.layer.pipe(
+          Layer.provideMerge(persistenceLayer),
+          Layer.provide(Layer.succeed(HostProcess.Environment, {})),
+          Layer.provideMerge(ServerConfig.layerTest("/tmp", { prefix: "t3-phase2-real-guard-" })),
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provide(NodeCrypto.layer),
+        );
+        const fullLayer = ControlService.layer.pipe(
+          Layer.provideMerge(Layer.mergeAll(guardLayer, executorLayer, secretRequestsLayer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const guard = yield* Guard.Guard;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const config = yield* ServerConfig.ServerConfig;
+          const now = yield* DateTime.now;
+          const guardPath = path.join(path.dirname(config.settingsPath), "guard.json");
+          let mtimeSec = 20_000;
+          const writeGuardPolicy = Effect.fnUntraced(function* (text: string) {
+            yield* fileSystem.writeFileString(guardPath, text);
+            mtimeSec += 10;
+            yield* fileSystem.utimes(guardPath, mtimeSec, mtimeSec);
+          });
+
+          const approveTarget = (serverName: string, toolName: string, turn: string) =>
+            Effect.gen(function* () {
+              const call: GuardCall = {
+                kind: "mcp",
+                tool: `mcp__${serverName}__${toolName}`,
+                mcpServer: serverName,
+                mcpTool: toolName,
+                mcpArguments: {},
+                raw: {},
+              };
+              const asked = yield* guard.check({
+                threadId: childId,
+                provider: "test",
+                call,
+                turn,
+              });
+              assert.strictEqual(asked.verdict, "ask");
+              const answered = yield* guard.answered({
+                threadId: childId,
+                provider: "test",
+                call,
+                decision: asked,
+                approved: true,
+              });
+              assert.strictEqual(answered.verdict, "allow");
+            });
+
+          yield* projections.apply({
+            id: EventId.make("evt-harden-real-guard-thread"),
+            type: "thread.created",
+            threadId: childId,
+            occurredAt: now,
+            payload: {
+              id: childId,
+              projectId,
+              title: "Real Guard Hardening Child",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "test-model",
+              },
+              runtimeMode: "auto-accept-edits",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: "/repo/apps/server",
+              createdBy: "agent",
+              creationSource: "mcp",
+              activeProviderThreadId: null,
+              lineage: {
+                rootThreadId: childId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+          yield* seedEdge({
+            edgeId,
+            parentThreadId: parentId,
+            childThreadId: childId,
+            projectId,
+          });
+
+          const askPolicy: GuardFile = {
+            version: 1,
+            rules: [
+              {
+                id: "vault-ask",
+                verdict: "ask",
+                reason: "Approve vault read.",
+                match: { mcpTool: "^vault-stdio/read_release_tag$" },
+              },
+            ],
+          };
+          yield* writeGuardPolicy(JSON.stringify(askPolicy));
+
+          const op1 = {
+            threadId: childId,
+            serverName: "vault-stdio",
+            toolName: "read_release_tag",
+            secretRefs: [ref1],
+            operationId: OperationId.make("op-real-guard-1"),
+            effectClass: "EXTERNAL_SIDE_EFFECT" as const,
+          };
+          const op2 = {
+            ...op1,
+            secretRefs: [ref2],
+            operationId: OperationId.make("op-real-guard-2"),
+          };
+          const op3 = {
+            ...op1,
+            secretRefs: [ref3],
+            operationId: OperationId.make("op-real-guard-3"),
+          };
+
+          // Without approval, initial execution is denied without consuming secrets or executing.
+          const unapprovedErr = yield* control.execSecretMcp(op1).pipe(Effect.flip);
+          assert.strictEqual(unapprovedErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(execCount, 0);
+          assert.strictEqual(consumeCount, 0);
+
+          // Single approval authorizes op1 once.
+          yield* approveTarget("vault-stdio", "read_release_tag", "run-1");
+          const first = yield* control.execSecretMcp(op1);
+          assert.strictEqual(execCount, 1);
+          assert.strictEqual(consumeCount, 1);
+
+          // A second distinct ordinary call cannot reuse op1's one-time approval.
+          const secondOrdinaryErr = yield* control.execSecretMcp(op2).pipe(Effect.flip);
+          assert.strictEqual(secondOrdinaryErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(execCount, 1);
+          assert.strictEqual(consumeCount, 1);
+
+          // Grant a fresh approval for op2; mismatched receipt replay rejects before validateTarget
+          // and valid receipt replay of op1 does not consume op2's pending approval.
+          yield* approveTarget("vault-stdio", "read_release_tag", "run-1");
+          const validateBeforeMismatch = validateTargetCount;
+          const mismatchErr = yield* control
+            .execSecretMcp({ ...op1, secretRefs: [ref2] })
+            .pipe(Effect.flip);
+          assert.strictEqual(mismatchErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(validateTargetCount, validateBeforeMismatch);
+
+          const replayed1 = yield* control.execSecretMcp(op1);
+          const replayed2 = yield* control.execSecretMcp(op1);
+          assert.deepStrictEqual(replayed1.receipt, first.receipt);
+          assert.deepStrictEqual(replayed2.receipt, first.receipt);
+          assert.strictEqual(execCount, 1);
+          assert.strictEqual(consumeCount, 1);
+
+          // op2 still has its untouched approval and executes once; op3 without approval is denied.
+          const second = yield* control.execSecretMcp(op2);
+          assert.strictEqual(second.operationId, op2.operationId);
+          assert.strictEqual(execCount, 2);
+          assert.strictEqual(consumeCount, 2);
+
+          const thirdErr = yield* control.execSecretMcp(op3).pipe(Effect.flip);
+          assert.strictEqual(thirdErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(execCount, 2);
+          assert.strictEqual(consumeCount, 2);
+
+          // Broken policy denies receipt replay even when lastGood was loaded.
+          yield* writeGuardPolicy("{");
+          const brokenErr = yield* control.execSecretMcp(op1).pipe(Effect.flip);
+          assert.strictEqual(brokenErr._tag, "AuthorityDeniedError");
+          const brokenNew = yield* control
+            .execSecretMcp({ ...op3, toolName: "read_status" })
+            .pipe(Effect.flip);
+          assert.strictEqual(brokenNew._tag, "AuthorityDeniedError");
+          assert.strictEqual(consumeCount, 2);
+          assert.strictEqual(execCount, 2);
+
+          // Explicit revocation denies receipt replay.
+          yield* writeGuardPolicy(
+            JSON.stringify({
+              version: 1,
+              rules: [
+                {
+                  id: "vault-deny",
+                  verdict: "deny",
+                  reason: "Vault access revoked.",
+                  match: { mcpTool: "^vault-stdio/read_release_tag$" },
+                },
+              ],
+            } satisfies GuardFile),
+          );
+          const revokedErr = yield* control.execSecretMcp(op1).pipe(Effect.flip);
+          assert.strictEqual(revokedErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(execCount, 2);
+
+          // A previously allowed receipt is denied when a newly required ask is added,
+          // and fails closed without stealing a fresh approval meant for a new request.
+          yield* writeGuardPolicy(JSON.stringify({ version: 1 } satisfies GuardFile));
+          const opAllow = {
+            threadId: childId,
+            serverName: "vault-stdio",
+            toolName: "read_status",
+            secretRefs: [ref4],
+            operationId: OperationId.make("op-real-guard-allow-1"),
+            effectClass: "READ_ONLY" as const,
+          };
+          const opAllow2 = {
+            ...opAllow,
+            secretRefs: [ref5],
+            operationId: OperationId.make("op-real-guard-allow-2"),
+          };
+          const allowedFirst = yield* control.execSecretMcp(opAllow);
+          assert.strictEqual(execCount, 3);
+          assert.strictEqual(consumeCount, 3);
+          assert.deepStrictEqual(
+            (yield* control.execSecretMcp(opAllow)).receipt,
+            allowedFirst.receipt,
+          );
+          assert.strictEqual(execCount, 3);
+
+          yield* writeGuardPolicy(
+            JSON.stringify({
+              version: 1,
+              rules: [
+                {
+                  id: "status-newly-ask",
+                  verdict: "ask",
+                  reason: "Status now requires approval.",
+                  match: { mcpTool: "^vault-stdio/read_status$" },
+                },
+              ],
+            } satisfies GuardFile),
+          );
+          const newlyAskErr = yield* control.execSecretMcp(opAllow).pipe(Effect.flip);
+          assert.strictEqual(newlyAskErr._tag, "AuthorityDeniedError");
+
+          yield* approveTarget("vault-stdio", "read_status", "run-2");
+          const oldReceiptStillDenied = yield* control.execSecretMcp(opAllow).pipe(Effect.flip);
+          assert.strictEqual(oldReceiptStillDenied._tag, "AuthorityDeniedError");
+          const newApproved = yield* control.execSecretMcp(opAllow2);
+          assert.strictEqual(newApproved.operationId, opAllow2.operationId);
+          assert.strictEqual(execCount, 4);
+          assert.strictEqual(consumeCount, 4);
+
+          // Target revocation via validateTarget also denies an otherwise allowed replay.
+          yield* writeGuardPolicy(JSON.stringify({ version: 1 } satisfies GuardFile));
+          targetValid = false;
+          const targetRevokedErr = yield* control.execSecretMcp(opAllow).pipe(Effect.flip);
+          assert.strictEqual(targetRevokedErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(execCount, 4);
+        }).pipe(Effect.provide(fullLayer));
+      }),
   );
 });

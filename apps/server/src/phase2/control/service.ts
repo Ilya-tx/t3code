@@ -401,6 +401,7 @@ const computeExecSecretMcpRequestDigest = (input: {
 const verifyExecSecretMcpReceiptRow = (
   existingRow: OperationReceiptRow | undefined,
   expected: {
+    readonly operationId: OperationId;
     readonly threadId: ThreadId;
     readonly effectClass: EffectClass;
     readonly expectedRequestDigest: string;
@@ -414,6 +415,16 @@ const verifyExecSecretMcpReceiptRow = (
       error: new AuthorityDeniedError({
         action: "execSecretMcp",
         reason: "Existing operation receipt could not be loaded.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  if (existingRow.operation_id !== expected.operationId) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Operation receipt id does not match this secret MCP request.",
         threadId: expected.threadId,
       }),
     };
@@ -715,6 +726,7 @@ const make = Effect.gen(function* () {
     const existingRow = yield* findReceiptByOperationId(receipt.operationId);
     if (options?.execSecretMcpRequestDigest !== undefined) {
       const verified = verifyExecSecretMcpReceiptRow(existingRow, {
+        operationId: receipt.operationId,
         threadId: receipt.threadId,
         effectClass: receipt.effectClass,
         expectedRequestDigest: options.execSecretMcpRequestDigest,
@@ -1769,6 +1781,20 @@ const make = Effect.gen(function* () {
           }),
         );
 
+        let verifiedExistingReceipt: OperationReceipt | undefined;
+        if (precheck.existingRow !== undefined) {
+          const verified = verifyExecSecretMcpReceiptRow(precheck.existingRow, {
+            operationId: input.operationId,
+            threadId: input.threadId,
+            effectClass: input.effectClass,
+            expectedRequestDigest: precheck.requestDigest,
+          });
+          if (!verified.ok) {
+            return yield* verified.error;
+          }
+          verifiedExistingReceipt = verified.receipt;
+        }
+
         if (precheck.executor.validateTarget !== undefined) {
           yield* precheck.executor
             .validateTarget({
@@ -1795,22 +1821,30 @@ const make = Effect.gen(function* () {
             );
         }
 
-        const guardDecision = yield* precheck.guard
-          .checkMcp({
-            threadId: input.threadId,
-            server: input.serverName,
-            tool: input.toolName,
-            args: {},
-          })
-          .pipe(
-            Effect.catchDefect(() =>
-              Effect.succeed({
-                verdict: "deny" as const,
-                ruleId: "guard-error",
-                reason: "Guard check failed unexpectedly.",
-              }),
-            ),
-          );
+        const target = {
+          threadId: input.threadId,
+          server: input.serverName,
+          tool: input.toolName,
+          args: {},
+        };
+        const checkReceipt =
+          verifiedExistingReceipt === undefined
+            ? precheck.guard.checkMcpForReceipt
+            : precheck.guard.checkMcpReceiptReplay;
+        const guardCheckEffect =
+          checkReceipt === undefined
+            ? precheck.guard.checkMcp(target)
+            : checkReceipt({ ...target, receiptKey: precheck.requestDigest });
+
+        const guardDecision = yield* guardCheckEffect.pipe(
+          Effect.catchDefect(() =>
+            Effect.succeed({
+              verdict: "deny" as const,
+              ruleId: "guard-error",
+              reason: "Guard check failed unexpectedly.",
+            }),
+          ),
+        );
         if (guardDecision.verdict !== "allow") {
           const rawReason =
             "reason" in guardDecision &&
@@ -1828,18 +1862,10 @@ const make = Effect.gen(function* () {
           });
         }
 
-        if (precheck.existingRow !== undefined) {
-          const verified = verifyExecSecretMcpReceiptRow(precheck.existingRow, {
-            threadId: input.threadId,
-            effectClass: input.effectClass,
-            expectedRequestDigest: precheck.requestDigest,
-          });
-          if (!verified.ok) {
-            return yield* verified.error;
-          }
+        if (verifiedExistingReceipt !== undefined) {
           return {
             operationId: input.operationId,
-            receipt: verified.receipt,
+            receipt: verifiedExistingReceipt,
           };
         }
 
