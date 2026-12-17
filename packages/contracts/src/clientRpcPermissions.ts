@@ -117,6 +117,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2ControlRespondApproval]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2ControlReconcileEdge]: AuthOrchestrationOperateScope,
+  [WS_METHODS.phase2ControlListReviewEdges]: AuthOrchestrationReadScope,
   [WS_METHODS.phase2SearchQueryScoped]: AuthOrchestrationReadScope,
   [WS_METHODS.phase2SearchGrantScope]: AuthAccessWriteScope,
   [WS_METHODS.phase2SearchReclassifyScope]: AuthSettingsWriteScope,

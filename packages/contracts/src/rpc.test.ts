@@ -3,6 +3,8 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
+import { AuthOrchestrationReadScope } from "./auth.ts";
+import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
@@ -78,5 +80,70 @@ describe("WebSocket RPC contracts", () => {
 
     expect(Exit.isSuccess(decode({ ...request, path: null }))).toBe(true);
     expect(Exit.isFailure(decode({ ...request, path: "/repo/.git/hooks" }))).toBe(true);
+  });
+
+  it("registers phase2.control.listReviewEdges with orchestration read scope and minimal review edge schema", () => {
+    const rpc = WsRpcGroup.requests.get(WS_METHODS.phase2ControlListReviewEdges);
+    if (rpc === undefined) throw new Error("phase2.control.listReviewEdges is not registered");
+
+    expect(WS_METHODS.phase2ControlListReviewEdges).toBe("phase2.control.listReviewEdges");
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.phase2ControlListReviewEdges, {
+        threadId: "thread-parent-1",
+      }),
+    ).toEqual([AuthOrchestrationReadScope]);
+
+    const decodePayload = Schema.decodeUnknownExit(rpc.payloadSchema);
+    expect(Exit.isSuccess(decodePayload({ threadId: "thread-parent-1" }))).toBe(true);
+    expect(Exit.isFailure(decodePayload({ threadId: "   " }))).toBe(true);
+    expect(Exit.isFailure(decodePayload({}))).toBe(true);
+
+    const decodeSuccess = Schema.decodeUnknownExit(rpc.successSchema);
+    for (const state of ["UNKNOWN", "RECONCILE", "NEEDS_HUMAN_RECONCILE"] as const) {
+      expect(
+        Exit.isSuccess(
+          decodeSuccess({
+            edges: [
+              {
+                edgeId: "edge:parent:child",
+                childThreadId: "thread-child-1",
+                expectedLeaseGeneration: 2,
+                state,
+              },
+            ],
+          }),
+        ),
+      ).toBe(true);
+    }
+    for (const state of ["ACTIVE", "ADOPTED", "RETRY_FENCED", "COMPLETED", "CANCELLED"] as const) {
+      expect(
+        Exit.isFailure(
+          decodeSuccess({
+            edges: [
+              {
+                edgeId: "edge:parent:child",
+                childThreadId: "thread-child-1",
+                expectedLeaseGeneration: 2,
+                state,
+              },
+            ],
+          }),
+        ),
+      ).toBe(true);
+    }
+    expect(
+      Exit.isFailure(
+        decodeSuccess({
+          edges: [
+            {
+              edgeId: "edge:parent:child",
+              childThreadId: "thread-child-1",
+              expectedLeaseGeneration: -1,
+              state: "UNKNOWN",
+            },
+          ],
+        }),
+      ),
+    ).toBe(true);
   });
 });

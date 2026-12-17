@@ -125,6 +125,27 @@ export const ReconcileEdgeResult = Schema.Struct({
 });
 export type ReconcileEdgeResult = typeof ReconcileEdgeResult.Type;
 
+export const ReviewEdgeState = Schema.Literals(["UNKNOWN", "RECONCILE", "NEEDS_HUMAN_RECONCILE"]);
+export type ReviewEdgeState = typeof ReviewEdgeState.Type;
+
+export const ReviewEdgeSummary = Schema.Struct({
+  edgeId: ParentEdgeId,
+  childThreadId: ThreadId,
+  expectedLeaseGeneration: LeaseGeneration,
+  state: ReviewEdgeState,
+});
+export type ReviewEdgeSummary = typeof ReviewEdgeSummary.Type;
+
+export const ListReviewEdgesInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type ListReviewEdgesInput = typeof ListReviewEdgesInput.Type;
+
+export const ListReviewEdgesResult = Schema.Struct({
+  edges: Schema.Array(ReviewEdgeSummary),
+});
+export type ListReviewEdgesResult = typeof ListReviewEdgesResult.Type;
+
 export const AdvanceLeaseInput = Schema.Struct({
   edgeId: ParentEdgeId,
   expectedLeaseGeneration: LeaseGeneration,

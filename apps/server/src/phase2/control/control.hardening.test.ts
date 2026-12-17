@@ -3282,4 +3282,485 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
         }).pipe(Effect.provide(fullLayer));
       }),
   );
+
+  it.effect(
+    "listReviewEdges returns only live same-project unresolved direct children without leaks or state mutation",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const control = yield* ControlService.TaskControlService;
+        const projectA = ProjectId.make("project-review-edges-a");
+        const projectB = ProjectId.make("project-review-edges-b");
+        const parentA = ThreadId.make("thread-review-parent-a");
+        const parentB = ThreadId.make("thread-review-parent-b");
+
+        const seedThreadRow = Effect.fnUntraced(function* (input: {
+          readonly threadId: ThreadId;
+          readonly projectId: ProjectId;
+          readonly archivedAt?: string | null;
+          readonly deletedAt?: string | null;
+          readonly payloadJson?: string;
+        }) {
+          const ts = "2026-12-16T12:00:00.000Z";
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id,
+              project_id,
+              title,
+              default_provider,
+              runtime_mode,
+              interaction_mode,
+              active_provider_thread_id,
+              created_at,
+              updated_at,
+              archived_at,
+              deleted_at,
+              payload_json
+            ) VALUES (
+              ${input.threadId},
+              ${input.projectId},
+              ${`Thread ${input.threadId}`},
+              'codex',
+              'auto-accept-edits',
+              'default',
+              NULL,
+              ${ts},
+              ${ts},
+              ${input.archivedAt ?? null},
+              ${input.deletedAt ?? null},
+              ${input.payloadJson ?? JSON.stringify({ id: input.threadId, projectId: input.projectId, archivedAt: input.archivedAt ?? null, deletedAt: input.deletedAt ?? null })}
+            )
+          `;
+        });
+
+        const seedTimedEdge = Effect.fnUntraced(function* (input: {
+          readonly edgeId: ParentEdgeId;
+          readonly parentThreadId: ThreadId;
+          readonly childThreadId: ThreadId;
+          readonly leaseGeneration: number;
+          readonly state: ParentEdgeState;
+          readonly updatedAt: string;
+        }) {
+          const authority: EffectiveAuthority = {
+            explicitWorkspaceGrants: ["/repo/apps/server"],
+            activeGuardPolicy: "allow",
+            childCeiling: "auto-accept-edits",
+            worktreeLease: "/repo/apps/server",
+            leaseGeneration: LeaseGeneration.make(input.leaseGeneration),
+            fullAccessNeverGrantsApproval: true,
+            deniedOwnerOnlyActions: [...ALL_OWNER_ONLY_ACTIONS],
+          };
+          yield* sql`
+            INSERT INTO phase2_parent_edges (
+              edge_id,
+              parent_thread_id,
+              child_thread_id,
+              lease_generation,
+              state,
+              authority_json,
+              updated_at
+            ) VALUES (
+              ${input.edgeId},
+              ${input.parentThreadId},
+              ${input.childThreadId},
+              ${input.leaseGeneration},
+              ${input.state},
+              ${encodeAuthority(authority)},
+              ${input.updatedAt}
+            )
+          `;
+        });
+
+        yield* seedThreadRow({ threadId: parentA, projectId: projectA });
+        yield* seedThreadRow({ threadId: parentB, projectId: projectA });
+
+        // Live unresolved children of parentA (must be returned).
+        const childUnknown = ThreadId.make("thread-review-child-unknown");
+        const childReconcile = ThreadId.make("thread-review-child-reconcile");
+        const childHuman = ThreadId.make("thread-review-child-human");
+        yield* seedThreadRow({ threadId: childUnknown, projectId: projectA });
+        yield* seedThreadRow({ threadId: childReconcile, projectId: projectA });
+        yield* seedThreadRow({ threadId: childHuman, projectId: projectA });
+
+        const edgeUnknown = ParentEdgeId.make("edge-review-unknown");
+        const edgeReconcile = ParentEdgeId.make("edge-review-reconcile");
+        const edgeHuman = ParentEdgeId.make("edge-review-human");
+        yield* seedTimedEdge({
+          edgeId: edgeUnknown,
+          parentThreadId: parentA,
+          childThreadId: childUnknown,
+          leaseGeneration: 2,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:01:00.000Z",
+        });
+        yield* seedTimedEdge({
+          edgeId: edgeReconcile,
+          parentThreadId: parentA,
+          childThreadId: childReconcile,
+          leaseGeneration: 3,
+          state: "RECONCILE",
+          updatedAt: "2026-12-16T12:03:00.000Z",
+        });
+        yield* seedTimedEdge({
+          edgeId: edgeHuman,
+          parentThreadId: parentA,
+          childThreadId: childHuman,
+          leaseGeneration: 4,
+          state: "NEEDS_HUMAN_RECONCILE",
+          updatedAt: "2026-12-16T12:02:00.000Z",
+        });
+
+        // Resolved/non-review edge states for parentA (must be excluded).
+        for (const state of [
+          "ACTIVE",
+          "ADOPTED",
+          "RETRY_FENCED",
+          "COMPLETED",
+          "CANCELLED",
+        ] as const) {
+          const childId = ThreadId.make(`thread-review-nonreview-${state.toLowerCase()}`);
+          yield* seedThreadRow({ threadId: childId, projectId: projectA });
+          yield* seedTimedEdge({
+            edgeId: ParentEdgeId.make(`edge-review-nonreview-${state.toLowerCase()}`),
+            parentThreadId: parentA,
+            childThreadId: childId,
+            leaseGeneration: 5,
+            state,
+            updatedAt: "2026-12-16T12:10:00.000Z",
+          });
+        }
+
+        // Archived, deleted, other-project, payload-mismatched, lineage-mismatched, malformed, and orphan children (all excluded).
+        const archivedChild = ThreadId.make("thread-review-child-archived");
+        yield* seedThreadRow({
+          threadId: archivedChild,
+          projectId: projectA,
+          archivedAt: "2026-12-16T12:05:00.000Z",
+        });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-archived"),
+          parentThreadId: parentA,
+          childThreadId: archivedChild,
+          leaseGeneration: 1,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:11:00.000Z",
+        });
+
+        const deletedChild = ThreadId.make("thread-review-child-deleted");
+        yield* seedThreadRow({
+          threadId: deletedChild,
+          projectId: projectA,
+          deletedAt: "2026-12-16T12:05:00.000Z",
+        });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-deleted"),
+          parentThreadId: parentA,
+          childThreadId: deletedChild,
+          leaseGeneration: 1,
+          state: "RECONCILE",
+          updatedAt: "2026-12-16T12:12:00.000Z",
+        });
+
+        const otherProjectChild = ThreadId.make("thread-review-child-other-project");
+        yield* seedThreadRow({ threadId: otherProjectChild, projectId: projectB });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-other-project"),
+          parentThreadId: parentA,
+          childThreadId: otherProjectChild,
+          leaseGeneration: 1,
+          state: "NEEDS_HUMAN_RECONCILE",
+          updatedAt: "2026-12-16T12:13:00.000Z",
+        });
+
+        const payloadMismatchChild = ThreadId.make("thread-review-child-payload-mismatch");
+        yield* seedThreadRow({
+          threadId: payloadMismatchChild,
+          projectId: projectA,
+          payloadJson: JSON.stringify({ id: payloadMismatchChild, projectId: projectB }),
+        });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-payload-mismatch"),
+          parentThreadId: parentA,
+          childThreadId: payloadMismatchChild,
+          leaseGeneration: 1,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:14:00.000Z",
+        });
+
+        const lineageMismatchChild = ThreadId.make("thread-review-child-lineage-mismatch");
+        yield* seedThreadRow({
+          threadId: lineageMismatchChild,
+          projectId: projectA,
+          payloadJson: JSON.stringify({
+            id: lineageMismatchChild,
+            projectId: projectA,
+            lineage: { parentThreadId: parentB },
+          }),
+        });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-lineage-mismatch"),
+          parentThreadId: parentA,
+          childThreadId: lineageMismatchChild,
+          leaseGeneration: 1,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:15:00.000Z",
+        });
+
+        const malformedChild = ThreadId.make("thread-review-child-malformed");
+        yield* seedThreadRow({
+          threadId: malformedChild,
+          projectId: projectA,
+          payloadJson: "{not-json",
+        });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-malformed"),
+          parentThreadId: parentA,
+          childThreadId: malformedChild,
+          leaseGeneration: 1,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:16:00.000Z",
+        });
+
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-orphan"),
+          parentThreadId: parentA,
+          childThreadId: ThreadId.make("thread-review-child-missing"),
+          leaseGeneration: 1,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:17:00.000Z",
+        });
+
+        // Unrelated parent's child and parentA's grandchild (both must be excluded for parentA).
+        const otherParentChild = ThreadId.make("thread-review-other-parent-child");
+        yield* seedThreadRow({ threadId: otherParentChild, projectId: projectA });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-other-parent"),
+          parentThreadId: parentB,
+          childThreadId: otherParentChild,
+          leaseGeneration: 9,
+          state: "NEEDS_HUMAN_RECONCILE",
+          updatedAt: "2026-12-16T12:18:00.000Z",
+        });
+
+        const grandchild = ThreadId.make("thread-review-grandchild");
+        yield* seedThreadRow({ threadId: grandchild, projectId: projectA });
+        yield* seedTimedEdge({
+          edgeId: ParentEdgeId.make("edge-review-grandchild"),
+          parentThreadId: childUnknown,
+          childThreadId: grandchild,
+          leaseGeneration: 7,
+          state: "UNKNOWN",
+          updatedAt: "2026-12-16T12:19:00.000Z",
+        });
+
+        const beforeSnapshot = yield* sql<{
+          readonly edge_id: string;
+          readonly lease_generation: number;
+          readonly state: string;
+          readonly authority_json: string;
+          readonly updated_at: string;
+        }>`
+          SELECT edge_id, lease_generation, state, authority_json, updated_at
+          FROM phase2_parent_edges
+          ORDER BY edge_id ASC
+        `;
+
+        const result = yield* control.listReviewEdges({ threadId: parentA });
+        assert.deepStrictEqual(result, {
+          edges: [
+            {
+              edgeId: edgeReconcile,
+              childThreadId: childReconcile,
+              expectedLeaseGeneration: LeaseGeneration.make(3),
+              state: "RECONCILE",
+            },
+            {
+              edgeId: edgeHuman,
+              childThreadId: childHuman,
+              expectedLeaseGeneration: LeaseGeneration.make(4),
+              state: "NEEDS_HUMAN_RECONCILE",
+            },
+            {
+              edgeId: edgeUnknown,
+              childThreadId: childUnknown,
+              expectedLeaseGeneration: LeaseGeneration.make(2),
+              state: "UNKNOWN",
+            },
+          ],
+        });
+
+        for (const edge of result.edges) {
+          assert.deepStrictEqual(Object.keys(edge).toSorted(), [
+            "childThreadId",
+            "edgeId",
+            "expectedLeaseGeneration",
+            "state",
+          ]);
+        }
+
+        // Unrelated live thread with no unresolved direct children gets an empty list, never parentA's edges.
+        const leafResult = yield* control.listReviewEdges({ threadId: childHuman });
+        assert.deepStrictEqual(leafResult, { edges: [] });
+
+        // Read must not mutate any persisted edge row, lease generation, or paused NEEDS_HUMAN_RECONCILE state.
+        const afterSnapshot = yield* sql<{
+          readonly edge_id: string;
+          readonly lease_generation: number;
+          readonly state: string;
+          readonly authority_json: string;
+          readonly updated_at: string;
+        }>`
+          SELECT edge_id, lease_generation, state, authority_json, updated_at
+          FROM phase2_parent_edges
+          ORDER BY edge_id ASC
+        `;
+        assert.deepStrictEqual(afterSnapshot, beforeSnapshot);
+      }).pipe(Effect.provide(makeControlLayer())),
+  );
+
+  it.effect(
+    "listReviewEdges caps results at 20 with deterministic ordering and denies missing, archived, deleted, or mismatched parents",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const control = yield* ControlService.TaskControlService;
+        const projectId = ProjectId.make("project-review-cap");
+        const parentId = ThreadId.make("thread-review-cap-parent");
+        const baseTs = "2026-12-16T12:00:00.000Z";
+
+        const insertThread = Effect.fnUntraced(function* (input: {
+          readonly threadId: ThreadId;
+          readonly archivedAt?: string | null;
+          readonly deletedAt?: string | null;
+          readonly payloadJson?: string;
+        }) {
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id,
+              project_id,
+              title,
+              default_provider,
+              runtime_mode,
+              interaction_mode,
+              active_provider_thread_id,
+              created_at,
+              updated_at,
+              archived_at,
+              deleted_at,
+              payload_json
+            ) VALUES (
+              ${input.threadId},
+              ${projectId},
+              ${`Thread ${input.threadId}`},
+              'codex',
+              'auto-accept-edits',
+              'default',
+              NULL,
+              ${baseTs},
+              ${baseTs},
+              ${input.archivedAt ?? null},
+              ${input.deletedAt ?? null},
+              ${input.payloadJson ?? JSON.stringify({ id: input.threadId, projectId, archivedAt: input.archivedAt ?? null, deletedAt: input.deletedAt ?? null })}
+            )
+          `;
+        });
+
+        yield* insertThread({ threadId: parentId });
+
+        const authority: EffectiveAuthority = {
+          explicitWorkspaceGrants: ["/repo/apps/server"],
+          activeGuardPolicy: "allow",
+          childCeiling: "auto-accept-edits",
+          worktreeLease: "/repo/apps/server",
+          leaseGeneration: LeaseGeneration.make(1),
+          fullAccessNeverGrantsApproval: true,
+          deniedOwnerOnlyActions: [...ALL_OWNER_ONLY_ACTIONS],
+        };
+        const encodedAuthority = encodeAuthority(authority);
+
+        // Seed 25 unresolved edges with intentional timestamp ties to verify deterministic (updated_at DESC, edge_id ASC) ordering.
+        const seeded: Array<{ readonly edgeId: ParentEdgeId; readonly updatedAt: string }> = [];
+        for (let i = 1; i <= 25; i += 1) {
+          const padded = String(i).padStart(2, "0");
+          const childId = ThreadId.make(`thread-review-cap-child-${padded}`);
+          const edgeId = ParentEdgeId.make(`edge-review-cap-${padded}`);
+          const second = String(Math.floor((i - 1) / 3)).padStart(2, "0");
+          const updatedAt = `2026-12-16T12:00:${second}.000Z`;
+          const state =
+            i % 3 === 0 ? "NEEDS_HUMAN_RECONCILE" : i % 2 === 0 ? "RECONCILE" : "UNKNOWN";
+          yield* insertThread({ threadId: childId });
+          yield* sql`
+            INSERT INTO phase2_parent_edges (
+              edge_id,
+              parent_thread_id,
+              child_thread_id,
+              lease_generation,
+              state,
+              authority_json,
+              updated_at
+            ) VALUES (
+              ${edgeId},
+              ${parentId},
+              ${childId},
+              ${i},
+              ${state},
+              ${encodedAuthority},
+              ${updatedAt}
+            )
+          `;
+          seeded.push({ edgeId, updatedAt });
+        }
+
+        const expectedEdgeIds = [...seeded]
+          .sort((a, b) =>
+            a.updatedAt === b.updatedAt
+              ? a.edgeId < b.edgeId
+                ? -1
+                : a.edgeId > b.edgeId
+                  ? 1
+                  : 0
+              : a.updatedAt > b.updatedAt
+                ? -1
+                : 1,
+          )
+          .slice(0, 20)
+          .map((entry) => entry.edgeId);
+
+        const firstRead = yield* control.listReviewEdges({ threadId: parentId });
+        const secondRead = yield* control.listReviewEdges({ threadId: parentId });
+        assert.strictEqual(firstRead.edges.length, 20);
+        assert.deepStrictEqual(
+          firstRead.edges.map((edge) => edge.edgeId),
+          expectedEdgeIds,
+        );
+        assert.deepStrictEqual(secondRead, firstRead);
+
+        // Missing, archived, deleted, payload-mismatched, and malformed parent threads must fail closed.
+        const archivedParent = ThreadId.make("thread-review-parent-archived");
+        const deletedParent = ThreadId.make("thread-review-parent-deleted");
+        const mismatchParent = ThreadId.make("thread-review-parent-mismatch");
+        const malformedParent = ThreadId.make("thread-review-parent-malformed");
+        yield* insertThread({ threadId: archivedParent, archivedAt: baseTs });
+        yield* insertThread({ threadId: deletedParent, deletedAt: baseTs });
+        yield* insertThread({
+          threadId: mismatchParent,
+          payloadJson: JSON.stringify({
+            id: mismatchParent,
+            projectId: ProjectId.make("project-other"),
+          }),
+        });
+        yield* insertThread({ threadId: malformedParent, payloadJson: "{broken" });
+
+        for (const deniedParent of [
+          ThreadId.make("thread-review-parent-nonexistent"),
+          archivedParent,
+          deletedParent,
+          mismatchParent,
+          malformedParent,
+        ]) {
+          const err = yield* control.listReviewEdges({ threadId: deniedParent }).pipe(Effect.flip);
+          assert.strictEqual(err._tag, "AuthorityDeniedError");
+        }
+      }).pipe(Effect.provide(makeControlLayer())),
+  );
 });

@@ -12,6 +12,7 @@ import * as SearchService from "./search/service.ts";
 export const PHASE2_WS_RPC_TAGS = [
   WS_METHODS.phase2ControlRespondApproval,
   WS_METHODS.phase2ControlReconcileEdge,
+  WS_METHODS.phase2ControlListReviewEdges,
   WS_METHODS.phase2SearchQueryScoped,
   WS_METHODS.phase2SearchGrantScope,
   WS_METHODS.phase2SearchReclassifyScope,
@@ -52,6 +53,7 @@ export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession,
       return Phase2WsRpcGroup.of({
         [WS_METHODS.phase2ControlRespondApproval]: (input) => control.respondApproval(input),
         [WS_METHODS.phase2ControlReconcileEdge]: (input) => control.reconcileEdge(input),
+        [WS_METHODS.phase2ControlListReviewEdges]: (input) => control.listReviewEdges(input),
         [WS_METHODS.phase2SearchQueryScoped]: (input) =>
           search.queryScoped({
             ...input,

@@ -293,6 +293,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeAuthAccess]: "auth",
   [WS_METHODS.phase2ControlRespondApproval]: "phase2-control",
   [WS_METHODS.phase2ControlReconcileEdge]: "phase2-control",
+  [WS_METHODS.phase2ControlListReviewEdges]: "phase2-control",
   [WS_METHODS.phase2SearchQueryScoped]: "phase2-search",
   [WS_METHODS.phase2SearchGrantScope]: "phase2-search",
   [WS_METHODS.phase2SearchReclassifyScope]: "phase2-search",

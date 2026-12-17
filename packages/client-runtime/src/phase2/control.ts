@@ -16,5 +16,9 @@ export function createPhase2ControlCommands<R, E>(
       label: "environment-command:phase2:control:reconcile-edge",
       tag: WS_METHODS.phase2ControlReconcileEdge,
     }),
+    listReviewEdges: createEnvironmentRpcCommand(runtime, {
+      label: "environment-command:phase2:control:list-review-edges",
+      tag: WS_METHODS.phase2ControlListReviewEdges,
+    }),
   };
 }

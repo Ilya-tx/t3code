@@ -1,6 +1,8 @@
 import {
   ApprovalResponseInput,
   ApprovalResponseResult,
+  ListReviewEdgesInput,
+  ListReviewEdgesResult,
   ReconcileEdgeInput,
   ReconcileEdgeResult,
   TaskControlError,
@@ -843,6 +845,7 @@ export const WS_METHODS = {
 
   phase2ControlRespondApproval: "phase2.control.respondApproval",
   phase2ControlReconcileEdge: "phase2.control.reconcileEdge",
+  phase2ControlListReviewEdges: "phase2.control.listReviewEdges",
   phase2SearchQueryScoped: "phase2.search.queryScoped",
   phase2SearchGrantScope: "phase2.search.grantScope",
   phase2SearchReclassifyScope: "phase2.search.reclassifyScope",
@@ -2798,6 +2801,12 @@ const WsPhase2ControlReconcileEdgeRpc = Rpc.make(WS_METHODS.phase2ControlReconci
   error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
 });
 
+const WsPhase2ControlListReviewEdgesRpc = Rpc.make(WS_METHODS.phase2ControlListReviewEdges, {
+  payload: ListReviewEdgesInput,
+  success: ListReviewEdgesResult,
+  error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
+});
+
 const WsPhase2SearchQueryScopedRpc = Rpc.make(WS_METHODS.phase2SearchQueryScoped, {
   payload: ScopedSearchInput,
   success: ScopedSearchResult,
@@ -3142,6 +3151,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribePromptSuggestionRpc,
   WsPhase2ControlRespondApprovalRpc,
   WsPhase2ControlReconcileEdgeRpc,
+  WsPhase2ControlListReviewEdgesRpc,
   WsPhase2SearchQueryScopedRpc,
   WsPhase2SearchGrantScopeRpc,
   WsPhase2SearchReclassifyScopeRpc,

@@ -14,6 +14,8 @@ import {
   type ExecSecretMcpInput,
   type ExecSecretMcpResult,
   LeaseGeneration,
+  type ListReviewEdgesInput,
+  type ListReviewEdgesResult,
   NeedsHumanReconcileError,
   OperationId,
   type OperationReceipt,
@@ -26,6 +28,7 @@ import {
   type ReconcileEdgeResult,
   type RecordOperationReceiptInput,
   type RecordOperationReceiptResult,
+  ReviewEdgeSummary,
   type RuntimeRequestId,
   type SecretRef,
   StaleLeaseError,
@@ -110,6 +113,9 @@ export class TaskControlService extends Context.Service<
       input: ReconcileEdgeInput,
       options?: { readonly expectedParentThreadId?: ThreadId },
     ) => Effect.Effect<ReconcileEdgeResult, TaskControlError>;
+    readonly listReviewEdges: (
+      input: ListReviewEdgesInput,
+    ) => Effect.Effect<ListReviewEdgesResult, TaskControlError>;
     readonly advanceLease: (
       input: AdvanceLeaseInput,
     ) => Effect.Effect<AdvanceLeaseResult, TaskControlError>;
@@ -145,6 +151,7 @@ interface OperationReceiptRow {
 const decodeAuthorityJson = Schema.decodeUnknownOption(Schema.fromJsonString(EffectiveAuthority));
 const encodeAuthorityJson = Schema.encodeSync(Schema.fromJsonString(EffectiveAuthority));
 const decodeEdgeState = Schema.decodeUnknownOption(ParentEdgeState);
+const decodeReviewEdgeSummary = Schema.decodeUnknownOption(ReviewEdgeSummary);
 const decodeEffectClass = Schema.decodeUnknownOption(EffectClass);
 const encodeProvenanceJson = Schema.encodeSync(Schema.fromJsonString(TrimmedNonEmptyString));
 const EXEC_SECRET_MCP_REQUEST_DOMAIN = "t3.phase2.execSecretMcp.request.v1";
@@ -480,6 +487,60 @@ const verifyExecSecretMcpReceiptRow = (
 };
 
 const TERMINAL_RECONCILE_STATES = new Set<string>(["COMPLETED", "CANCELLED"]);
+const MAX_REVIEW_EDGES = 20;
+
+const isLiveThreadProjectionConsistent = (input: {
+  readonly threadId: ThreadId;
+  readonly projectId: string;
+  readonly archivedAt: string | null;
+  readonly deletedAt: string | null;
+  readonly payloadJson: string;
+  readonly expectedParentThreadId?: ThreadId;
+}): boolean => {
+  if (input.archivedAt !== null || input.deletedAt !== null) {
+    return false;
+  }
+  const trimmedProjectId = input.projectId.trim();
+  if (trimmedProjectId.length === 0 || trimmedProjectId !== input.projectId) {
+    return false;
+  }
+  const decodedPayload = decodeUnknownJson(input.payloadJson);
+  if (Option.isNone(decodedPayload) || !isPlainRecord(decodedPayload.value)) {
+    return false;
+  }
+  const payload = decodedPayload.value;
+  if (payload["id"] !== undefined && payload["id"] !== input.threadId) {
+    return false;
+  }
+  if (payload["projectId"] !== undefined && payload["projectId"] !== input.projectId) {
+    return false;
+  }
+  if (payload["archivedAt"] !== undefined && payload["archivedAt"] !== null) {
+    return false;
+  }
+  if (payload["deletedAt"] !== undefined && payload["deletedAt"] !== null) {
+    return false;
+  }
+  if (
+    input.expectedParentThreadId !== undefined &&
+    "lineage" in payload &&
+    payload["lineage"] !== undefined &&
+    payload["lineage"] !== null
+  ) {
+    if (!isPlainRecord(payload["lineage"])) {
+      return false;
+    }
+    const lineageParent = payload["lineage"]["parentThreadId"];
+    if (
+      lineageParent !== undefined &&
+      lineageParent !== null &&
+      lineageParent !== input.expectedParentThreadId
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -1085,6 +1146,125 @@ const make = Effect.gen(function* () {
           leaseGeneration: nextGeneration,
           adoptedReceipt: null,
         };
+      }),
+    );
+  });
+
+  const listReviewEdges = Effect.fn("Phase2Control.listReviewEdges")(function* (
+    input: ListReviewEdgesInput,
+  ) {
+    return yield* withControlTransaction(
+      Effect.gen(function* () {
+        const parentRows = yield* sql<{
+          readonly project_id: string;
+          readonly archived_at: string | null;
+          readonly deleted_at: string | null;
+          readonly payload_json: string;
+        }>`
+          SELECT project_id, archived_at, deleted_at, payload_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${input.threadId}
+          LIMIT 1
+        `;
+        const parentRow = parentRows[0];
+        if (
+          parentRow === undefined ||
+          !isLiveThreadProjectionConsistent({
+            threadId: input.threadId,
+            projectId: parentRow.project_id,
+            archivedAt: parentRow.archived_at,
+            deletedAt: parentRow.deleted_at,
+            payloadJson: parentRow.payload_json,
+          })
+        ) {
+          return yield* new AuthorityDeniedError({
+            action: "listReviewEdges",
+            reason: "Thread is not available for review edge lookup.",
+            threadId: input.threadId,
+          });
+        }
+
+        const parentProjectId = parentRow.project_id;
+        // CROSS JOIN drives from phase2_parent_edges_parent_idx then probes child threads by PK.
+        const rows = yield* sql<{
+          readonly edge_id: string;
+          readonly child_thread_id: string;
+          readonly lease_generation: number;
+          readonly state: string;
+          readonly child_project_id: string;
+          readonly child_archived_at: string | null;
+          readonly child_deleted_at: string | null;
+          readonly child_payload_json: string;
+        }>`
+          SELECT
+            e.edge_id,
+            e.child_thread_id,
+            e.lease_generation,
+            e.state,
+            child.project_id AS child_project_id,
+            child.archived_at AS child_archived_at,
+            child.deleted_at AS child_deleted_at,
+            child.payload_json AS child_payload_json
+          FROM phase2_parent_edges AS e
+          CROSS JOIN orchestration_v2_projection_threads AS child
+            ON child.thread_id = e.child_thread_id
+          WHERE e.parent_thread_id = ${input.threadId}
+            AND e.child_thread_id != ${input.threadId}
+            AND e.state IN ('UNKNOWN', 'RECONCILE', 'NEEDS_HUMAN_RECONCILE')
+            AND e.lease_generation >= 0
+            AND child.project_id = ${parentProjectId}
+            AND child.archived_at IS NULL
+            AND child.deleted_at IS NULL
+            AND (CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json) END) = 'object'
+            AND (
+              CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json, '$.id') END IS NULL
+              OR CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.id') END = child.thread_id
+            )
+            AND (
+              CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json, '$.projectId') END IS NULL
+              OR CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.projectId') END = ${parentProjectId}
+            )
+            AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.archivedAt') END IS NULL
+            AND CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.deletedAt') END IS NULL
+            AND (
+              CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json, '$.lineage') END IS NULL
+              OR CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json, '$.lineage') END = 'null'
+              OR (
+                CASE WHEN json_valid(child.payload_json) THEN json_type(child.payload_json, '$.lineage') END = 'object'
+                AND (
+                  CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.lineage.parentThreadId') END IS NULL
+                  OR CASE WHEN json_valid(child.payload_json) THEN json_extract(child.payload_json, '$.lineage.parentThreadId') END = ${input.threadId}
+                )
+              )
+            )
+          ORDER BY e.updated_at DESC, e.edge_id ASC
+          LIMIT ${MAX_REVIEW_EDGES}
+        `;
+
+        const edges: Array<ReviewEdgeSummary> = [];
+        for (const row of rows) {
+          const decoded = decodeReviewEdgeSummary({
+            edgeId: row.edge_id,
+            childThreadId: row.child_thread_id,
+            expectedLeaseGeneration: row.lease_generation,
+            state: row.state,
+          });
+          if (Option.isNone(decoded)) continue;
+          if (
+            !isLiveThreadProjectionConsistent({
+              threadId: decoded.value.childThreadId,
+              projectId: row.child_project_id,
+              archivedAt: row.child_archived_at,
+              deletedAt: row.child_deleted_at,
+              payloadJson: row.child_payload_json,
+              expectedParentThreadId: input.threadId,
+            })
+          ) {
+            continue;
+          }
+          edges.push(decoded.value);
+        }
+        return { edges };
       }),
     );
   });
@@ -2002,6 +2182,7 @@ const make = Effect.gen(function* () {
     registerParentEdge,
     recordReceipt,
     reconcileEdge,
+    listReviewEdges,
     advanceLease,
     respondApproval,
     execSecretMcp,

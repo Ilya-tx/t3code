@@ -1392,4 +1392,225 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
         ),
       ),
   );
+
+  it.effect(
+    "WS phase2.control.listReviewEdges enforces orchestration:read scope and returns only live unresolved children without mutating state",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const projectA = ProjectId.make("project-ws-review-a");
+        const projectB = ProjectId.make("project-ws-review-b");
+        const parentA = ThreadId.make("thread-ws-review-parent-a");
+        const parentB = ThreadId.make("thread-ws-review-parent-b");
+        const childHuman = ThreadId.make("thread-ws-review-child-human");
+        const childUnknown = ThreadId.make("thread-ws-review-child-unknown");
+        const childActive = ThreadId.make("thread-ws-review-child-active");
+        const childOtherProject = ThreadId.make("thread-ws-review-child-other-project");
+        const childOtherParent = ThreadId.make("thread-ws-review-child-other-parent");
+        const archivedParent = ThreadId.make("thread-ws-review-parent-archived");
+        const sessionId = AuthSessionId.make("session-ws-review-1");
+
+        yield* seedProject(projectA);
+        yield* seedProject(projectB);
+        for (const threadId of [
+          parentA,
+          parentB,
+          childHuman,
+          childUnknown,
+          childActive,
+          childOtherParent,
+          archivedParent,
+        ]) {
+          yield* seedThread({
+            threadId,
+            projectId: projectA,
+            providerDriver: CLAUDE_DRIVER,
+            secondOffset: 1,
+          });
+        }
+        yield* seedThread({
+          threadId: childOtherProject,
+          projectId: projectB,
+          providerDriver: CLAUDE_DRIVER,
+          secondOffset: 1,
+        });
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET archived_at = ${isoAtOffset(2)}
+          WHERE thread_id = ${archivedParent}
+        `;
+
+        const edgeHuman = ParentEdgeId.make("edge-ws-review-human");
+        const edgeUnknown = ParentEdgeId.make("edge-ws-review-unknown");
+        const edgeActive = ParentEdgeId.make("edge-ws-review-active");
+        const edgeOtherProject = ParentEdgeId.make("edge-ws-review-other-project");
+        const edgeOtherParent = ParentEdgeId.make("edge-ws-review-other-parent");
+        yield* seedParentEdge({
+          edgeId: edgeHuman,
+          parentThreadId: parentA,
+          childThreadId: childHuman,
+        });
+        yield* seedParentEdge({
+          edgeId: edgeUnknown,
+          parentThreadId: parentA,
+          childThreadId: childUnknown,
+        });
+        yield* seedParentEdge({
+          edgeId: edgeActive,
+          parentThreadId: parentA,
+          childThreadId: childActive,
+        });
+        yield* seedParentEdge({
+          edgeId: edgeOtherProject,
+          parentThreadId: parentA,
+          childThreadId: childOtherProject,
+        });
+        yield* seedParentEdge({
+          edgeId: edgeOtherParent,
+          parentThreadId: parentB,
+          childThreadId: childOtherParent,
+        });
+        yield* sql`
+          UPDATE phase2_parent_edges
+          SET state = 'NEEDS_HUMAN_RECONCILE', lease_generation = 4, updated_at = ${isoAtOffset(10)}
+          WHERE edge_id = ${edgeHuman}
+        `;
+        yield* sql`
+          UPDATE phase2_parent_edges
+          SET state = 'UNKNOWN', lease_generation = 2, updated_at = ${isoAtOffset(8)}
+          WHERE edge_id = ${edgeUnknown}
+        `;
+        yield* sql`
+          UPDATE phase2_parent_edges
+          SET state = 'RECONCILE', lease_generation = 3, updated_at = ${isoAtOffset(12)}
+          WHERE edge_id = ${edgeOtherProject}
+        `;
+        yield* sql`
+          UPDATE phase2_parent_edges
+          SET state = 'UNKNOWN', lease_generation = 5, updated_at = ${isoAtOffset(14)}
+          WHERE edge_id = ${edgeOtherParent}
+        `;
+
+        const phase2TagSet = new Set<string>(Phase2WsHandlers.PHASE2_WS_RPC_TAGS);
+        const instrumentedGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
+        type InstrumentedRpc = RpcGroup.Rpcs<typeof instrumentedGroup>;
+        type Phase2WsRpcTag = (typeof Phase2WsHandlers.PHASE2_WS_RPC_TAGS)[number];
+        const phase2RpcGroup = RpcGroup.make(
+          ...Array.from(instrumentedGroup.requests.values()).filter(
+            (rpc): rpc is Extract<InstrumentedRpc, { readonly _tag: Phase2WsRpcTag }> =>
+              phase2TagSet.has(rpc._tag),
+          ),
+        );
+
+        const callWsListReviewEdges = (
+          threadId: ThreadId,
+          scopes: ReadonlyArray<typeof AuthOrchestrationReadScope>,
+        ) =>
+          Effect.gen(function* () {
+            const responses = yield* Queue.unbounded<unknown>();
+            const server = yield* RpcServer.makeNoSerialization(phase2RpcGroup, {
+              disableTracing: true,
+              disableFatalDefects: true,
+              onFromServer: (response) => Queue.offer(responses, response),
+            }).pipe(
+              Effect.provide(
+                Phase2WsHandlers.layer({ sessionId }).pipe(
+                  Layer.merge(RpcAuthorization.layer(scopes)),
+                  Layer.merge(
+                    RpcInstrumentation.makeRpcInstrumentationLayer({
+                      userAgent: undefined,
+                      surface: undefined,
+                    }),
+                  ),
+                ),
+              ),
+            );
+            yield* server.write(0, {
+              _tag: "Request",
+              id: RpcMessage.RequestId(`ws-review-${threadId}-${scopes.length}`),
+              tag: WS_METHODS.phase2ControlListReviewEdges,
+              payload: { threadId },
+              headers: Headers.empty,
+            });
+            const response = (yield* Queue.take(responses)) as {
+              readonly _tag: string;
+              readonly exit?: {
+                readonly _tag: string;
+                readonly value?: {
+                  readonly edges: ReadonlyArray<{
+                    readonly edgeId: ParentEdgeId;
+                    readonly childThreadId: ThreadId;
+                    readonly expectedLeaseGeneration: LeaseGeneration;
+                    readonly state: string;
+                  }>;
+                };
+                readonly cause?: {
+                  readonly reasons?: ReadonlyArray<{
+                    readonly _tag?: string;
+                    readonly error?: { readonly _tag?: string };
+                  }>;
+                };
+              };
+            };
+            assert.strictEqual(response._tag, "Exit", JSON.stringify(response));
+            return response.exit!;
+          });
+
+        // Missing orchestration:read scope is rejected by RPC authorization.
+        const unauthorized = yield* callWsListReviewEdges(parentA, []);
+        assert.strictEqual(unauthorized._tag, "Failure");
+        assert.strictEqual(
+          unauthorized.cause?.reasons?.[0]?.error?._tag,
+          "EnvironmentAuthorizationError",
+        );
+
+        // Authorized caller receives only parentA's live same-project unresolved children.
+        const authorized = yield* callWsListReviewEdges(parentA, [AuthOrchestrationReadScope]);
+        assert.strictEqual(authorized._tag, "Success", JSON.stringify(authorized));
+        assert.deepStrictEqual(authorized.value, {
+          edges: [
+            {
+              edgeId: edgeHuman,
+              childThreadId: childHuman,
+              expectedLeaseGeneration: LeaseGeneration.make(4),
+              state: "NEEDS_HUMAN_RECONCILE",
+            },
+            {
+              edgeId: edgeUnknown,
+              childThreadId: childUnknown,
+              expectedLeaseGeneration: LeaseGeneration.make(2),
+              state: "UNKNOWN",
+            },
+          ],
+        });
+
+        // Paused NEEDS_HUMAN_RECONCILE edge remains untouched after WS read.
+        const persistedHuman = yield* sql<{
+          readonly state: string;
+          readonly lease_generation: number;
+        }>`
+          SELECT state, lease_generation
+          FROM phase2_parent_edges
+          WHERE edge_id = ${edgeHuman}
+        `;
+        assert.deepStrictEqual(persistedHuman, [
+          { state: "NEEDS_HUMAN_RECONCILE", lease_generation: 4 },
+        ]);
+
+        // Archived parent thread fails closed with AuthorityDeniedError.
+        const archivedDenied = yield* callWsListReviewEdges(archivedParent, [
+          AuthOrchestrationReadScope,
+        ]);
+        assert.strictEqual(archivedDenied._tag, "Failure");
+        assert.strictEqual(archivedDenied.cause?.reasons?.[0]?.error?._tag, "AuthorityDeniedError");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Phase2Layers.layer.pipe(
+            Layer.provideMerge(makeSharedInfraLayer("phase2-ws-review-edges-")),
+          ),
+        ),
+      ),
+  );
 });
