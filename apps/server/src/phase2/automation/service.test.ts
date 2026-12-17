@@ -791,4 +791,191 @@ describe("AutomationTriggerService regression suite", () => {
         expect(dedupeRows).toEqual([{ task_id: controlTask }]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
+
+  it.effect(
+    "MissedRunWorker keeps newest 256 eligible fixed_time slots on >256 backlogs, bounds work, dedupes re-sweeps, and bails on schedule mutation during spread",
+    () =>
+      Effect.gen(function* () {
+        const localZone = DateTime.zoneMakeLocal();
+        const atLocal = (year: number, month: number, day: number, hour: number, minute = 0) =>
+          DateTime.makeZonedUnsafe(
+            { year, month, day, hour, minute, second: 0, millisecond: 0 },
+            { timeZone: localZone, adjustForTimeZone: true },
+          );
+        const now = atLocal(2026, 6, 1, 12, 0); // Monday 2026-06-01 12:00 local
+        yield* TestClock.setTime(DateTime.toEpochMillis(now));
+        const sql = yield* SqlClient.SqlClient;
+
+        const dailyLatestTask = ScheduledTaskId.make("task:missed-fixed-daily-latest");
+        const weeklyRunOnceTask = ScheduledTaskId.make("task:missed-fixed-weekly-run-once");
+        const weeklyLatestHugeTask = ScheduledTaskId.make("task:missed-fixed-weekly-huge");
+        const mutatedScheduleTask = ScheduledTaskId.make("task:missed-fixed-mutated-spread");
+
+        const dailyGraceMs = 400 * 24 * 60 * 60 * 1000;
+        const hugeGraceMs = 40 * 365 * 24 * 60 * 60 * 1000;
+
+        // >300 missed daily 09:00 slots, all within graceMs.
+        yield* seedTask({
+          taskId: dailyLatestTask,
+          enabled: true,
+          nextRunAt: DateTime.formatIso(DateTime.toUtc(atLocal(2025, 7, 1, 9, 0))),
+          scheduleJson: JSON.stringify({
+            type: "fixed_time",
+            timeOfDay: "09:00",
+            missedRunPolicy: { graceMs: dailyGraceMs, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+
+        // >1000 missed weekly Monday 09:00 slots across decades, all within graceMs.
+        const ancientMondayIso = DateTime.formatIso(DateTime.toUtc(atLocal(1995, 1, 2, 9, 0)));
+        yield* seedTask({
+          taskId: weeklyLatestHugeTask,
+          enabled: true,
+          nextRunAt: ancientMondayIso,
+          scheduleJson: JSON.stringify({
+            type: "fixed_time",
+            timeOfDay: "09:00",
+            weekdays: [1],
+            missedRunPolicy: { graceMs: hugeGraceMs, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: weeklyRunOnceTask,
+          enabled: true,
+          nextRunAt: ancientMondayIso,
+          scheduleJson: JSON.stringify({
+            type: "fixed_time",
+            timeOfDay: "09:00",
+            weekdays: [1],
+            missedRunPolicy: { graceMs: hugeGraceMs, spreadMs: 0, coalescePolicy: "run_once" },
+          }),
+        });
+
+        // Delayed fixed_time task whose schedule/policy mutates while sleeping on spreadDelayMs.
+        yield* seedTask({
+          taskId: mutatedScheduleTask,
+          enabled: true,
+          nextRunAt: DateTime.formatIso(DateTime.toUtc(atLocal(2025, 7, 1, 9, 0))),
+          scheduleJson: JSON.stringify({
+            type: "fixed_time",
+            timeOfDay: "09:00",
+            missedRunPolicy: {
+              graceMs: dailyGraceMs,
+              spreadMs: 30_000,
+              coalescePolicy: "latest",
+            },
+          }),
+        });
+
+        const enqueued: Array<IngestAutomationEventInput> = [];
+        const hooks = AutomationTestHooks.of({
+          onEnqueueSupervisedTask: (input) =>
+            Effect.sync(() => {
+              enqueued.push(input);
+            }),
+        });
+
+        let registeredSweep: Effect.Effect<void> | null = null;
+        const manualSchedulerLayer = Layer.succeed(
+          Scheduler.Scheduler,
+          Scheduler.Scheduler.of({
+            register: <E, R>(_name: string, runDueWork: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                registeredSweep = runDueWork.pipe(
+                  Effect.provideContext(context),
+                  Effect.ignoreCause,
+                );
+              }),
+          }),
+        );
+
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+          Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+        );
+        const workerLayer = MissedRunWorker.layer.pipe(
+          Layer.provideMerge(automationLayer),
+          Layer.provideMerge(manualSchedulerLayer),
+        );
+
+        const expectedNewestSlot = DateTime.formatIso(DateTime.toUtc(atLocal(2026, 6, 1, 9, 0)));
+        const expectedUpdatedSlot = DateTime.formatIso(DateTime.toUtc(atLocal(2026, 6, 1, 10, 0)));
+        // 255 weeks before Monday 2026-06-01 is Monday 2021-07-12 (the 256th newest Monday slot).
+        const expected256thNewestMonday = DateTime.formatIso(
+          DateTime.toUtc(atLocal(2021, 7, 12, 9, 0)),
+        );
+
+        yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+          const mutatedEval = yield* automation.evaluateMissedRuns({
+            taskId: mutatedScheduleTask,
+            now: DateTime.formatIso(now),
+            scheduledSlots: [expectedNewestSlot],
+            policy: { graceMs: dailyGraceMs, spreadMs: 30_000, coalescePolicy: "latest" },
+          });
+          expect(mutatedEval.spreadDelayMs).toBeGreaterThan(1_000);
+
+          if (registeredSweep === null) {
+            throw new Error("Expected MissedRunWorker to register a sweep job");
+          }
+          yield* registeredSweep;
+
+          // Verify immediate backlog assertions before checking spread mutation invalidation.
+          const immediateByTask = new Map(enqueued.map((event) => [event.taskId, event]));
+          expect(immediateByTask.get(dailyLatestTask)?.eventId).toBe(
+            AutomationEventId.make(`missed:${dailyLatestTask}:${expectedNewestSlot}`),
+          );
+          expect(immediateByTask.get(dailyLatestTask)?.payloadSummary).toContain(
+            "Coalesced 256 missed run(s)",
+          );
+          expect(immediateByTask.get(weeklyLatestHugeTask)?.eventId).toBe(
+            AutomationEventId.make(`missed:${weeklyLatestHugeTask}:${expectedNewestSlot}`),
+          );
+          expect(immediateByTask.get(weeklyLatestHugeTask)?.payloadSummary).toContain(
+            "Coalesced 256 missed run(s)",
+          );
+          expect(immediateByTask.get(weeklyRunOnceTask)?.eventId).toBe(
+            AutomationEventId.make(`missed:${weeklyRunOnceTask}:${expected256thNewestMonday}`),
+          );
+          expect(immediateByTask.get(weeklyRunOnceTask)?.payloadSummary).toContain(
+            "Coalesced 256 missed run(s)",
+          );
+
+          // Mutate schedule_json of the sleeping task before its spread timer fires.
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET schedule_json = ${JSON.stringify({
+              type: "fixed_time",
+              timeOfDay: "10:00",
+              missedRunPolicy: {
+                graceMs: dailyGraceMs,
+                spreadMs: 30_000,
+                coalescePolicy: "latest",
+              },
+            })}
+            WHERE task_id = ${mutatedScheduleTask}
+          `;
+
+          // Re-sweep after 1s (still before spreadDelayMs) -> immediate tasks dedupe cleanly.
+          yield* TestClock.adjust("1 second");
+          yield* registeredSweep;
+          expect(enqueued).toHaveLength(3);
+
+          // Advance past spreadMs -> the invalidated 09:00 dispatch must bail without enqueueing.
+          yield* TestClock.adjust(Duration.millis(35_000));
+          expect(enqueued.filter((event) => event.taskId === mutatedScheduleTask)).toHaveLength(0);
+
+          // A fresh sweep after the bail evaluates and dispatches the updated 10:00 schedule.
+          yield* registeredSweep;
+          yield* TestClock.adjust(Duration.millis(35_000));
+        }).pipe(Effect.provide(workerLayer));
+
+        const byTask = new Map(enqueued.map((event) => [event.taskId, event]));
+        expect(byTask.get(mutatedScheduleTask)?.eventId).toBe(
+          AutomationEventId.make(`missed:${mutatedScheduleTask}:${expectedUpdatedSlot}`),
+        );
+        expect(enqueued).toHaveLength(4);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 });

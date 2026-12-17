@@ -23,6 +23,9 @@ import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as AutomationService from "./service.ts";
 
 const MAX_MISSED_SLOTS = 256;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const FIXED_TIME_LOOKBACK_BUFFER_WEEKS = 3;
+const MAX_FIXED_TIME_SCAN = MAX_MISSED_SLOTS + 64;
 const MISSED_RUN_SOURCE = "scheduler.missed_run";
 
 const decodeMissedRunPolicy = Schema.decodeUnknownOption(MissedRunPolicy);
@@ -79,8 +82,16 @@ function computeMissedSlots(input: {
     return slots;
   }
 
+  const uniqueWeekdays =
+    input.schedule.weekdays && input.schedule.weekdays.length > 0
+      ? new Set(input.schedule.weekdays)
+      : null;
+  const slotsPerWeek = uniqueWeekdays === null ? 7 : uniqueWeekdays.size;
+  const lookbackWeeks =
+    Math.ceil(MAX_MISSED_SLOTS / slotsPerWeek) + FIXED_TIME_LOOKBACK_BUFFER_WEEKS;
+  const windowStartMs = nowMs - lookbackWeeks * 7 * DAY_MS;
   const nowZoned = DateTime.setZone(input.now, DateTime.zoneMakeLocal());
-  const earliestRelevantMs = Math.max(dueAtMs, nowMs - input.graceMs);
+  const earliestRelevantMs = Math.max(dueAtMs, nowMs - input.graceMs, windowStartMs);
   let cursor: DateTime.DateTime | null =
     dueAtMs >= earliestRelevantMs
       ? DateTime.setZone(input.dueAt, nowZoned.zone)
@@ -89,19 +100,21 @@ function computeMissedSlots(input: {
           DateTime.setZone(DateTime.makeUnsafe(earliestRelevantMs - 1), nowZoned.zone),
         );
   const slots: Array<IsoDateTime> = [];
+  let steps = 0;
   while (
     cursor !== null &&
     DateTime.toEpochMillis(cursor) <= nowMs &&
-    slots.length < MAX_MISSED_SLOTS
+    steps < MAX_FIXED_TIME_SCAN
   ) {
     slots.push(DateTime.formatIso(DateTime.toUtc(cursor)));
+    steps += 1;
     const next = nextScheduledRunAt(input.schedule, cursor);
     if (next === null || DateTime.toEpochMillis(next) <= DateTime.toEpochMillis(cursor)) {
       break;
     }
     cursor = next;
   }
-  return slots;
+  return slots.length > MAX_MISSED_SLOTS ? slots.slice(slots.length - MAX_MISSED_SLOTS) : slots;
 }
 
 const makeSweep = Effect.gen(function* () {
@@ -123,6 +136,7 @@ const makeSweep = Effect.gen(function* () {
       readonly selectedSlot: IsoDateTime;
       readonly coalescedCount: number;
       readonly expectedNextRunAt: string;
+      readonly expectedScheduleJson: string;
     }) {
       const dispatchedAtIso = DateTime.formatIso(yield* DateTime.now);
       const currentRows = yield* sql<{
@@ -146,6 +160,7 @@ const makeSweep = Effect.gen(function* () {
         current.next_run_at === input.expectedNextRunAt &&
         current.next_run_at <= dispatchedAtIso &&
         current.last_run_status !== "running" &&
+        current.schedule_json === input.expectedScheduleJson &&
         parsedCurrent !== null &&
         parsedCurrent.policy.coalescePolicy !== "skip";
       if (!stillEligible) {
@@ -229,6 +244,7 @@ const makeSweep = Effect.gen(function* () {
             selectedSlot,
             coalescedCount: evaluation.coalescedCount,
             expectedNextRunAt: row.next_run_at,
+            expectedScheduleJson: row.schedule_json,
           });
           continue;
         }
@@ -259,6 +275,7 @@ const makeSweep = Effect.gen(function* () {
               selectedSlot,
               coalescedCount: evaluation.coalescedCount,
               expectedNextRunAt: row.next_run_at,
+              expectedScheduleJson: row.schedule_json,
             }),
           ),
           Effect.ensuring(
