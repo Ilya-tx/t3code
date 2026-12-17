@@ -9,6 +9,7 @@ import {
   type ProviderInstanceId,
   type SwitchHumanAccountResult,
   type ThreadId,
+  AccountEpoch,
   AccountHandleId,
 } from "@t3tools/contracts";
 import { AsyncResult, type AtomRegistry } from "effect/reactivity";
@@ -103,6 +104,7 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
   const threadId = mayRead ? props.threadId : undefined;
   const derived =
     threadId === undefined ? [] : [...groups.values()].filter((group) => group.length >= 2);
+  const soleActive = (props.instances ?? []).filter((instance) => instance.active).length === 1;
   if (pools.length === 0 && derived.length === 0) return null;
 
   return (
@@ -123,6 +125,7 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
               environmentId={props.environmentId}
               threadId={threadId}
               instances={group}
+              soleActive={soleActive}
               readOnly={props.readOnly}
               commands={props.commands}
             />
@@ -239,6 +242,8 @@ function DerivedAccountPoolRow(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly instances: readonly AccountPoolInstance[];
+  /** Exactly one listed instance is the thread's current one, so Pin never guesses. */
+  readonly soleActive: boolean;
   readonly readOnly: boolean;
   readonly commands: AccountPoolCommands;
 }) {
@@ -253,9 +258,23 @@ function DerivedAccountPoolRow(props: {
   if (status === null) return null;
   const pool = poolFromStatus(props.environmentId, props.threadId, props.instances, status);
   const activeInstance = props.instances.find((instance) => instance.active);
-  const pinMatchesThread =
-    activeInstance === undefined ||
-    AccountHandleId.make(activeInstance.instanceId) === pool.pinnedHandleId;
+  const activeHandleId =
+    activeInstance === undefined ? undefined : AccountHandleId.make(activeInstance.instanceId);
+  const pinMatchesThread = activeHandleId === undefined || activeHandleId === pool.pinnedHandleId;
+  // A first pin binds only a never-bound thread; later unpinned epochs have no fence to pin on.
+  const pinHandleId =
+    props.soleActive &&
+    activeHandleId !== undefined &&
+    !props.readOnly &&
+    status.state === "BOUND" &&
+    status.activeHandleId === null &&
+    status.accountEpoch === 0 &&
+    status.humanFloorEpoch === 0 &&
+    status.activeRunId === null &&
+    pool.pinnedHandleId === null &&
+    pool.accounts.find((account) => account.handleId === activeHandleId)?.status === "active"
+      ? activeHandleId
+      : undefined;
   return (
     <AccountPoolRow
       pool={pool}
@@ -266,6 +285,34 @@ function DerivedAccountPoolRow(props: {
         pool.pinnedHandleId === null
           ? undefined
           : { expectedEpoch: status.accountEpoch, expectedHandleId: pool.pinnedHandleId }
+      }
+      pin={
+        pinHandleId === undefined
+          ? undefined
+          : {
+              handleId: pinHandleId,
+              onPinned: (result) => {
+                if (
+                  result.threadId !== props.threadId ||
+                  result.activeHandleId !== pinHandleId ||
+                  result.accountEpoch <= status.accountEpoch ||
+                  result.humanFloorEpoch !== result.accountEpoch
+                ) {
+                  return;
+                }
+                setStatus((current) =>
+                  current !== status
+                    ? current
+                    : {
+                        ...status,
+                        state: "BOUND",
+                        activeHandleId: result.activeHandleId,
+                        accountEpoch: result.accountEpoch,
+                        humanFloorEpoch: result.humanFloorEpoch,
+                      },
+                );
+              },
+            }
       }
       onReleased={(target, result) => {
         // Only a fresh answer for this thread on the requested account changes what is shown.
@@ -296,37 +343,63 @@ function AccountPoolRow(props: {
   /** Live pools fence Release on the pin they showed so a moved pin is never released blind. */
   readonly guard?: ReleaseGuard | undefined;
   readonly onReleased: (target: AccountHandleId, result: SwitchHumanAccountResult) => void;
+  /** The thread's current instance a live, never-bound pool may pin on an explicit click. */
+  readonly pin?:
+    | {
+        readonly handleId: AccountHandleId;
+        readonly onPinned: (result: SwitchHumanAccountResult) => void;
+      }
+    | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [expanded, setExpanded] = useState(false);
-  const [releasing, setReleasing] = useState(false);
+  const [busy, setBusy] = useState(false);
   const { pool, commands } = props;
   const switchHumanAccount = useAtomCommand(commands.switchHumanAccount, { reportFailure: false });
   const maySwitch = useAtomValue(commands.switchHumanAccount.permissionAtom(pool.environmentId));
   const threadId = pool.threadId;
   const target = releaseTarget(pool);
   const canRelease =
-    !props.readOnly && maySwitch && threadId !== undefined && target !== undefined && !releasing;
+    !props.readOnly && maySwitch && threadId !== undefined && target !== undefined && !busy;
+  const pin = maySwitch && threadId !== undefined ? props.pin : undefined;
 
-  const release = async () => {
-    if (threadId === undefined || target === undefined) return;
-    setReleasing(true);
+  const switchTo = async (
+    targetHandleId: AccountHandleId,
+    guard: ReleaseGuard | undefined,
+    onSwitched: (result: SwitchHumanAccountResult) => void,
+  ) => {
+    if (threadId === undefined) return;
+    setBusy(true);
     const result = await switchHumanAccount({
       environmentId: pool.environmentId,
       input: {
         threadId,
         providerDriver: pool.providerDriver,
-        targetHandleId: target,
+        targetHandleId,
         activeRunId: pool.activeRunId ?? null,
-        ...props.guard,
+        ...guard,
       },
     });
-    setReleasing(false);
+    setBusy(false);
     if (!AsyncResult.isSuccess(result)) return;
-    props.onReleased(target, result.value);
+    onSwitched(result.value);
   };
+  const release = () =>
+    target === undefined
+      ? undefined
+      : switchTo(target, props.guard, (result) => props.onReleased(target, result));
+  // The server binds a first pin only from epoch 0 on the instance the thread already uses.
+  const pinCurrent = (
+    handleId: AccountHandleId,
+    onPinned: (result: SwitchHumanAccountResult) => void,
+  ) =>
+    switchTo(
+      handleId,
+      { expectedEpoch: AccountEpoch.make(0), expectedHandleId: handleId },
+      onPinned,
+    );
   const formatReset = (iso: string) =>
     formatUpcomingTimestamp(iso, timestampFormat, undefined, undefined, resolve);
 
@@ -399,6 +472,16 @@ function AccountPoolRow(props: {
                       onClick={() => void release()}
                     >
                       <T>Release</T>
+                    </Button>
+                  ) : null}
+                  {!pinned && pin?.handleId === account.handleId ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void pinCurrent(pin.handleId, pin.onPinned)}
+                    >
+                      <T>Pin</T>
                     </Button>
                   ) : null}
                 </li>

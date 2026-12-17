@@ -11,6 +11,8 @@ import {
   RunId,
   ScheduledTaskId,
   ThreadId,
+  type FailoverStatus,
+  type SwitchHumanAccountResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -1161,6 +1163,173 @@ describe("phase 2 inline slots", () => {
         await act(() => appAtomRegistry.set(mayRead, true));
         await expect.poll(() => getStatus.calls).toHaveLength(2);
         expect(screen.container.textContent).toBe("");
+      });
+
+      describe("pinning the thread's current instance", () => {
+        const activeWork = instances.map((instance) =>
+          instance.label === "Work" ? { ...instance, active: true } : instance,
+        );
+        const neutral: FailoverStatus = {
+          threadId,
+          providerDriver: claude,
+          activeHandleId: null,
+          accountEpoch: AccountEpoch.make(0),
+          humanFloorEpoch: AccountEpoch.make(0),
+          activeRunId: null,
+          state: "BOUND",
+          cooldowns: [],
+          updatedAt: "2026-12-16T12:00:00.000Z",
+        };
+        const pinned: SwitchHumanAccountResult = {
+          threadId,
+          activeHandleId: workHandle,
+          accountEpoch: AccountEpoch.make(1),
+          humanFloorEpoch: AccountEpoch.make(1),
+        };
+        const renderPin = (options: {
+          readonly status?: Partial<FailoverStatus>;
+          readonly instances?: readonly AccountPoolInstance[];
+          readonly readOnly?: boolean;
+          readonly maySwitch?: boolean;
+          readonly answer?: Effect.Effect<SwitchHumanAccountResult, FakeRpcError>;
+        }) => {
+          const switchHumanAccount = fakeCommand(
+            () => options.answer ?? Effect.succeed(pinned),
+            Atom.make(options.maySwitch ?? true),
+          );
+          const mounted = renderSlot(
+            <AccountPoolSlot
+              environmentId={environmentId}
+              readOnly={options.readOnly ?? false}
+              instances={options.instances ?? activeWork}
+              threadId={threadId}
+              commands={{
+                getStatus: fakeCommand(() => Effect.succeed({ ...neutral, ...options.status }))
+                  .command,
+                switchHumanAccount: switchHumanAccount.command,
+              }}
+            />,
+          );
+          return { switchHumanAccount, mounted };
+        };
+
+        it("pins only the thread's current instance on an explicit click", async () => {
+          using _state = seedPhase2({});
+          const { switchHumanAccount, mounted } = renderPin({});
+          await using screen = await mounted;
+
+          await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+          expect(screen.getByRole("button", { name: "Pin" }).elements()).toHaveLength(0);
+          await userEvent.click(screen.getByRole("button", { expanded: false }));
+          const pin = screen.getByRole("button", { name: "Pin" });
+          expect(pin.elements()).toHaveLength(1);
+          expect(pin.element().closest("li")?.textContent).toContain("Work");
+          expect(switchHumanAccount.calls).toHaveLength(0);
+
+          await userEvent.click(pin);
+          await expect
+            .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
+            .toContain("Work");
+          expect(switchHumanAccount.calls).toEqual([
+            {
+              environmentId,
+              input: {
+                threadId,
+                providerDriver: claude,
+                targetHandleId: workHandle,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: workHandle,
+              },
+            },
+          ]);
+          expect(screen.getByRole("button", { name: "Pin" }).elements()).toHaveLength(0);
+          await expect.element(screen.getByRole("button", { name: "Release" })).toBeEnabled();
+          expect(appAtomRegistry.get(phase2FailoverPoolsAtom)).toEqual([]);
+        });
+
+        it.each<[string, Parameters<typeof renderPin>[0]]>([
+          ["no current instance", { instances }],
+          [
+            "two current instances",
+            { instances: instances.map((instance) => ({ ...instance, active: true })) },
+          ],
+          [
+            "a cooling-down current instance",
+            {
+              status: {
+                cooldowns: [
+                  {
+                    handleId: workHandle,
+                    providerDriver: claude,
+                    resetsAt,
+                    attemptCount: 1,
+                    exhaustedUntil: null,
+                  },
+                ],
+              },
+            },
+          ],
+          ["a running turn", { status: { activeRunId: runId } }],
+          ["a bound handle", { status: { activeHandleId: workHandle } }],
+          [
+            "a later unpinned epoch",
+            {
+              status: {
+                activeHandleId: workHandle,
+                accountEpoch: AccountEpoch.make(2),
+                humanFloorEpoch: AccountEpoch.make(1),
+              },
+            },
+          ],
+          ["a paused pool", { status: { state: "PAUSED_EXHAUSTED" } }],
+          ["a read-only viewer", { readOnly: true }],
+          ["no switch permission", { maySwitch: false }],
+        ])("offers no Pin with %s", async (_name, options) => {
+          using _state = seedPhase2({});
+          const { switchHumanAccount, mounted } = renderPin(options);
+          await using screen = await mounted;
+
+          await expect.element(screen.getByText(/of 2 ready|paused/)).toBeVisible();
+          await userEvent.click(screen.getByRole("button", { expanded: false }));
+          await expect.element(screen.getByText("Spare")).toBeVisible();
+          expect(screen.getByRole("button", { name: "Pin" }).elements()).toHaveLength(0);
+          expect(switchHumanAccount.calls).toHaveLength(0);
+        });
+
+        it.each<[string, Effect.Effect<SwitchHumanAccountResult, FakeRpcError>]>([
+          ["an error", Effect.fail(new FakeRpcError({ reason: "old host" }))],
+          [
+            "another thread",
+            Effect.succeed({ ...pinned, threadId: ThreadId.make("thread:other") }),
+          ],
+          ["another account", Effect.succeed({ ...pinned, activeHandleId: spareHandle })],
+          [
+            "an unadvanced epoch",
+            Effect.succeed({
+              ...pinned,
+              accountEpoch: AccountEpoch.make(0),
+              humanFloorEpoch: AccountEpoch.make(0),
+            }),
+          ],
+          [
+            "a floor below the epoch",
+            Effect.succeed({ ...pinned, humanFloorEpoch: AccountEpoch.make(0) }),
+          ],
+        ])("shows no pin when the answer is %s", async (_name, answer) => {
+          using _state = seedPhase2({});
+          const { switchHumanAccount, mounted } = renderPin({ answer });
+          await using screen = await mounted;
+
+          await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+          await userEvent.click(screen.getByRole("button", { expanded: false }));
+          await userEvent.click(screen.getByRole("button", { name: "Pin" }));
+
+          await expect.poll(() => switchHumanAccount.calls).toHaveLength(1);
+          await expect.element(screen.getByRole("button", { name: "Pin" })).toBeEnabled();
+          expect(screen.getByText("Pinned by you").elements()).toHaveLength(0);
+          expect(screen.getByRole("button", { name: "Release" }).elements()).toHaveLength(0);
+        });
       });
 
       it("renders nothing from the settings slot without an explicit thread", async () => {
