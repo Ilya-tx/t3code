@@ -98,9 +98,12 @@ async function installOver(input: {
   await NodeFSP.mkdir(target, { recursive: true });
   await NodeFSP.writeFile(NodePath.join(target, ".install-complete"), "1.2.3\n");
   const installer = NodePath.resolve(import.meta.dirname, input.script);
+  // Bash can recreate SHELL from passwd during startup even when absent from the environment.
+  const withoutShell =
+    input.env && Object.hasOwn(input.env, "SHELL") && input.env.SHELL === undefined;
   const [command, args] =
     input.script === "install.sh"
-      ? ["sh", [installer]]
+      ? ["sh", withoutShell ? ["-c", 'unset SHELL && . "$0"', installer] : [installer]]
       : ["powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installer]];
   const result = NodeChildProcess.spawnSync(command, args, {
     encoding: "utf8",
