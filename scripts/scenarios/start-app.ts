@@ -40,6 +40,16 @@ export const SCENARIO_MACHINE_ENV = {
   T3CODE_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
 };
 
+/** Machine-neutral env for a scenario server on `home`, with its board pinned inside `home`. */
+export const scenarioEnv = Effect.fn("startApp.scenarioEnv")(function* (home: string) {
+  const path = yield* Path.Path;
+  return {
+    ...SCENARIO_MACHINE_ENV,
+    T3_BOARD_PATH: path.resolve(home, "userdata", "board", "board.jsonl"),
+    T3_BOARD_ALLOWED_ROOTS: "",
+  };
+});
+
 const encodeSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export const prepareHome = Effect.fn("startApp.prepareHome")(function* (home: string) {
@@ -131,7 +141,7 @@ const startApp = Effect.fn("startApp")(function* (input: {
       (yield* HostProcess.Platform) === "win32" ? ";" : ":",
     ),
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    ...SCENARIO_MACHINE_ENV,
+    ...(yield* scenarioEnv(input.home)),
   };
   const devRunner = (mode: string, args: ReadonlyArray<string>) => [
     "scripts/dev-runner.ts",
