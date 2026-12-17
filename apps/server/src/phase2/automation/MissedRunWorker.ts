@@ -153,6 +153,7 @@ const makeSweep = Effect.gen(function* () {
       const current = currentRows[0];
       const parsedCurrent =
         current === undefined ? null : parseOptedInSchedule(current.schedule_json);
+      const ageMs = Date.parse(dispatchedAtIso) - Date.parse(input.selectedSlot);
       const stillEligible =
         current !== undefined &&
         current.enabled === 1 &&
@@ -162,6 +163,8 @@ const makeSweep = Effect.gen(function* () {
         current.last_run_status !== "running" &&
         current.schedule_json === input.expectedScheduleJson &&
         parsedCurrent !== null &&
+        ageMs >= 0 &&
+        ageMs <= parsedCurrent.policy.graceMs &&
         parsedCurrent.policy.coalescePolicy !== "skip";
       if (!stillEligible) {
         return;

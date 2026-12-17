@@ -668,6 +668,7 @@ describe("AutomationTriggerService regression suite", () => {
         const disabledTask = ScheduledTaskId.make("task:missed-stale-disabled");
         const policyRemovedTask = ScheduledTaskId.make("task:missed-stale-policy-removed");
         const webhookMutatedTask = ScheduledTaskId.make("task:missed-stale-webhook");
+        const expiredTask = ScheduledTaskId.make("task:missed-stale-expired");
         const controlTask = ScheduledTaskId.make("task:missed-stale-control");
 
         const allTasks = [
@@ -677,6 +678,7 @@ describe("AutomationTriggerService regression suite", () => {
           disabledTask,
           policyRemovedTask,
           webhookMutatedTask,
+          expiredTask,
           controlTask,
         ] as const;
 
@@ -685,7 +687,14 @@ describe("AutomationTriggerService regression suite", () => {
             taskId,
             enabled: true,
             nextRunAt: "2026-06-01T11:55:00.000Z",
-            scheduleJson: spreadScheduleJson,
+            scheduleJson:
+              taskId === expiredTask
+                ? JSON.stringify({
+                    type: "interval",
+                    everyMs: 60_000,
+                    missedRunPolicy: { ...spreadPolicy, graceMs: 0 },
+                  })
+                : spreadScheduleJson,
           });
         }
 
