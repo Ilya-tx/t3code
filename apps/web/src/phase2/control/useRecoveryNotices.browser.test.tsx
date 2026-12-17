@@ -191,6 +191,32 @@ describe("recovery banner notices", () => {
     }
   });
 
+  it("matches the limited run by rotatedFromRunId when the host reports it", async () => {
+    const providerInstances = entriesWith("Backup");
+    for (const activeRunId of [RunId.make("run:continuation"), null]) {
+      const getStatus = fakeCommand(() =>
+        Effect.succeed(rotated({ activeRunId, rotatedFromRunId: runId })),
+      );
+      await using screen = await renderBanner(
+        { getStatus: getStatus.command },
+        { providerInstances },
+      );
+      await expect.element(screen.getByText(/Continuing on Backup/)).toBeInTheDocument();
+    }
+    for (const rotatedFromRunId of [null, RunId.make("run:other")]) {
+      const getStatus = fakeCommand(() =>
+        Effect.succeed(rotated({ activeRunId: runId, rotatedFromRunId })),
+      );
+      await using screen = await renderBanner(
+        { getStatus: getStatus.command },
+        { providerInstances },
+      );
+      await expect.poll(() => getStatus.completed.count).toBe(1);
+      await expect.element(screen.getByText("Usage limit reached")).toBeInTheDocument();
+      expect(screen.container.textContent).not.toContain("Switched to another account");
+    }
+  });
+
   it("shows no account when the only label is email-shaped, an id, or another driver's", async () => {
     const cases = [
       { providerInstances: entriesWith("person@example.com"), status: rotated() },
