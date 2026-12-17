@@ -16,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";
+import { frontDoorTag } from "./agentSeats.logic";
 import {
   abortableDelay,
   type AgentChatEnvironmentInfo,
@@ -154,6 +155,36 @@ const memberOf = (snap: ReturnType<typeof snapshot>, environmentId: EnvironmentI
   snap.members.get(`thread:${environmentId}:${id}`)!;
 
 describe("room auto-discovery", () => {
+  it("keeps the active run and branch on the right machine even when thread ids match", () => {
+    const local = running(thread("review", { branch: "main" }));
+    const remote = running(
+      thread("review", {
+        environmentId: REMOTE,
+        projectId: APP_REMOTE.id,
+        branch: "release",
+        worktreePath: "/work/release",
+      }),
+    );
+    const snap = snapshot({
+      shells: [
+        local,
+        { ...remote, runtime: { ...remote.runtime!, activeRunId: RunId.make("remote-run") } },
+      ],
+    });
+    expect(memberOf(snap, REMOTE, "review")).toMatchObject({
+      activeRunId: "remote-run",
+      branch: "release",
+      worktreePath: "/work/release",
+      projectId: APP_REMOTE.id,
+    });
+    expect(memberOf(snap, LOCAL, "review")).toMatchObject({
+      activeRunId: "review-run",
+      branch: "main",
+      projectId: APP_LOCAL.id,
+    });
+    expect(memberOf(snapshot({ shells: [thread("idle")] }), LOCAL, "idle").activeRunId).toBeNull();
+  });
+
   it("projects a solo thread into live, its project room and a DM with no board entries", () => {
     const solo = thread("solo", {
       source: {
@@ -188,6 +219,23 @@ describe("room auto-discovery", () => {
     expect(snap.needsYouCount).toBe(0);
   });
 
+  it("counts connected environment identities, not labels, history or telemetry aliases", () => {
+    const one = snapshot({
+      environments: [ENVIRONMENTS[0]!],
+      boardEntries: [entry({ from: "builder", kind: "status", host: "system-name" })],
+    });
+    expect(one.hostCount).toBe(1);
+    expect(one.connectedHosts).toEqual(["workstation"]);
+    const sameNames = snapshot({
+      environments: ENVIRONMENTS.map((env) => ({ ...env, label: "Workstation" })),
+    });
+    expect(sameNames.hostCount).toBe(2);
+    const disconnected = snapshot({
+      environments: ENVIRONMENTS.map((env) => ({ ...env, connected: env.environmentId === LOCAL })),
+    });
+    expect(disconnected.connectedHosts).toEqual(["workstation"]);
+  });
+
   it("dedupes one repository open on two machines into a single project room", () => {
     const local = running(thread("local-a"));
     const remote = thread("remote-a", { environmentId: REMOTE, projectId: APP_REMOTE.id });
@@ -216,15 +264,130 @@ describe("room auto-discovery", () => {
     expect(room.memberIds).toEqual(["board:planner"]);
   });
 
-  it("skips archived and stale threads but keeps old threads that still need you", () => {
+  it("skips archived and stale threads but keeps old threads that still need you or hold the front door", () => {
     const archived = thread("archived", { archivedAt: iso(MIN) });
     const stale = thread("stale", { updatedAt: iso(3 * 24 * 60 * MIN) });
     const staleWaiting = thread("stale-waiting", {
       updatedAt: iso(3 * 24 * 60 * MIN),
       hasPendingUserInput: true,
     });
-    const snap = snapshot({ shells: [archived, stale, staleWaiting] });
-    expect([...snap.members.keys()]).toEqual([`thread:${LOCAL}:stale-waiting`]);
+    const staleFrontDoorId = ThreadId.make("stale-front-door");
+    const staleFrontDoorBase = thread(staleFrontDoorId, {
+      updatedAt: iso(3 * 24 * 60 * MIN),
+    });
+    const staleFrontDoor: EnvironmentThreadShell = {
+      ...staleFrontDoorBase,
+      source: { ...staleFrontDoorBase.source, tags: [frontDoorTag(staleFrontDoorId)] },
+    };
+    const archivedFrontDoorId = ThreadId.make("archived-front-door");
+    const archivedFrontDoorBase = thread(archivedFrontDoorId, {
+      archivedAt: iso(MIN),
+      updatedAt: iso(3 * 24 * 60 * MIN),
+    });
+    const archivedFrontDoor: EnvironmentThreadShell = {
+      ...archivedFrontDoorBase,
+      source: { ...archivedFrontDoorBase.source, tags: [frontDoorTag(archivedFrontDoorId)] },
+    };
+    const staleInheritedTagBase = thread("stale-fork", {
+      updatedAt: iso(3 * 24 * 60 * MIN),
+    });
+    const staleInheritedTag: EnvironmentThreadShell = {
+      ...staleInheritedTagBase,
+      source: { ...staleInheritedTagBase.source, tags: [frontDoorTag(staleFrontDoorId)] },
+    };
+    const snap = snapshot({
+      shells: [archived, stale, staleWaiting, staleFrontDoor, archivedFrontDoor, staleInheritedTag],
+    });
+    expect([...snap.members.keys()]).toEqual([
+      `thread:${LOCAL}:stale-waiting`,
+      `thread:${LOCAL}:stale-front-door`,
+    ]);
+  });
+
+  it("preserves exact scoped lookup for shared thread ids across hosts and ambiguous unscoped board senders", () => {
+    const local = thread("review", { title: "Builder" });
+    const remote = thread("review", {
+      environmentId: REMOTE,
+      projectId: APP_REMOTE.id,
+      title: "Builder",
+    });
+    const localEntry = entry({
+      from: "builder",
+      kind: "status",
+      msg: "Local progress",
+      threadId: local.id,
+      environmentId: LOCAL,
+      locks: ["src/local.ts"],
+      ts: iso(5 * MIN),
+    });
+    const remoteEntry = entry({
+      from: "builder",
+      kind: "status",
+      msg: "Remote progress",
+      threadId: remote.id,
+      environmentId: REMOTE,
+      locks: ["src/remote.ts"],
+      ts: iso(4 * MIN),
+    });
+    const scopedByEnvOnly = entry({
+      from: "builder",
+      kind: "status",
+      msg: "Local follow-up",
+      environmentId: LOCAL,
+      ts: iso(3 * MIN),
+    });
+    const ambiguousThread = entry({
+      from: "builder",
+      kind: "status",
+      msg: "Shared thread without env",
+      threadId: local.id,
+      locks: ["src/wrong.ts"],
+      ts: iso(2 * MIN),
+    });
+    const ambiguousSender = entry({
+      from: "builder",
+      kind: "status",
+      msg: "Sender without env",
+      ts: iso(MIN),
+    });
+    const snap = snapshot({
+      shells: [local, remote],
+      boardEntries: [localEntry, remoteEntry, scopedByEnvOnly, ambiguousThread, ambiguousSender],
+    });
+
+    expect(memberOf(snap, LOCAL, "review").locks).toEqual(["src/local.ts"]);
+    expect(memberOf(snap, REMOTE, "review").locks).toEqual(["src/remote.ts"]);
+    expect(snap.members.has("board:builder")).toBe(false);
+
+    const byBody = (body: string) => snap.messages.find((message) => message.body === body)!;
+    expect(byBody("Local progress")).toMatchObject({
+      senderId: `thread:${LOCAL}:review`,
+      environmentId: LOCAL,
+      threadId: local.id,
+    });
+    expect(byBody("Remote progress")).toMatchObject({
+      senderId: `thread:${REMOTE}:review`,
+      environmentId: REMOTE,
+      threadId: remote.id,
+    });
+    expect(byBody("Local follow-up")).toMatchObject({
+      senderId: `thread:${LOCAL}:review`,
+      environmentId: LOCAL,
+    });
+    expect(byBody("Shared thread without env")).toMatchObject({
+      senderId: "board:builder",
+      environmentId: undefined,
+      threadId: undefined,
+    });
+    expect(byBody("Shared thread without env").roomIds).not.toContain(`dm:thread:${LOCAL}:review`);
+    expect(byBody("Shared thread without env").roomIds).not.toContain(`dm:thread:${REMOTE}:review`);
+    expect(byBody("Sender without env")).toMatchObject({
+      senderId: "board:builder",
+      environmentId: undefined,
+      threadId: undefined,
+    });
+    expect(byBody("Sender without env").roomIds).not.toContain(`dm:thread:${LOCAL}:review`);
+    expect(byBody("Sender without env").roomIds).not.toContain(`dm:thread:${REMOTE}:review`);
   });
 
   it("nests a thread group as a swarm sub-room under its project", () => {
@@ -308,6 +471,31 @@ describe("#needs-you routing", () => {
     },
   });
 
+  it("distinguishes interrupted work from completed and new active work from the previous error", () => {
+    const stopped = thread("stopped", {
+      latestRun: {
+        runId: RunId.make("paused"),
+        status: "interrupted",
+        requestedAt: null,
+        startedAt: null,
+        completedAt: iso(MIN),
+        assistantMessageId: null,
+      },
+    });
+    const current = running(
+      thread("retry", { latestRun: { ...stopped.latestRun!, status: "failed" } }),
+    );
+    const retry = { ...current, runtime: { ...current.runtime!, lastError: "Previous error" } };
+    const snap = snapshot({ shells: [stopped, retry] });
+    expect(memberOf(snap, LOCAL, "stopped").status).toBe("interrupted");
+    expect(memberOf(snap, LOCAL, "retry")).toMatchObject({
+      status: "running",
+      needsAttention: false,
+      latestError: null,
+    });
+    expect(snap.needsYouCount).toBe(0);
+  });
+
   it("routes every waiting state straight into #needs-you with an accurate count", () => {
     const base = thread("base");
     const shells = [
@@ -345,9 +533,41 @@ describe("#needs-you routing", () => {
       needsAttention: true,
       latestError: "Provider exited with code 1",
     });
-    const error = snap.messages.find((message) => message.kind === "thread-error")!;
-    expect(error.roomIds).toContain("needs-you");
-    expect(error.body).toBe("Provider exited with code 1");
+    const runtimeError = snap.messages.find(
+      (message) => message.kind === "thread-error" && message.threadId === "failed-runtime",
+    )!;
+    expect(runtimeError.roomIds).toContain("needs-you");
+    expect(runtimeError.body).toBe("Provider exited with code 1");
+    const runError = snap.messages.find(
+      (message) => message.kind === "thread-error" && message.threadId === "failed-run",
+    )!;
+    expect(runError.roomIds).toContain("needs-you");
+    expect(runError.body).toBe("Run failed");
+    const needsYouVisible = filterRoomMessages(snap.messages, "needs-you", "all", "");
+    expect(needsYouVisible.some((message) => message.threadId === "failed-run")).toBe(true);
+  });
+
+  it("emits a generic #needs-you error when runtime fails with no error message", () => {
+    const base = thread("silent-fail");
+    const silentFailure: EnvironmentThreadShell = {
+      ...base,
+      runtime: {
+        status: "failed",
+        activeRunId: null,
+        providerInstanceId: base.providerInstanceId,
+        providerName: null,
+        lastError: "   ",
+        updatedAt: iso(MIN),
+      },
+    };
+    const snap = snapshot({ shells: [silentFailure] });
+    const visible = filterRoomMessages(snap.messages, "needs-you", "all", "");
+    expect(visible).toHaveLength(1);
+    expect(visible[0]).toMatchObject({
+      kind: "thread-error",
+      threadId: "silent-fail",
+      body: "Run failed",
+    });
   });
 
   it("turns a pending runtime request into an actionable approval message", () => {
@@ -398,11 +618,29 @@ describe("#needs-you routing", () => {
       ],
     });
     expect(snap.needsYouCount).toBe(2);
+    expect(snap.rooms.find((room) => room.id === "project:sample-app")!.urgentCount).toBe(2);
     expect(snap.context.capAlerts).toEqual([
       { memberId: "board:builder", name: "builder", label: "95/90 min" },
     ]);
     const needsYouMessages = filterRoomMessages(snap.messages, "needs-you", "all", "");
     expect(needsYouMessages.map((message) => message.body)).toEqual(["Ship it?", "Runtime cap"]);
+  });
+
+  it("does not double-count a board-only urgent alert on its project room alongside waiting threads", () => {
+    const snap = snapshot({
+      shells: [thread("waiting", { hasPendingUserInput: true })],
+      boardEntries: [
+        entry({
+          from: "external-runner",
+          kind: "blocker",
+          msg: "Blocked on signing key",
+          projectSlug: "sample-app",
+          environmentId: REMOTE,
+        }),
+      ],
+    });
+    expect(snap.needsYouCount).toBe(2);
+    expect(snap.rooms.find((room) => room.id === "project:sample-app")!.urgentCount).toBe(2);
   });
 
   it("clears a sender's alert once it posts done", () => {

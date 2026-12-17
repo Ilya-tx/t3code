@@ -28,10 +28,12 @@ import {
 } from "lucide-react";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
 
+import { AgentRequestForm } from "./AgentRequestForm";
 import { cn } from "~/lib/utils";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { Button, type ButtonSize, type ButtonVariant } from "../ui/button";
 import { toastManager } from "../ui/toast";
+import { useBoardPostTarget } from "./useBoardPostTarget";
 import type { AgentChatActions, AgentChatApprovalAction, AgentChatMessage } from "./types";
 
 export type GT = ReturnType<typeof useGT>;
@@ -209,21 +211,21 @@ export function ExternalImagePlaceholder({
 }
 
 /** Opens the thread, where the full request is shown before anything is approved. */
-export function ReviewInThreadButton({
+function ReviewInThreadButton({
   environmentId,
   threadId,
-  size = "xs",
+  isQuestion = false,
 }: {
+  readonly isQuestion?: boolean;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
-  readonly size?: ButtonSize | undefined;
 }) {
   const gt = useGT();
   const navigate = useNavigate();
   return (
     <Button
       variant="default"
-      size={size}
+      size="xs"
       onClick={() => {
         void navigate({
           to: "/$environmentId/$threadId",
@@ -231,7 +233,7 @@ export function ReviewInThreadButton({
         });
       }}
     >
-      {gt`Review & approve in thread`}
+      {isQuestion ? gt`Answer in thread` : gt`Review & approve in thread`}
       <ArrowUpRightIcon />
     </Button>
   );
@@ -416,106 +418,51 @@ function ResolvedPill({ resolved }: { readonly resolved: "approved" | "declined"
   );
 }
 
-function ApprovalCard({
+export function ApprovalCard({
   approval,
   actions,
+  expanded = false,
 }: {
   readonly approval: AgentChatApprovalAction;
   readonly actions: AgentChatActions;
+  readonly expanded?: boolean;
 }) {
   const gt = useGT();
-  const [localResolved, setResolved] = useState<AgentChatApprovalAction["resolved"]>(undefined);
+  const [localResolved, setResolved] = useState<AgentChatApprovalAction["resolved"]>();
+  const [review, setReview] = useState(expanded);
   const resolved = approval.resolved ?? localResolved;
-  const [answer, setAnswer] = useState("");
-  const [sending, setSending] = useState(false);
-  const ref = {
-    environmentId: approval.environmentId,
-    threadId: approval.threadId,
-    requestId: approval.requestId,
-  };
-  const detail = approval.detail?.trim() ?? "";
-  const canDecideHere = detail.length > 0 && approval.requestId.length > 0;
-  const sendAnswer = () => {
-    const text = answer.trim();
-    if (text.length === 0 || sending) return;
-    setSending(true);
-    actions
-      .respondToUserInput({ ...ref, answer: text })
-      .then(() => setResolved("answered"))
-      .catch((error: unknown) => reportActionError(gt, error))
-      .finally(() => setSending(false));
-  };
+  const fallback = (
+    <ReviewInThreadButton
+      environmentId={approval.environmentId}
+      threadId={approval.threadId}
+      isQuestion={approval.kind === "user-input"}
+    />
+  );
   return (
-    <section className={cn(CARD, "border-l-2 border-l-primary bg-primary/4")}>
-      <CardLabel icon={<HandIcon />} className="text-primary">
-        {approval.kind === "approval" ? gt`Needs your approval` : gt`Needs your answer`}
-      </CardLabel>
-      <p className="mt-1 text-sm leading-snug text-foreground">{approval.summary}</p>
-      {detail.length > 0 ? (
-        <pre
-          data-testid="approval-detail"
-          className="mt-1.5 max-h-40 overflow-auto rounded bg-muted/60 px-2 py-1.5 font-mono text-xs break-words whitespace-pre-wrap text-foreground/85"
-        >
-          {detail}
-        </pre>
+    <section className={cn("min-w-0 space-y-3", !expanded && CARD)}>
+      {!resolved && (!expanded || approval.kind === "approval") ? (
+        <CardLabel icon={<HandIcon />}>
+          {approval.kind === "approval" ? gt`Needs your approval` : gt`Needs your answer`}
+        </CardLabel>
       ) : null}
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        {resolved ? (
-          <ResolvedPill resolved={resolved} />
-        ) : approval.kind === "approval" && !canDecideHere ? (
-          <ReviewInThreadButton
-            environmentId={approval.environmentId}
-            threadId={approval.threadId}
-          />
-        ) : approval.kind === "approval" ? (
-          <>
-            <ActionButton
-              variant="default"
-              onAction={() =>
-                actions
-                  .respondToApproval({ ...ref, decision: "accept" })
-                  .then(() => setResolved("approved"))
-              }
-            >
-              {gt`Approve`}
-            </ActionButton>
-            <ActionButton
-              onAction={() =>
-                actions
-                  .respondToApproval({ ...ref, decision: "decline" })
-                  .then(() => setResolved("declined"))
-              }
-            >
-              {gt`Decline`}
-            </ActionButton>
-          </>
-        ) : (
-          <form
-            className="flex w-full min-w-0 items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              sendAnswer();
-            }}
-          >
-            <input
-              value={answer}
-              onChange={(event) => setAnswer(event.target.value)}
-              aria-label={gt`Your answer`}
-              placeholder={gt`Type your answer`}
-              className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring"
-            />
-            <Button
-              type="submit"
-              size="xs"
-              disabled={sending || answer.trim().length === 0}
-              aria-busy={sending || undefined}
-            >
-              {sending ? <Loader2Icon className="animate-spin" /> : null}
-              {gt`Send answer`}
-            </Button>
-          </form>
-        )}
-      </div>
+      {resolved ? (
+        <ResolvedPill resolved={resolved} />
+      ) : !approval.requestId ? (
+        fallback
+      ) : review ? (
+        <AgentRequestForm
+          approval={approval}
+          actions={actions}
+          onResolved={setResolved}
+          fallback={fallback}
+        />
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button size="xs" onClick={() => setReview(true)}>
+            {approval.kind === "approval" ? gt`Review request` : gt`View questions`}
+          </Button>
+        </div>
+      )}
     </section>
   );
 }
@@ -545,6 +492,7 @@ function BreakerCard({
   readonly actions: AgentChatActions;
 }) {
   const gt = useGT();
+  const target = useBoardPostTarget(message.environmentId);
   const agent = breaker.agentRef ?? message.senderName;
   const ratio = breaker.limit > 0 ? Math.min(1, breaker.current / breaker.limit) : 1;
   return (
@@ -571,8 +519,10 @@ function BreakerCard({
       </div>
       <div className="mt-2 flex flex-wrap gap-2">
         <ActionButton
+          disabled={!target.canPost}
           onAction={() =>
             actions.postBoardAction({
+              environmentId: target.environmentId,
               mission,
               kind: "breaker",
               msg: `Extend ${agent} cap by 10m (${breaker.current}/${breaker.limit} ${breaker.unit}).`,
@@ -583,8 +533,10 @@ function BreakerCard({
           {gt`Extend 10m`}
         </ActionButton>
         <ActionButton
+          disabled={!target.canPost}
           onAction={() =>
             actions.postBoardAction({
+              environmentId: target.environmentId,
               mission,
               kind: "handoff",
               msg: `Retire ${agent}: write HANDOFF.json and swap in a fresh worker.`,
@@ -612,6 +564,7 @@ function BestOfTwoCard({
   readonly actions: AgentChatActions;
 }) {
   const gt = useGT();
+  const target = useBoardPostTarget(message.environmentId);
   const [localPick, setPicked] = useState<string | undefined>(undefined);
   const picked =
     bestOfTwo.pickedId ??
@@ -661,10 +614,11 @@ function BestOfTwoCard({
                   </span>
                 ) : (
                   <ActionButton
-                    disabled={picked !== undefined}
+                    disabled={picked !== undefined || !target.canPost}
                     onAction={() =>
                       actions
                         .postBoardAction({
+                          environmentId: target.environmentId,
                           mission,
                           kind: "best-of-2",
                           msg: `Pick ${candidate.label} (${candidate.id}) for ${bestOfTwo.decisionId}.`,

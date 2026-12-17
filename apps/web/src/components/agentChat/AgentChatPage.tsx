@@ -1,5 +1,13 @@
 import { useGT } from "gt-react";
-import { CheckIcon, HashIcon, ListFilterIcon, MenuIcon, SearchIcon, XIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  HashIcon,
+  ListFilterIcon,
+  MenuIcon,
+  SearchIcon,
+  XIcon,
+} from "lucide-react";
 import { type ReactNode, useState } from "react";
 
 import { isElectron } from "~/env";
@@ -10,9 +18,10 @@ import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SidebarInset } from "../ui/sidebar";
-import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { Menu, MenuTrigger, MenuItem, MenuPopup } from "../ui/menu";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { filterRoomMessages, roomMission } from "./agentChat.logic";
+import { AgentDrafts } from "./AgentDrafts";
 import { AgentOrgTab } from "./AgentOrgTab";
 import { AgentProfileDrawer } from "./AgentProfileDrawer";
 import { ChannelSidebar } from "./ChannelSidebar";
@@ -52,12 +61,11 @@ export interface AgentChatSlotContext {
 }
 
 export interface AgentChatPageProps {
+  readonly initialWorkers?: boolean;
   readonly visuals?: ((context: AgentChatSlotContext) => ReactNode) | undefined;
-  readonly org?: ((context: AgentChatSlotContext) => ReactNode) | undefined;
 }
 
 const defaultVisuals = (context: AgentChatSlotContext) => <VisualProofGallery context={context} />;
-const defaultOrg = (context: AgentChatSlotContext) => <AgentOrgTab context={context} />;
 
 type Panel =
   | { readonly kind: "profile"; readonly memberId: string }
@@ -133,7 +141,10 @@ function findMember(members: ReadonlyArray<AgentChatMember>, handle: string) {
 }
 
 /** `/agents`: one group chat across every project, thread, and machine. */
-export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: AgentChatPageProps) {
+export function AgentChatPage({
+  visuals = defaultVisuals,
+  initialWorkers = false,
+}: AgentChatPageProps) {
   const gt = useGT();
   const snapshot = useAgentChatSnapshot();
   const actions = useAgentChatActions();
@@ -141,7 +152,7 @@ export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: Ag
   const primaryEnvironmentId = usePrimaryEnvironmentId();
 
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
-  const [tab, setTab] = useState<AgentChatTab>("chat");
+  const [tab, setTab] = useState<AgentChatTab>(initialWorkers ? "workers" : "chat");
   const [filter, setFilter] = useState<AgentChatSignalFilter>("all");
   const [filterOpen, setFilterOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -166,8 +177,12 @@ export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: Ag
     snapshot.connectedHosts[0] ??
     gt({ context: "this computer" })`This machine`;
 
+  const onlyWorker =
+    tab === "workers" && memberList.length === 1 && memberList[0]?.threadId
+      ? memberList[0]
+      : undefined;
   const profileMember =
-    panel?.kind === "profile" ? snapshot.members.get(panel.memberId) : undefined;
+    panel?.kind === "profile" ? snapshot.members.get(panel.memberId) : onlyWorker;
   const threadParent =
     panel?.kind === "thread"
       ? snapshot.messages.find((message) => message.id === panel.messageId)
@@ -177,6 +192,7 @@ export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: Ag
     : [];
 
   const selectRoom = (roomId: string) => {
+    setPanel(null);
     setSelectedRoomId(roomId);
     setDraft((current) => ({ text: "", nonce: current.nonce }));
     setSidebarOpen(false);
@@ -210,271 +226,319 @@ export function AgentChatPage({ visuals = defaultVisuals, org = defaultOrg }: Ag
   const filtered = filter !== "all" || search.trim().length > 0;
   const roomTitle = room.kind === "dm" ? room.label : `#${room.label}`;
 
+  const views = {
+    chat: gt({ context: "tab: the group chat" })`Chat`,
+    visuals: gt({ context: "tab: screenshots and diffs agents posted" })`Visuals`,
+    workers: gt({ context: "view agents as one searchable list" })`Workers`,
+    seats: gt({ context: "view agents placed in a fixed chart of roles" })`Seats`,
+    map: gt({ context: "view agents as a diagram of who started whom" })`Map`,
+  };
+  const switchView = (view: AgentChatTab) => {
+    setPanel(null);
+    setSidebarOpen(false);
+    setTab(view);
+  };
+  const focusedWorker = tab === "workers" && profileMember;
+  const profile = profileMember ? (
+    <AgentProfileDrawer
+      key={profileMember.id}
+      member={profileMember}
+      actions={actions}
+      focused={tab === "workers"}
+      onlyWorker={onlyWorker !== undefined}
+      latest={snapshot.messages.findLast(
+        (message) =>
+          message.kind === "thread-turn" &&
+          message.threadId === profileMember.threadId &&
+          message.environmentId === profileMember.environmentId,
+      )}
+      onClose={() => setPanel(null)}
+      onOpenDm={openDm}
+    />
+  ) : null;
+
   return (
-    <SidebarInset
-      {...workspaceAreaProps("agents", 1)}
-      className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
-    >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-        <WorkspacePageHeader electron={isElectron} className="gap-2 border-b border-border">
-          <Button
-            variant="ghost-muted"
-            size="icon-sm"
-            className="min-[900px]:hidden"
-            aria-label={gt`Open rooms`}
-            aria-expanded={sidebarOpen}
-            onClick={() => setSidebarOpen(true)}
-          >
-            <MenuIcon />
-          </Button>
-          <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            <h1 className="flex min-w-0 items-center gap-1 text-sm font-semibold text-foreground">
-              {room.kind === "dm" ? null : (
-                <HashIcon className="size-3.5 shrink-0 text-muted-foreground" />
-              )}
-              <span className="truncate">{room.label}</span>
-            </h1>
-            <span className="hidden min-w-0 truncate text-xs text-muted-foreground sm:inline">
-              {room.subtitle}
-            </span>
-          </div>
-          {roomMembers.length > 0 ? (
-            <Popover>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={gt`Members of ${{ room: roomTitle }}`}
-                    className="hidden shrink-0 items-center rounded-md py-1 pr-1.5 pl-1 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:flex"
-                  />
-                }
+    <AgentDrafts>
+      <SidebarInset
+        {...workspaceAreaProps("agents", 1)}
+        className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
+      >
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+          <WorkspacePageHeader electron={isElectron} className="gap-2 border-b border-border">
+            <Menu>
+              <MenuTrigger
+                render={<Button variant="ghost" size="sm" aria-label={gt`Agent view`} />}
               >
-                <span className="flex -space-x-1.5">
-                  {roomMembers.slice(0, AVATAR_STACK).map((member) => (
-                    <MemberAvatar
-                      key={member.id}
-                      initials={member.initials}
-                      tier={member.tier}
-                      size="sm"
-                      className="ring-2 ring-background"
-                    />
-                  ))}
-                </span>
-                <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
-                  {room.activeCount > 0 ? room.activeCount : roomMembers.length}
-                </span>
-              </PopoverTrigger>
-              <PopoverPopup align="end" padding="none" className="w-72">
-                <ul className="max-h-80 overflow-hidden p-1">
-                  {roomMembers.map((member) => (
-                    <li key={member.id}>
-                      <button
-                        type="button"
-                        onClick={() => openProfile(member.id)}
-                        className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-accent focus-visible:bg-accent"
-                      >
-                        <MemberAvatar initials={member.initials} tier={member.tier} size="sm" />
-                        <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                          {member.name}
-                        </span>
-                        <span className="shrink-0 text-2xs text-muted-foreground">
-                          {member.roleLabel} · {member.hostLabel}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </PopoverPopup>
-            </Popover>
-          ) : null}
-          {searchOpen || search.length > 0 ? (
-            <div className="relative flex shrink-0 items-center">
-              <SearchIcon className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
-              <input
-                type="search"
-                autoFocus
-                value={search}
-                aria-label={gt`Search messages`}
-                placeholder={gt`Search messages`}
-                onChange={(event) => setSearch(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    setSearch("");
-                    setSearchOpen(false);
-                  }
-                }}
-                onBlur={() => {
-                  if (search.length === 0) setSearchOpen(false);
-                }}
-                className="h-7 w-32 rounded-md border border-input bg-background pr-6 pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring sm:w-52"
-              />
-              {search.length > 0 ? (
-                <button
-                  type="button"
-                  aria-label={gt`Clear search`}
-                  onClick={() => {
-                    setSearch("");
-                    setSearchOpen(false);
-                  }}
-                  className="absolute right-1 rounded p-0.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                >
-                  <XIcon className="size-3" />
-                </button>
-              ) : null}
-            </div>
-          ) : (
-            <Button
-              variant="ghost-muted"
-              size="icon-sm"
-              aria-label={gt`Search messages`}
-              onClick={() => setSearchOpen(true)}
-            >
-              <SearchIcon />
-            </Button>
-          )}
-          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-            <PopoverTrigger
-              render={
+                {views[tab]} <ChevronDownIcon />
+              </MenuTrigger>
+              <MenuPopup align="start">
+                {(["workers", "seats", "map", "chat", "visuals"] as const).map((view) => (
+                  <MenuItem key={view} onClick={() => switchView(view)}>
+                    <CheckIcon className={cn(view !== tab && "invisible")} /> {views[view]}
+                  </MenuItem>
+                ))}
+              </MenuPopup>
+            </Menu>
+            {tab === "chat" || tab === "visuals" ? (
+              <>
                 <Button
                   variant="ghost-muted"
                   size="icon-sm"
-                  className="relative"
-                  aria-label={gt`Filter: ${{ filter: filterLabel(gt, filter) }}`}
-                />
-              }
-            >
-              <ListFilterIcon />
-              {filter === "all" ? null : (
-                <span
-                  aria-hidden
-                  className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
-                />
-              )}
-            </PopoverTrigger>
-            <PopoverPopup align="end" padding="none" className="w-48">
-              <div role="menu" aria-label={gt`Show messages`} className="p-1">
-                {FILTERS.map((option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={option === filter}
-                    onClick={() => {
-                      setFilter(option);
-                      setFilterOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
-                  >
-                    <CheckIcon
-                      className={cn(
-                        "size-3.5 shrink-0",
-                        option === filter ? "text-primary" : "invisible",
-                      )}
-                    />
-                    <span className="flex-1">{filterLabel(gt, option)}</span>
-                    {option === "needs-you" && snapshot.needsYouCount > 0 ? (
-                      <span className="rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground tabular-nums">
-                        {snapshot.needsYouCount}
+                  className="min-[900px]:hidden"
+                  aria-label={gt`Open rooms`}
+                  aria-expanded={sidebarOpen}
+                  onClick={() => setSidebarOpen(true)}
+                >
+                  <MenuIcon />
+                </Button>
+                <div className="flex min-w-0 flex-1 items-baseline gap-2">
+                  <h1 className="flex min-w-0 items-center gap-1 text-sm font-semibold text-foreground">
+                    {room.kind === "dm" ? null : (
+                      <HashIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className="truncate">{room.label}</span>
+                  </h1>
+                  <span className="hidden min-w-0 truncate text-xs text-muted-foreground sm:inline">
+                    {room.subtitle}
+                  </span>
+                </div>
+                {roomMembers.length > 0 ? (
+                  <Popover>
+                    <PopoverTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-label={gt`Members of ${{ room: roomTitle }}`}
+                          className="hidden shrink-0 items-center rounded-md py-1 pr-1.5 pl-1 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:flex"
+                        />
+                      }
+                    >
+                      <span className="flex -space-x-1.5">
+                        {roomMembers.slice(0, AVATAR_STACK).map((member) => (
+                          <MemberAvatar
+                            key={member.id}
+                            initials={member.initials}
+                            tier={member.tier}
+                            size="sm"
+                            className="ring-2 ring-background"
+                          />
+                        ))}
                       </span>
+                      <span className="ml-1.5 text-xs text-muted-foreground tabular-nums">
+                        {room.activeCount > 0 ? room.activeCount : roomMembers.length}
+                      </span>
+                    </PopoverTrigger>
+                    <PopoverPopup align="end" padding="none" className="w-72">
+                      <ul className="max-h-80 overflow-hidden p-1">
+                        {roomMembers.map((member) => (
+                          <li key={member.id}>
+                            <button
+                              type="button"
+                              onClick={() => openProfile(member.id)}
+                              className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-accent focus-visible:bg-accent"
+                            >
+                              <MemberAvatar
+                                initials={member.initials}
+                                tier={member.tier}
+                                size="sm"
+                              />
+                              <span className="min-w-0 flex-1 truncate text-sm text-foreground">
+                                {member.name}
+                              </span>
+                              <span className="shrink-0 text-2xs text-muted-foreground">
+                                {member.roleLabel} · {member.hostLabel}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </PopoverPopup>
+                  </Popover>
+                ) : null}
+                {searchOpen || search.length > 0 ? (
+                  <div className="relative flex shrink-0 items-center">
+                    <SearchIcon className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
+                    <input
+                      type="search"
+                      autoFocus
+                      value={search}
+                      aria-label={gt`Search messages`}
+                      placeholder={gt`Search messages`}
+                      onChange={(event) => setSearch(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          setSearch("");
+                          setSearchOpen(false);
+                        }
+                      }}
+                      onBlur={() => {
+                        if (search.length === 0) setSearchOpen(false);
+                      }}
+                      className="h-7 w-32 rounded-md border border-input bg-background pr-6 pl-7 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring sm:w-52"
+                    />
+                    {search.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-label={gt`Clear search`}
+                        onClick={() => {
+                          setSearch("");
+                          setSearchOpen(false);
+                        }}
+                        className="absolute right-1 rounded p-0.5 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
                     ) : null}
-                  </button>
-                ))}
-              </div>
-            </PopoverPopup>
-          </Popover>
-          <ToggleGroup
-            aria-label={gt`Agent view`}
-            value={[tab]}
-            onValueChange={(next) => {
-              const value = next[0];
-              if (value === "chat" || value === "visuals" || value === "org") setTab(value);
-            }}
-          >
-            <Toggle value="chat">{gt({ context: "tab: the group chat" })`Chat`}</Toggle>
-            <Toggle value="visuals">
-              {gt({ context: "tab: screenshots and diffs agents posted" })`Visuals`}
-            </Toggle>
-            <Toggle value="org">{gt({ context: "tab: who reports to whom" })`Org`}</Toggle>
-          </ToggleGroup>
-        </WorkspacePageHeader>
-
-        <div className="relative flex min-h-0 flex-1">
-          <ChannelSidebar
-            rooms={snapshot.rooms}
-            members={memberList}
-            activeRoomId={room.id}
-            open={sidebarOpen}
-            hostLabel={hostLabel}
-            hostCount={snapshot.hostCount}
-            boardConnected={snapshot.boardConnected}
-            onSelectRoom={selectRoom}
-            onSelectMember={openDm}
-            onClose={() => setSidebarOpen(false)}
-          />
-          <main className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label={roomTitle}>
-            {tab === "chat" ? (
-              <>
-                <ContextStrip
-                  context={snapshot.context}
-                  members={snapshot.members}
-                  boardConnected={snapshot.boardConnected}
-                  open={contextOpen}
-                  mission={fallbackMission}
-                  actions={actions}
-                  onToggle={() => setContextOpen((value) => !value)}
-                  onOpenProfile={openProfile}
-                />
-                <ChatStream
-                  key={room.id}
-                  roomLabel={room.label}
-                  messages={topLevel}
-                  context={snapshot.context}
-                  showAmbient={!filtered}
-                  filtered={filtered}
-                  handlers={handlers}
-                  actions={actions}
-                  fallbackMission={fallbackMission}
-                />
-                <MentionComposer
-                  key={`${room.id}:${draft.nonce}`}
-                  roomId={room.id}
-                  roomLabel={room.label}
-                  members={memberList}
-                  actions={actions}
-                  targetMember={targetMember}
-                  initialText={draft.text}
-                />
+                  </div>
+                ) : (
+                  <Button
+                    variant="ghost-muted"
+                    size="icon-sm"
+                    aria-label={gt`Search messages`}
+                    onClick={() => setSearchOpen(true)}
+                  >
+                    <SearchIcon />
+                  </Button>
+                )}
+                <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+                  <PopoverTrigger
+                    render={
+                      <Button
+                        variant="ghost-muted"
+                        size="icon-sm"
+                        className="relative"
+                        aria-label={gt`Filter: ${{ filter: filterLabel(gt, filter) }}`}
+                      />
+                    }
+                  >
+                    <ListFilterIcon />
+                    {filter === "all" ? null : (
+                      <span
+                        aria-hidden
+                        className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+                      />
+                    )}
+                  </PopoverTrigger>
+                  <PopoverPopup align="end" padding="none" className="w-48">
+                    <div role="menu" aria-label={gt`Show messages`} className="p-1">
+                      {FILTERS.map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={option === filter}
+                          onClick={() => {
+                            setFilter(option);
+                            setFilterOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
+                        >
+                          <CheckIcon
+                            className={cn(
+                              "size-3.5 shrink-0",
+                              option === filter ? "text-primary" : "invisible",
+                            )}
+                          />
+                          <span className="flex-1">{filterLabel(gt, option)}</span>
+                          {option === "needs-you" && snapshot.needsYouCount > 0 ? (
+                            <span className="rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground tabular-nums">
+                              {snapshot.needsYouCount}
+                            </span>
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+                  </PopoverPopup>
+                </Popover>
               </>
-            ) : (
-              <div
-                data-testid={tab === "visuals" ? "agent-chat-visuals-slot" : "agent-chat-org-slot"}
-                className="flex min-h-0 flex-1 flex-col"
-              >
-                {tab === "visuals" ? visuals(slotContext) : org(slotContext)}
-              </div>
-            )}
-          </main>
-          {profileMember ? (
-            <AgentProfileDrawer
-              key={profileMember.id}
-              member={profileMember}
-              actions={actions}
-              onClose={() => setPanel(null)}
-              onOpenDm={openDm}
-            />
-          ) : threadParent ? (
-            <ThreadDrawer
-              key={threadParent.id}
-              parent={threadParent}
-              replies={threadReplies}
-              handlers={handlers}
-              actions={actions}
-              fallbackMission={fallbackMission}
-              onClose={() => setPanel(null)}
-            />
-          ) : null}
+            ) : null}
+          </WorkspacePageHeader>
+
+          <div className="relative flex min-h-0 flex-1">
+            {tab === "chat" || tab === "visuals" ? (
+              <ChannelSidebar
+                rooms={snapshot.rooms}
+                members={memberList}
+                activeRoomId={room.id}
+                open={sidebarOpen}
+                hostLabel={hostLabel}
+                hostCount={snapshot.hostCount}
+                boardConnected={snapshot.boardConnected}
+                onSelectRoom={selectRoom}
+                onSelectMember={openDm}
+                onClose={() => setSidebarOpen(false)}
+              />
+            ) : null}
+            <main
+              className="flex min-h-0 min-w-0 flex-1 flex-col"
+              aria-label={tab === "chat" ? roomTitle : views[tab]}
+              onFocusCapture={onlyWorker && !panel ? () => openProfile(onlyWorker.id) : undefined}
+            >
+              {focusedWorker ? profile : null}
+              {tab === "chat" ? (
+                <>
+                  <ContextStrip
+                    context={snapshot.context}
+                    members={snapshot.members}
+                    boardConnected={snapshot.boardConnected}
+                    open={contextOpen}
+                    mission={fallbackMission}
+                    actions={actions}
+                    onToggle={() => setContextOpen((value) => !value)}
+                    onOpenProfile={openProfile}
+                  />
+                  <ChatStream
+                    key={room.id}
+                    roomLabel={room.label}
+                    messages={topLevel}
+                    context={snapshot.context}
+                    showAmbient={!filtered}
+                    filtered={filtered}
+                    handlers={handlers}
+                    actions={actions}
+                    fallbackMission={fallbackMission}
+                  />
+                  <MentionComposer
+                    key={`${room.id}:${draft.nonce}`}
+                    roomId={room.id}
+                    roomLabel={room.label}
+                    members={memberList}
+                    actions={actions}
+                    targetMember={targetMember}
+                    initialText={draft.text}
+                  />
+                </>
+              ) : onlyWorker ? null : (
+                <div
+                  data-testid={
+                    tab === "visuals" ? "agent-chat-visuals-slot" : "agent-chat-org-slot"
+                  }
+                  className={focusedWorker ? "hidden" : "flex min-h-0 flex-1 flex-col"}
+                >
+                  {tab === "visuals" ? (
+                    visuals(slotContext)
+                  ) : (
+                    <AgentOrgTab context={slotContext} view={tab} />
+                  )}
+                </div>
+              )}
+            </main>
+            {profileMember && !focusedWorker ? (
+              profile
+            ) : threadParent ? (
+              <ThreadDrawer
+                key={threadParent.id}
+                parent={threadParent}
+                replies={threadReplies}
+                handlers={handlers}
+                actions={actions}
+                fallbackMission={fallbackMission}
+                onClose={() => setPanel(null)}
+              />
+            ) : null}
+          </div>
         </div>
-      </div>
-    </SidebarInset>
+      </SidebarInset>
+    </AgentDrafts>
   );
 }

@@ -1,3 +1,4 @@
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import {
   AtSignIcon,
@@ -9,9 +10,12 @@ import {
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { usePrimaryEnvironmentId } from "~/state/environments";
+import { useEnvironmentsWithScope } from "~/state/session";
 import { Button } from "../ui/button";
+import { useMessageShortcut } from "./useMessageShortcut";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { resolveMentionHandles } from "./agentChat.logic";
+import { resolveAgentChatSendRoute, resolveMentionHandles } from "./agentChat.logic";
 import { reportActionError } from "./InlineCards";
 import { deliveryModeLabel, MemberAvatar, StatusDot, tierLabel } from "./MessageRow";
 import type {
@@ -29,8 +33,9 @@ const STATUS_RANK: Record<AgentMemberStatus, number> = {
   waiting: 0,
   running: 1,
   failed: 2,
-  done: 3,
-  retired: 4,
+  interrupted: 3,
+  done: 4,
+  retired: 5,
 };
 
 interface MentionState {
@@ -89,6 +94,7 @@ export function MentionComposer({
   const listId = useId();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState(initialText);
+  const shouldSend = useMessageShortcut();
   const [mode, setMode] = useState<ComposerDeliveryMode>("steer");
   const [modeOpen, setModeOpen] = useState(false);
   const [mention, setMention] = useState<MentionState | null>(null);
@@ -97,7 +103,26 @@ export function MentionComposer({
   const [lastRoute, setLastRoute] = useState<string | null>(null);
   const [ambiguous, setAmbiguous] = useState<ReadonlyArray<string>>([]);
   /** Handles picked from the menu, so a later same-named agent cannot redirect them. */
-  const pickedRef = useRef(new Map<string, string>());
+  const [picked, setPicked] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+
+  const mentions = resolveMentionHandles(text, members, picked);
+  // Same route the send takes: thread targets on their own hosts, else a board post on the primary.
+  const route = resolveAgentChatSendRoute(
+    { roomId, mentionMemberIds: mentions.memberIds, targetMember: targetMember ?? null },
+    { rooms: [], members: new Map(members.map((member) => [member.id, member])) },
+  );
+  const routeEnvironments =
+    route.kind === "threads"
+      ? [...new Set(route.targets.flatMap((target) => target.environmentId ?? []))]
+      : primaryEnvironmentId === null
+        ? []
+        : [primaryEnvironmentId];
+  const operable = useEnvironmentsWithScope(
+    routeEnvironments.map((environmentId) => ({ environmentId })),
+    AuthOrchestrationOperateScope,
+  );
+  const canSend = routeEnvironments.length > 0 && routeEnvironments.every((id) => operable.has(id));
 
   const suggestions = mention ? suggestionsFor(members, mention.query) : [];
   const popoverOpen = mention !== null && suggestions.length > 0;
@@ -113,7 +138,7 @@ export function MentionComposer({
     if (!mention) return;
     const caret = mention.start + mention.query.length + 1;
     const inserted = `@${member.key} `;
-    pickedRef.current.set(member.key.toLowerCase(), member.id);
+    setPicked((previous) => new Map(previous).set(member.key.toLowerCase(), member.id));
     setAmbiguous([]);
     const next = text.slice(0, mention.start) + inserted + text.slice(caret);
     const position = mention.start + inserted.length;
@@ -144,7 +169,6 @@ export function MentionComposer({
   const send = () => {
     const message = text.trim();
     if (message.length === 0 || sending) return;
-    const mentions = resolveMentionHandles(message, members, pickedRef.current);
     // A shared handle would reach every agent that has it: make the user pick one instead.
     if (mentions.ambiguousHandles.length > 0) {
       setAmbiguous(mentions.ambiguousHandles);
@@ -152,6 +176,7 @@ export function MentionComposer({
       return;
     }
     setAmbiguous([]);
+    if (!canSend) return;
     setSending(true);
     actions
       .sendRoomMessage({
@@ -164,7 +189,7 @@ export function MentionComposer({
       .then((result) => {
         setText("");
         setMention(null);
-        pickedRef.current.clear();
+        setPicked(new Map());
         setLastRoute(result.routedTo);
       })
       .catch((error: unknown) => reportActionError(gt, error))
@@ -194,7 +219,7 @@ export function MentionComposer({
         return;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (shouldSend(event)) {
       event.preventDefault();
       send();
     }
@@ -343,7 +368,7 @@ export function MentionComposer({
           <Button
             size="xs"
             className="ml-auto sm:ml-0"
-            disabled={sending || text.trim().length === 0}
+            disabled={sending || !canSend || text.trim().length === 0}
             aria-busy={sending || undefined}
             onClick={send}
           >

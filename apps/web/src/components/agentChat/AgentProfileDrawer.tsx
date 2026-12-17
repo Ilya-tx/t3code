@@ -3,6 +3,10 @@ import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
   ArrowUpRightIcon,
+  ArrowUpIcon,
+  ArrowLeftIcon,
+  EllipsisIcon,
+  GitBranchIcon,
   CheckIcon,
   ChevronDownIcon,
   CircleStopIcon,
@@ -10,20 +14,39 @@ import {
   MessageCircleIcon,
   PauseIcon,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, useRef } from "react";
 
 import { cn } from "~/lib/utils";
-import { useEnvironmentProviders } from "~/state/environments";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { useEnvironmentScope } from "~/state/session";
+import { useEnvironmentProviders, useConnectedEnvironmentIds } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { getTriggerDisplayModelName } from "../chat/providerIconUtils";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import {
+  Menu,
+  MenuTrigger,
+  MenuPopup,
+  MenuItem,
+  MenuSeparator,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
+  MenuRadioGroup,
+  MenuRadioItem,
+} from "../ui/menu";
+import { requestConfirmDialog } from "~/confirmDialog";
+import { useRightPanelStore } from "~/rightPanelStore";
+import { AgentPresets } from "./AgentPresets";
+import { useMessageShortcut } from "./useMessageShortcut";
 import { toastManager } from "../ui/toast";
-import { ActionButton, type GT, reportActionError, ReviewInThreadButton } from "./InlineCards";
-import { deliveryModeLabel, MemberAvatar, StatusDot, statusLabel, tierLabel } from "./MessageRow";
+import { type GT, reportActionError, ApprovalCard } from "./InlineCards";
+import { deliveryModeLabel, StatusDot, statusLabel } from "./MessageRow";
+import { useAgentDraft } from "./AgentDrafts";
+import { AgentQueue } from "./AgentQueue";
 import { DrawerShell } from "./ThreadDrawer";
-import type { AgentChatActions, AgentChatMember, ComposerDeliveryMode } from "./types";
+import type { AgentChatActions, AgentChatMember, AgentChatMessage } from "./types";
 
 const STALE_SYNC_SEC = 5 * 60;
 
@@ -118,240 +141,190 @@ function useModelOptions(member: AgentChatMember) {
 function ModelSwitcher({
   member,
   actions,
+  disabled,
 }: {
+  readonly disabled: boolean;
   readonly member: AgentChatMember;
   readonly actions: AgentChatActions;
 }) {
   const gt = useGT();
   const options = useModelOptions(member);
-  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const current = options.find(
     (option) => option.slug === member.model || option.label === member.model,
   );
-  const canSwitch = options.length > 0 && member.threadId !== undefined;
+  const name = gt`Model: ${{ model: current?.label ?? member.model }}`;
+  if (disabled || !options.length) return <MenuItem disabled>{name}</MenuItem>;
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger
-        disabled={!canSwitch || busy}
-        render={
-          <Button
-            variant="outline"
-            size="sm"
-            className="w-full justify-between"
-            aria-label={gt`Model: ${{ model: current?.label ?? member.model }}`}
-          />
-        }
-      >
-        <span className="min-w-0 truncate">{current?.label ?? member.model}</span>
-        <ChevronDownIcon />
-      </PopoverTrigger>
-      <PopoverPopup align="start" padding="none" className="w-64">
-        <div
-          role="menu"
-          aria-label={gt`Switch model`}
-          className="max-h-72 overflow-y-auto overscroll-contain p-1"
-        >
-          {options.map((option) => {
-            const selected = option.slug === current?.slug;
-            return (
-              <button
-                key={option.slug}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected}
-                onClick={() => {
-                  setOpen(false);
-                  if (selected) return;
-                  setBusy(true);
-                  actions
-                    .changeAgentModel(member, option.slug)
-                    .then(() =>
-                      toastManager.add({
-                        type: "success",
-                        title: gt`${{ name: member.name }} now runs ${{ model: option.label }}`,
-                      }),
-                    )
-                    .catch((error: unknown) => reportActionError(gt, error))
-                    .finally(() => setBusy(false));
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
-              >
-                <CheckIcon
-                  className={cn("size-3.5 shrink-0", selected ? "text-primary" : "invisible")}
-                />
-                <span className="min-w-0 truncate">{option.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </PopoverPopup>
-    </Popover>
+    <MenuSub>
+      <MenuSubTrigger disabled={busy}>
+        <span className="max-w-52 truncate">{name}</span>
+      </MenuSubTrigger>
+      <MenuSubPopup aria-label={gt`Switch model`}>
+        <MenuRadioGroup value={current?.slug ?? ""}>
+          {options.map((option) => (
+            <MenuRadioItem
+              key={option.slug}
+              value={option.slug}
+              onClick={() => {
+                if (option.slug === current?.slug || busy) return;
+                setBusy(true);
+                actions
+                  .changeAgentModel(member, option.slug)
+                  .then(() =>
+                    toastManager.add({
+                      type: "success",
+                      title: gt`${{ name: member.name }} now runs ${{ model: option.label }}`,
+                    }),
+                  )
+                  .catch((error: unknown) => reportActionError(gt, error))
+                  .finally(() => setBusy(false));
+              }}
+            >
+              {option.label}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuSubPopup>
+    </MenuSub>
   );
 }
 
 function SteerBox({
   member,
   actions,
+  disabled,
 }: {
+  readonly disabled: boolean;
   readonly member: AgentChatMember;
   readonly actions: AgentChatActions;
 }) {
   const gt = useGT();
-  const [text, setText] = useState("");
-  const [mode, setMode] = useState<ComposerDeliveryMode>("steer");
-  const [sending, setSending] = useState(false);
+  const [draft, updateDraft] = useAgentDraft(member);
+  const shouldSend = useMessageShortcut();
+  const { text = "", busy: sending = false } = draft;
+  const running = Boolean(member.activeRunId || member.activeSubagentId);
+  const mode = running ? (draft.mode ?? "steer") : "steer";
+  const input = useRef<HTMLTextAreaElement>(null);
+  const [presetsOpen, setPresetsOpen] = useState(false);
+
   const send = () => {
     const message = text.trim();
-    if (message.length === 0 || sending) return;
-    setSending(true);
+    if (disabled || message.length === 0 || sending) return;
+    updateDraft({ busy: true });
+    input.current?.focus();
     actions
       .steerAgent(member, message, mode)
-      .then(() => {
-        setText("");
-        toastManager.add({ type: "success", title: gt`Sent to ${{ name: member.name }}` });
-      })
-      .catch((error: unknown) => reportActionError(gt, error))
-      .finally(() => setSending(false));
+      .then(() => updateDraft(null))
+      .catch((error: unknown) => {
+        updateDraft({ busy: false });
+        reportActionError(gt, error);
+      });
   };
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col rounded-2xl border border-input bg-card p-2 shadow-xs focus-within:border-ring/70">
       <textarea
+        ref={input}
         value={text}
+        disabled={disabled}
+        readOnly={sending}
         rows={2}
         aria-label={gt`Steer ${{ name: member.name }}`}
-        placeholder={gt`Tell ${{ name: member.name }} what to do next`}
-        onChange={(event) => setText(event.target.value)}
+        placeholder={gt`Send a message`}
+        onChange={(event) => updateDraft({ text: event.target.value })}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          if (event.key === "Escape" && text) event.stopPropagation();
+          if (shouldSend(event)) {
             event.preventDefault();
             send();
           }
         }}
-        className="max-h-32 min-h-16 w-full resize-none rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground outline-none field-sizing-content placeholder:text-muted-foreground focus-visible:border-ring"
+        className="max-h-32 min-h-12 w-full resize-none bg-transparent px-2 py-1.5 text-sm text-foreground outline-none field-sizing-content placeholder:text-muted-foreground"
       />
-      <div className="flex items-center gap-2">
-        <ToggleGroup
-          aria-label={gt`Delivery mode`}
-          value={[mode]}
-          onValueChange={(next) => {
-            const value = next[0];
-            if (value === "steer" || value === "queue" || value === "interrupt") setMode(value);
-          }}
-        >
-          <Toggle value="steer">{deliveryModeLabel(gt, "steer")}</Toggle>
-          <Toggle value="queue">{deliveryModeLabel(gt, "queue")}</Toggle>
-          <Toggle value="interrupt">{deliveryModeLabel(gt, "interrupt")}</Toggle>
-        </ToggleGroup>
+      <div className="flex items-center gap-1">
+        {running ? (
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="xs"
+                  disabled={disabled || sending}
+                  aria-label={gt`Delivery mode`}
+                />
+              }
+            >
+              {deliveryModeLabel(gt, mode)} <ChevronDownIcon />
+            </MenuTrigger>
+            <MenuPopup align="start">
+              {(["steer", "queue", "interrupt"] as const).map((value) => (
+                <MenuItem key={value} onClick={() => updateDraft({ mode: value })}>
+                  <CheckIcon className={cn(mode !== value && "invisible")} />
+                  {deliveryModeLabel(gt, value)}
+                </MenuItem>
+              ))}
+            </MenuPopup>
+          </Menu>
+        ) : null}
+        {member.projectId && member.environmentId ? (
+          <Popover open={presetsOpen} onOpenChange={setPresetsOpen}>
+            <PopoverTrigger
+              render={<Button size="xs" variant="ghost-muted" disabled={disabled || sending} />}
+            >{gt`Presets`}</PopoverTrigger>
+            <PopoverPopup align="start" className="w-80 max-w-[calc(100vw-2rem)]">
+              <AgentPresets
+                scope={{ environmentId: member.environmentId, projectId: member.projectId }}
+                disabled={disabled || sending}
+                onInsert={(value) => {
+                  updateDraft({ text: text.trim() ? text + "\n\n" + value : value });
+                  setPresetsOpen(false);
+                  input.current?.focus();
+                }}
+              />
+            </PopoverPopup>
+          </Popover>
+        ) : null}
         <Button
-          size="xs"
+          size="icon-sm"
           className="ml-auto"
-          disabled={sending || text.trim().length === 0}
+          aria-label={gt`Send`}
+          disabled={disabled || sending || !text.trim()}
           aria-busy={sending || undefined}
           onClick={send}
         >
-          {gt`Send`}
+          <ArrowUpIcon />
         </Button>
       </div>
     </div>
   );
 }
 
-function PendingGate({
-  member,
-  actions,
-}: {
-  readonly member: AgentChatMember;
-  readonly actions: AgentChatActions;
-}) {
-  const gt = useGT();
-  const [answer, setAnswer] = useState("");
-  const { environmentId, threadId } = member;
-  if (!environmentId || !threadId) return null;
-  const approvalId = member.pendingApprovalId;
-  const inputId = member.pendingUserInputId;
-  if (!approvalId && !inputId) return null;
-  const approvalDetail = member.pendingApprovalDetail?.trim() ?? "";
+function PendingGate({ member, actions }: Pick<AgentProfileDrawerProps, "member" | "actions">) {
+  const { environmentId, threadId, pendingApprovalId, pendingUserInputId } = member;
+  const requestId = pendingApprovalId ?? pendingUserInputId;
+  if (!environmentId || !threadId || !requestId) return null;
   return (
-    <section className="mx-4 mb-3 rounded-md border border-border/70 border-l-2 border-l-primary bg-primary/4 px-3 py-2.5">
-      <div className="text-xs font-medium text-primary">
-        {approvalId ? gt`Waiting on your approval` : gt`Waiting on your answer`}
-      </div>
-      <p className="mt-1 text-sm leading-snug text-foreground">
-        {approvalId ? member.pendingApprovalSummary : member.pendingUserInputQuestion}
-      </p>
-      {approvalId && approvalDetail.length > 0 ? (
-        <pre
-          data-testid="approval-detail"
-          className="mt-1.5 max-h-40 overflow-auto rounded bg-muted/60 px-2 py-1.5 font-mono text-xs break-words whitespace-pre-wrap text-foreground/85"
-        >
-          {approvalDetail}
-        </pre>
-      ) : null}
-      {approvalId && approvalDetail.length === 0 ? (
-        <div className="mt-2 flex gap-2">
-          <ReviewInThreadButton environmentId={environmentId} threadId={threadId} />
-        </div>
-      ) : approvalId ? (
-        <div className="mt-2 flex gap-2">
-          <ActionButton
-            variant="default"
-            onAction={() =>
-              actions.respondToApproval({
-                environmentId,
-                threadId,
-                requestId: approvalId,
-                decision: "accept",
-              })
-            }
-          >
-            {gt`Approve`}
-          </ActionButton>
-          <ActionButton
-            onAction={() =>
-              actions.respondToApproval({
-                environmentId,
-                threadId,
-                requestId: approvalId,
-                decision: "decline",
-              })
-            }
-          >
-            {gt`Decline`}
-          </ActionButton>
-        </div>
-      ) : inputId ? (
-        <div className="mt-2 flex gap-2">
-          <input
-            value={answer}
-            onChange={(event) => setAnswer(event.target.value)}
-            aria-label={gt`Your answer`}
-            placeholder={gt`Type your answer`}
-            className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring"
-          />
-          <ActionButton
-            variant="default"
-            disabled={answer.trim().length === 0}
-            onAction={() =>
-              actions
-                .respondToUserInput({
-                  environmentId,
-                  threadId,
-                  requestId: inputId,
-                  answer: answer.trim(),
-                })
-                .then(() => setAnswer(""))
-            }
-          >
-            {gt`Send answer`}
-          </ActionButton>
-        </div>
-      ) : null}
-    </section>
+    <div className="min-w-0 px-4 pb-3">
+      <ApprovalCard
+        expanded
+        key={requestId}
+        actions={actions}
+        approval={{
+          environmentId,
+          threadId,
+          requestId,
+          kind: pendingApprovalId ? "approval" : "user-input",
+          summary: member.pendingApprovalSummary ?? member.pendingUserInputQuestion ?? "",
+        }}
+      />
+    </div>
   );
 }
 
 export interface AgentProfileDrawerProps {
+  readonly focused?: boolean;
+  readonly onlyWorker?: boolean;
+  readonly latest?: AgentChatMessage | undefined;
   readonly member: AgentChatMember;
   readonly actions: AgentChatActions;
   readonly onClose: () => void;
@@ -360,6 +333,9 @@ export interface AgentProfileDrawerProps {
 
 /** Who an agent is, what it holds, and the controls to steer, switch, pause, or stop it. */
 export function AgentProfileDrawer({
+  focused = false,
+  onlyWorker = false,
+  latest,
   member,
   actions,
   onClose,
@@ -367,44 +343,153 @@ export function AgentProfileDrawer({
 }: AgentProfileDrawerProps) {
   const gt = useGT();
   const navigate = useNavigate();
-  const [confirmStop, setConfirmStop] = useState(false);
+  const [details, setDetails] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const waitingForReply = Boolean(member.pendingApprovalId || member.pendingUserInputId);
+  const showComposer = !waitingForReply || composing;
   const stale = member.lastSyncAgoSec !== null && member.lastSyncAgoSec > STALE_SYNC_SEC;
   const { environmentId, threadId } = member;
-  const live = member.status === "running" || member.status === "waiting";
-
-  return (
-    <DrawerShell
-      testId="agent-chat-profile-drawer"
-      title={gt`Agent profile`}
-      closeLabel={gt`Close profile`}
-      onClose={onClose}
-    >
-      <div className="flex items-start gap-3 px-4 pt-4 pb-3">
-        <MemberAvatar initials={member.initials} tier={member.tier} size="lg" />
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-base font-semibold text-foreground">{member.name}</div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            <span
-              className={cn(
-                "rounded px-1.5 py-px font-medium",
-                member.isContractor
-                  ? "border border-dashed border-success text-success-foreground"
-                  : "bg-muted text-foreground/80",
-              )}
+  const permitted = useEnvironmentScope(environmentId ?? null, AuthOrchestrationOperateScope);
+  const connected = useConnectedEnvironmentIds();
+  const disabled = !threadId || !environmentId || !permitted || !connected.includes(environmentId);
+  const openThread = (changes: boolean) => {
+    if (!environmentId || !threadId) return;
+    const ref = scopeThreadRef(environmentId, threadId);
+    if (changes) useRightPanelStore.getState().open(ref, "diff");
+    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+  };
+  const stop = async () => {
+    if (
+      disabled ||
+      (await requestConfirmDialog(
+        gt`Stop all sessions for ${{ name: member.name }} on ${{ host: member.hostLabel }}? The thread history will stay available.`,
+        { variant: "destructive" },
+      )) !== true
+    )
+      return;
+    await actions.stopAgentSession(member);
+  };
+  const menu = (
+    <Menu>
+      <MenuTrigger
+        render={<Button variant="ghost-muted" size="icon-sm" aria-label={gt`Worker actions`} />}
+      >
+        <EllipsisIcon />
+      </MenuTrigger>
+      <MenuPopup align="end">
+        {!showComposer && !disabled ? (
+          <MenuItem onClick={() => setComposing(true)}>{gt`Send a message`}</MenuItem>
+        ) : null}
+        {member.model ? (
+          <ModelSwitcher disabled={disabled} member={member} actions={actions} />
+        ) : null}
+        {environmentId && threadId ? (
+          <MenuItem onClick={() => openThread(true)}>
+            <GitBranchIcon />
+            {gt`View changes`}
+          </MenuItem>
+        ) : null}
+        <MenuItem onClick={() => onOpenDm(member)}>
+          <MessageCircleIcon />
+          {gt`1:1 message`}
+        </MenuItem>
+        <MenuItem onClick={() => setDetails(!details)}>
+          {details ? gt`Hide details` : gt`Show details`}
+        </MenuItem>
+        {!disabled && member.status !== "retired" ? (
+          <>
+            <MenuSeparator />
+            {member.activeRunId || member.activeSubagentId ? (
+              <MenuItem
+                onClick={() =>
+                  void actions.interruptAgent(member).catch((error) => reportActionError(gt, error))
+                }
+              >
+                <PauseIcon />
+                {gt`Interrupt`}
+              </MenuItem>
+            ) : null}
+            <MenuItem
+              variant="destructive"
+              onClick={() => void stop().catch((error) => reportActionError(gt, error))}
             >
-              {member.isContractor ? gt`Contractor · Blind` : tierLabel(gt, member.tier)}
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <StatusDot status={member.status} />
-              {statusLabel(gt, member.status)}
-            </span>
-            <span className="font-mono">{member.hostLabel}</span>
-          </div>
-          <div className="mt-0.5 font-mono text-2xs text-muted-foreground/80">@{member.key}</div>
-        </div>
+              <CircleStopIcon />
+              {gt`Stop session`}
+            </MenuItem>
+          </>
+        ) : null}
+      </MenuPopup>
+    </Menu>
+  );
+  const heading = (
+    <div className="flex min-w-0 items-center gap-1">
+      {focused && !onlyWorker ? (
+        <Button
+          variant="ghost-muted"
+          size="icon-sm"
+          aria-label={gt`Back to workers`}
+          onClick={onClose}
+        >
+          <ArrowLeftIcon />
+        </Button>
+      ) : null}
+      <h2
+        className={cn(
+          "min-w-0 flex-1 truncate font-semibold tracking-tight",
+          focused ? "text-xl" : "text-sm",
+        )}
+      >
+        {member.name}
+      </h2>
+      {environmentId && threadId ? (
+        <Button
+          variant="ghost-muted"
+          size="icon-sm"
+          aria-label={gt`Open thread`}
+          onClick={() => openThread(false)}
+        >
+          <ArrowUpRightIcon />
+        </Button>
+      ) : null}
+      {menu}
+    </div>
+  );
+  const footer = disabled ? (
+    <p className="p-4 text-xs text-muted-foreground">
+      {!threadId || !environmentId
+        ? gt`No linked thread`
+        : !connected.includes(environmentId)
+          ? gt`Machine offline`
+          : gt`Read-only access`}
+    </p>
+  ) : showComposer ? (
+    <div className="p-3 sm:p-4" onFocusCapture={() => setComposing(true)}>
+      <SteerBox disabled={disabled} member={member} actions={actions} />
+    </div>
+  ) : null;
+  const body = (
+    <>
+      <div className="mb-5 flex flex-wrap items-center gap-x-2 gap-y-1 px-4 pt-1 text-xs text-muted-foreground">
+        {waitingForReply ? null : (
+          <>
+            <StatusDot status={member.status} />
+            {statusLabel(gt, member.status)}
+            <span aria-hidden>·</span>
+          </>
+        )}
+        <span className="max-w-full truncate">
+          {[member.projectSlug, member.hostLabel, member.branch].filter(Boolean).join(" · ")}
+        </span>
       </div>
-
+      {latest?.body && latest.body !== member.currentGoal && !waitingForReply ? (
+        <p className="px-4 pb-4 text-sm leading-relaxed whitespace-pre-wrap wrap-anywhere">
+          {latest.body}
+        </p>
+      ) : null}
       <PendingGate member={member} actions={actions} />
+      {environmentId && threadId ? (
+        <AgentQueue environmentId={environmentId} threadId={threadId} />
+      ) : null}
 
       {member.latestError ? (
         <p className="mx-4 mb-3 rounded-md bg-destructive/8 px-3 py-2 text-sm leading-snug text-destructive">
@@ -412,58 +497,64 @@ export function AgentProfileDrawer({
         </p>
       ) : null}
 
-      <dl className="grid grid-cols-2 gap-x-3 gap-y-2.5 px-4 pb-3">
-        <Field label={gt`Role`}>{member.roleLabel}</Field>
-        <Field label={gt`Last check-in`}>
-          <span className={cn(stale && "text-warning-foreground")}>
-            {syncLabel(gt, member.lastSyncAgoSec)}
-          </span>
-        </Field>
-        {member.branch ? (
-          <Field label={gt`Branch`}>
-            <span className="font-mono text-xs">{member.branch}</span>
-          </Field>
-        ) : null}
-        {member.worktreePath ? (
-          <Field label={gt`Worktree`}>
-            <span className="font-mono text-xs">{member.worktreePath}</span>
-          </Field>
-        ) : null}
-        {member.latestCheckExitCode !== undefined && member.latestCheckExitCode !== null ? (
-          <Field label={gt`Last check`}>
-            <span
-              className={cn(
-                "font-mono text-xs font-semibold",
-                member.latestCheckExitCode === 0 ? "text-success-foreground" : "text-destructive",
-              )}
-            >
-              EXIT {member.latestCheckExitCode}
-            </span>
-          </Field>
-        ) : null}
-      </dl>
+      {details ? (
+        <>
+          <dl className="grid grid-cols-2 gap-x-3 gap-y-2.5 px-4 pb-3">
+            <Field label={gt`Handle`}>@{member.key}</Field>
+            <Field label={gt`Role`}>{member.roleLabel}</Field>
+            <Field label={gt`Last check-in`}>
+              <span className={cn(stale && "text-warning-foreground")}>
+                {syncLabel(gt, member.lastSyncAgoSec)}
+              </span>
+            </Field>
+            {member.branch ? (
+              <Field label={gt`Branch`}>
+                <span className="font-mono text-xs">{member.branch}</span>
+              </Field>
+            ) : null}
+            {member.worktreePath ? (
+              <Field label={gt`Worktree`}>
+                <span className="font-mono text-xs">{member.worktreePath}</span>
+              </Field>
+            ) : null}
+            {member.latestCheckExitCode !== undefined && member.latestCheckExitCode !== null ? (
+              <Field label={gt`Last check`}>
+                <span
+                  className={cn(
+                    "font-mono text-xs font-semibold",
+                    member.latestCheckExitCode === 0
+                      ? "text-success-foreground"
+                      : "text-destructive",
+                  )}
+                >
+                  EXIT {member.latestCheckExitCode}
+                </span>
+              </Field>
+            ) : null}
+          </dl>
 
-      {member.runtimeCapMin !== undefined || member.contextLimitK !== undefined ? (
-        <div className="flex flex-col gap-2.5 px-4 pb-3">
-          {member.runtimeCapMin !== undefined ? (
-            <Meter
-              label={gt`Runtime`}
-              used={member.runtimeUsedMin ?? 0}
-              limit={member.runtimeCapMin}
-              valueText={`${Math.round(member.runtimeUsedMin ?? 0)}m / ${member.runtimeCapMin}m`}
-            />
+          {member.runtimeCapMin !== undefined || member.contextLimitK !== undefined ? (
+            <div className="flex flex-col gap-2.5 px-4 pb-3">
+              {member.runtimeCapMin !== undefined ? (
+                <Meter
+                  label={gt`Runtime`}
+                  used={member.runtimeUsedMin ?? 0}
+                  limit={member.runtimeCapMin}
+                  valueText={`${Math.round(member.runtimeUsedMin ?? 0)}m / ${member.runtimeCapMin}m`}
+                />
+              ) : null}
+              {member.contextLimitK !== undefined ? (
+                <Meter
+                  label={gt`Context`}
+                  used={member.contextUsedK ?? 0}
+                  limit={member.contextLimitK}
+                  valueText={`${member.contextUsedK ?? 0}K / ${member.contextLimitK}K`}
+                />
+              ) : null}
+            </div>
           ) : null}
-          {member.contextLimitK !== undefined ? (
-            <Meter
-              label={gt`Context`}
-              used={member.contextUsedK ?? 0}
-              limit={member.contextLimitK}
-              valueText={`${member.contextUsedK ?? 0}K / ${member.contextLimitK}K`}
-            />
-          ) : null}
-        </div>
+        </>
       ) : null}
-
       {member.currentGoal || member.locks.length > 0 ? (
         <Section label={gt`Current goal`}>
           {member.currentGoal ? (
@@ -484,62 +575,40 @@ export function AgentProfileDrawer({
           ) : null}
         </Section>
       ) : null}
-
-      <Section label={gt`Model`}>
-        <ModelSwitcher member={member} actions={actions} />
-      </Section>
-
-      <Section label={gt`Steer`}>
-        <SteerBox member={member} actions={actions} />
-      </Section>
-
-      <Section label={gt`Controls`}>
-        <div className="grid grid-cols-2 gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={!environmentId || !threadId}
-            onClick={() => {
-              if (!environmentId || !threadId) return;
-              void navigate({
-                to: "/$environmentId/$threadId",
-                params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
-              });
-            }}
-          >
-            <ArrowUpRightIcon />
-            {gt`Open thread`}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => onOpenDm(member)}>
-            <MessageCircleIcon />
-            {gt`1:1 message`}
-          </Button>
-          <ActionButton size="sm" disabled={!live} onAction={() => actions.interruptAgent(member)}>
-            <PauseIcon />
-            {gt`Interrupt`}
-          </ActionButton>
-          {confirmStop ? (
-            <ActionButton
-              size="sm"
-              variant="destructive"
-              onAction={() => actions.stopAgentSession(member).then(() => setConfirmStop(false))}
-            >
-              <CircleStopIcon />
-              {gt`Confirm stop`}
-            </ActionButton>
-          ) : (
-            <Button
-              variant="destructive-outline"
-              size="sm"
-              disabled={member.status === "retired"}
-              onClick={() => setConfirmStop(true)}
-            >
-              <CircleStopIcon />
-              {gt`Stop session`}
-            </Button>
-          )}
+    </>
+  );
+  if (focused)
+    return (
+      <section
+        data-testid="agent-chat-profile-drawer"
+        aria-label={member.name}
+        onKeyDown={(event) => {
+          if (
+            event.key === "Escape" &&
+            !event.defaultPrevented &&
+            event.currentTarget.contains(event.target as Node) &&
+            !onlyWorker
+          )
+            onClose();
+        }}
+        className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col px-1 sm:px-4"
+      >
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-5 sm:pt-10">
+          <div className="px-4">{heading}</div>
+          {body}
         </div>
-      </Section>
+        {footer}
+      </section>
+    );
+  return (
+    <DrawerShell
+      testId="agent-chat-profile-drawer"
+      title={heading}
+      closeLabel={gt`Close profile`}
+      onClose={onClose}
+      footer={footer}
+    >
+      <div className="pt-2">{body}</div>
     </DrawerShell>
   );
 }

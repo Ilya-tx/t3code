@@ -75,6 +75,14 @@ function makeProject(title: string): Project {
 }
 
 describe("CommandPalette open intents", () => {
+  it("opens the worker controls directly from the command palette", async () => {
+    setup();
+    await using screen = await render(<CommandPalette>{null}</CommandPalette>);
+    openCommandPalette({ query: "worker controls" });
+    await page.getByRole("option", { name: /Open worker controls/ }).click();
+    await vi.waitFor(() => expect(screen.router?.state.location.href).toBe("/agents?view=workers"));
+  });
+
   it("opens a searched project's latest listed thread, not a newer subagent, delegated task, or parked thread", async () => {
     const environmentId = EnvironmentId.make("local");
     const projectId = ProjectId.make("acme");

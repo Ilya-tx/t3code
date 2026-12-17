@@ -7,6 +7,8 @@ import { boardReplyRef } from "./agentChat.logic";
 import { reportActionError } from "./InlineCards";
 import { type MessageHandlers, MessageRow } from "./MessageRow";
 import type { AgentChatActions, AgentChatMessage } from "./types";
+import { useBoardPostTarget } from "./useBoardPostTarget";
+import { useMessageShortcut } from "./useMessageShortcut";
 
 /** Right slide-over: a column beside the chat on wide screens, a full overlay below 900px. */
 export function DrawerShell({
@@ -70,15 +72,18 @@ export function ThreadDrawer({
   const gt = useGT();
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const target = useBoardPostTarget(parent.environmentId);
+  const shouldSend = useMessageShortcut();
   const ordered = replies.toSorted((left, right) => left.ts.localeCompare(right.ts));
   const count = ordered.length;
 
   const send = () => {
     const reply = text.trim();
-    if (reply.length === 0 || sending) return;
+    if (reply.length === 0 || sending || !target.canPost) return;
     setSending(true);
     actions
       .postBoardAction({
+        environmentId: target.environmentId,
         mission: parent.mission ?? fallbackMission,
         kind: "chat",
         msg: reply,
@@ -111,7 +116,7 @@ export function ThreadDrawer({
             placeholder={gt`Reply in thread`}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (shouldSend(event)) {
                 event.preventDefault();
                 send();
               }
@@ -122,7 +127,7 @@ export function ThreadDrawer({
             type="submit"
             size="icon-sm"
             aria-label={gt`Send reply`}
-            disabled={sending || text.trim().length === 0}
+            disabled={sending || !target.canPost || text.trim().length === 0}
             aria-busy={sending || undefined}
           >
             {sending ? <Loader2Icon className="animate-spin" /> : <SendHorizontalIcon />}

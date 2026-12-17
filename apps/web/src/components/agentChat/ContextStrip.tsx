@@ -1,10 +1,17 @@
-import type { SwarmPhase, SwarmScaleMode } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type SwarmPhase,
+  type SwarmScaleMode,
+} from "@t3tools/contracts";
 import { part, plural, useGT } from "gt-react";
 import { BellIcon, ChevronDownIcon, LockIcon, OctagonAlertIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
+import { useEnvironmentScope } from "~/state/session";
 import { ActionButton, type GT } from "./InlineCards";
 import type { AgentChatActions, AgentChatMember, AgentChatRoomContext } from "./types";
+import { useBoardPostTarget } from "./useBoardPostTarget";
 
 const PHASES: ReadonlyArray<Exclude<SwarmPhase, "idle">> = [
   "explore",
@@ -48,6 +55,73 @@ function silentLabel(gt: GT, seconds: number) {
 }
 
 const Dot = () => <span className="text-muted-foreground/50">·</span>;
+
+/** Only an agent with a thread can take a steer; a board-only sender has nowhere to receive it. */
+function threadMember(member: AgentChatMember | undefined) {
+  return member?.environmentId !== undefined && member.threadId !== undefined ? member : undefined;
+}
+
+function NudgeButton({
+  member,
+  actions,
+}: {
+  readonly member: AgentChatMember | undefined;
+  readonly actions: AgentChatActions;
+}) {
+  const gt = useGT();
+  const canOperate = useEnvironmentScope(
+    member?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
+  return (
+    <ActionButton
+      className="ml-auto"
+      disabled={!member || !canOperate}
+      onAction={async () => {
+        if (!member) return;
+        await actions.steerAgent(
+          member,
+          "Status check: post a 3-line board update with your current step and any blocker.",
+          "queue",
+        );
+      }}
+    >
+      <BellIcon />
+      {gt({ context: "ask a quiet agent to post a status update" })`Nudge`}
+    </ActionButton>
+  );
+}
+
+function ExtendCapButton({
+  environmentId,
+  mission,
+  msg,
+  actions,
+}: {
+  readonly environmentId: EnvironmentId | undefined;
+  readonly mission: string;
+  readonly msg: string;
+  readonly actions: AgentChatActions;
+}) {
+  const gt = useGT();
+  const target = useBoardPostTarget(environmentId);
+  return (
+    <ActionButton
+      className="ml-auto"
+      disabled={!target.canPost}
+      onAction={() =>
+        actions.postBoardAction({
+          environmentId: target.environmentId,
+          mission,
+          kind: "breaker",
+          msg,
+        })
+      }
+    >
+      {gt`Extend 10m`}
+    </ActionButton>
+  );
+}
 
 export interface ContextStripProps {
   readonly context: AgentChatRoomContext;
@@ -180,7 +254,7 @@ export function ContextStrip({
             ) : (
               <ul className="flex flex-col gap-1.5">
                 {context.silentMembers.map((entry) => {
-                  const member = members.get(entry.memberId);
+                  const member = threadMember(members.get(entry.memberId));
                   return (
                     <li key={entry.memberId} className="flex min-w-0 items-center gap-2">
                       <button
@@ -193,21 +267,7 @@ export function ContextStrip({
                       <span className="shrink-0 text-warning-foreground">
                         {silentLabel(gt, entry.silentSec)}
                       </span>
-                      <ActionButton
-                        className="ml-auto"
-                        disabled={!member}
-                        onAction={async () => {
-                          if (!member) return;
-                          await actions.steerAgent(
-                            member,
-                            "Status check: post a 3-line board update with your current step and any blocker.",
-                            "queue",
-                          );
-                        }}
-                      >
-                        <BellIcon />
-                        {gt({ context: "ask a quiet agent to post a status update" })`Nudge`}
-                      </ActionButton>
+                      <NudgeButton member={member} actions={actions} />
                     </li>
                   );
                 })}
@@ -234,18 +294,12 @@ export function ContextStrip({
                       <span className="font-medium text-foreground">{alert.name}</span>{" "}
                       <span className="text-muted-foreground">{alert.label}</span>
                     </button>
-                    <ActionButton
-                      className="ml-auto"
-                      onAction={() =>
-                        actions.postBoardAction({
-                          mission,
-                          kind: "breaker",
-                          msg: `Extend ${alert.name} cap by 10m (${alert.label}).`,
-                        })
-                      }
-                    >
-                      {gt`Extend 10m`}
-                    </ActionButton>
+                    <ExtendCapButton
+                      environmentId={members.get(alert.memberId)?.environmentId}
+                      mission={mission}
+                      msg={`Extend ${alert.name} cap by 10m (${alert.label}).`}
+                      actions={actions}
+                    />
                   </li>
                 ))}
               </ul>

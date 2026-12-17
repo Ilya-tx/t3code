@@ -17,9 +17,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { mSource as m, msg } from "gt-react";
+import { mSource as m, msg, part, plural } from "gt-react";
 
 import { countRunningMapAgents } from "../agentsMap/agentsMap.logic";
+import { isFrontDoor } from "./agentSeats.logic";
 
 import type {
   AgentChatMember,
@@ -51,6 +52,7 @@ export interface AgentChatEnvironmentInfo {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly isLocal: boolean;
+  readonly connected?: boolean;
 }
 
 export interface AgentChatProjectionInput {
@@ -225,7 +227,15 @@ export function threadIsRunning(shell: EnvironmentThreadShell): boolean {
 }
 
 function threadFailed(shell: EnvironmentThreadShell): boolean {
-  return shell.runtime?.status === "failed" || shell.latestRun?.status === "failed";
+  return (
+    shell.runtime?.status === "failed" ||
+    (shell.latestRun?.status === "failed" &&
+      !(
+        isActiveRuntimeStatus(shell.runtime?.status) &&
+        shell.runtime?.activeRunId &&
+        shell.runtime.activeRunId !== shell.latestRun.runId
+      ))
+  );
 }
 
 function threadNeedsUserAction(shell: EnvironmentThreadShell): boolean {
@@ -249,7 +259,7 @@ function isLiveShell(shell: EnvironmentThreadShell): boolean {
 
 function isRosterShell(shell: EnvironmentThreadShell, nowMs: number): boolean {
   if (!isLiveShell(shell)) return false;
-  if (threadIsRunning(shell) || threadNeedsYou(shell)) return true;
+  if (threadIsRunning(shell) || threadNeedsYou(shell) || isFrontDoor(shell)) return true;
   const updated = parseTs(shell.updatedAt);
   return Number.isFinite(updated) && nowMs - updated <= RECENT_THREAD_WINDOW_MS;
 }
@@ -552,20 +562,33 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
   const rosterShells = liveShells.filter((shell) => isRosterShell(shell, nowMs));
 
   // Board facts per thread and per sender.
+  const envSenderKey = (environmentId: EnvironmentId, sender: string): string =>
+    `${environmentId}\u0000${sender}`;
+  const recordUnique = (map: Map<string, string | null>, key: string, value: string): void => {
+    const existing = map.get(key);
+    if (existing === undefined) map.set(key, value);
+    else if (existing !== value) map.set(key, null);
+  };
   const latestBoardByThread = new Map<string, BoardEntry>();
   const latestBoardBySender = new Map<string, BoardEntry>();
+  const latestBoardByEnvSender = new Map<string, BoardEntry>();
   const latestTierByThread = new Map<string, AgentOrgTier>();
   const latestTierBySender = new Map<string, AgentOrgTier>();
+  const latestTierByEnvSender = new Map<string, AgentOrgTier>();
   const latestVerifierByMember = new Map<string, number>();
   const breakersByAgent = new Map<string, BoardEntry>();
-  const threadIdToShellKey = new Map<string, string>();
+  const threadIdToShellKey = new Map<string, string | null>();
   for (const shell of liveShells) {
-    threadIdToShellKey.set(shell.id, shellKey(shell.environmentId, shell.id));
+    recordUnique(threadIdToShellKey, shell.id, shellKey(shell.environmentId, shell.id));
   }
+  const isAmbiguousUnscopedThread = (entry: BoardEntry): boolean =>
+    entry.threadId !== undefined &&
+    entry.environmentId === undefined &&
+    threadIdToShellKey.get(entry.threadId) === null;
   const shellKeyOfEntry = (entry: BoardEntry): string | undefined => {
     if (!entry.threadId) return undefined;
     if (entry.environmentId) return shellKey(entry.environmentId, entry.threadId);
-    return threadIdToShellKey.get(entry.threadId);
+    return threadIdToShellKey.get(entry.threadId) ?? undefined;
   };
   for (const entry of boardEntries) {
     const sender = normalizeSlug(entry.from);
@@ -576,6 +599,11 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     }
     latestBoardBySender.set(sender, entry);
     if (entry.tier) latestTierBySender.set(sender, entry.tier);
+    if (entry.environmentId) {
+      const scoped = envSenderKey(entry.environmentId, sender);
+      latestBoardByEnvSender.set(scoped, entry);
+      if (entry.tier) latestTierByEnvSender.set(scoped, entry.tier);
+    }
     if (entry.verifier) latestVerifierByMember.set(key ?? sender, entry.verifier.exitCode);
     if (entry.breaker)
       breakersByAgent.set(normalizeSlug(entry.breaker.agentRef ?? entry.from), entry);
@@ -584,7 +612,19 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
   // Members from threads.
   const drafts = new Map<string, MemberDraft>();
   const memberIdByShellKey = new Map<string, string>();
-  const memberIdBySender = new Map<string, string>();
+  const memberIdByEnvSender = new Map<string, string | null>();
+  const memberIdBySender = new Map<string, string | null>();
+  const recordMemberSender = (
+    sender: string,
+    memberId: string,
+    environmentId: EnvironmentId | undefined,
+  ): void => {
+    if (sender.length === 0) return;
+    recordUnique(memberIdBySender, sender, memberId);
+    if (environmentId) {
+      recordUnique(memberIdByEnvSender, envSenderKey(environmentId, sender), memberId);
+    }
+  };
   for (const shell of rosterShells) {
     const key = shellKey(shell.environmentId, shell.id);
     const environment = environmentById.get(shell.environmentId);
@@ -615,7 +655,9 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
         ? "waiting"
         : running
           ? "running"
-          : "done";
+          : shell.latestRun?.status === "interrupted"
+            ? "interrupted"
+            : "done";
     const id = threadMemberId(shell.environmentId, shell.id);
     const nameKey = normalizeSlug(latestBoard?.from ?? shell.title) || id;
     const breaker = breakersByAgent.get(nameKey) ?? breakersByAgent.get(normalizeSlug(shell.title));
@@ -634,6 +676,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       model,
       providerInstanceId: shell.modelSelection.instanceId,
       hostLabel: environment?.label ?? latestBoard?.host ?? "",
+      projectId: shell.projectId,
       environmentId: shell.environmentId,
       threadId: shell.id,
       projectSlug: slugByProjectKey.get(shellKey(shell.environmentId, shell.projectId)),
@@ -650,7 +693,8 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       contextLimitK: breaker?.breaker?.kind === "context-cap" ? breaker.breaker.limit : undefined,
       locks: latestBoard?.locks ?? [],
       currentGoal: shell.goal?.objective ?? undefined,
-      latestError: shell.runtime?.lastError ?? null,
+      latestError: failed ? shell.runtime?.lastError?.trim() || null : null,
+      activeRunId: shell.runtime?.activeRunId ?? null,
       activeSubagentId: null,
       pendingApprovalId,
       pendingApprovalSummary: pendingApprovalId ? m(msg("Waiting for your approval")) : null,
@@ -667,7 +711,21 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       unread: Number.isFinite(visited) && updatedMs > visited,
     });
     memberIdByShellKey.set(key, id);
-    if (latestBoard) memberIdBySender.set(normalizeSlug(latestBoard.from), id);
+    if (latestBoard) recordMemberSender(normalizeSlug(latestBoard.from), id, shell.environmentId);
+  }
+
+  for (const entry of boardEntries) {
+    if (isSelfEntry(entry)) continue;
+    const threadKey = shellKeyOfEntry(entry);
+    if (!threadKey) continue;
+    const memberId = memberIdByShellKey.get(threadKey);
+    if (!memberId) continue;
+    const shell = shellByKey.get(threadKey);
+    recordMemberSender(
+      normalizeSlug(entry.from),
+      memberId,
+      shell?.environmentId ?? entry.environmentId,
+    );
   }
 
   // Members that only post to the board.
@@ -678,22 +736,47 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
     ].map((handoff) => normalizeSlug(handoff.retiredAgent)),
   );
   const openAlerts = openBoardAlerts(boardEntries, nowMs);
-  const openAlertSenders = new Set(openAlerts.map((entry) => normalizeSlug(entry.from)));
+  const hasScopedMember = (entry: BoardEntry, sender: string): boolean => {
+    if (entry.environmentId) {
+      const byEnv = memberIdByEnvSender.get(envSenderKey(entry.environmentId, sender));
+      if (byEnv !== undefined) return true;
+      const fallback = memberIdBySender.get(sender);
+      return (
+        fallback !== undefined &&
+        fallback !== null &&
+        drafts.get(fallback)?.member.environmentId === undefined
+      );
+    }
+    return memberIdBySender.has(sender);
+  };
   for (const entry of boardEntries) {
     if (isSelfEntry(entry)) continue;
     const sender = normalizeSlug(entry.from);
     const threadKey = shellKeyOfEntry(entry);
-    if (threadKey && memberIdByShellKey.has(threadKey)) {
-      memberIdBySender.set(sender, memberIdByShellKey.get(threadKey)!);
-      continue;
-    }
-    if (memberIdBySender.has(sender)) continue;
-    const latest = latestBoardBySender.get(sender) ?? entry;
-    const tier = latestTierBySender.get(sender) ?? inferBoardTier(entry.from, latest.model ?? "");
+    if (threadKey && memberIdByShellKey.has(threadKey)) continue;
+    if (isAmbiguousUnscopedThread(entry) || hasScopedMember(entry, sender)) continue;
+    const scopedKey = entry.environmentId ? envSenderKey(entry.environmentId, sender) : undefined;
+    const latest =
+      (scopedKey ? latestBoardByEnvSender.get(scopedKey) : undefined) ??
+      latestBoardBySender.get(sender) ??
+      entry;
+    const tier =
+      (scopedKey ? latestTierByEnvSender.get(scopedKey) : undefined) ??
+      latestTierBySender.get(sender) ??
+      inferBoardTier(entry.from, latest.model ?? "");
     const lastMs = parseTs(latest.ts) || 0;
     const ageSec = lastMs > 0 ? Math.max(0, Math.floor((nowMs - lastMs) / 1000)) : null;
     const retired = retiredAgents.has(sender);
-    const needsAttention = openAlertSenders.has(sender);
+    const needsAttention = openAlerts.some((alert) => {
+      if (normalizeSlug(alert.from) !== sender) return false;
+      const alertKey = shellKeyOfEntry(alert);
+      if (alertKey && memberIdByShellKey.has(alertKey)) return false;
+      if (isAmbiguousUnscopedThread(alert)) return false;
+      if (alert.environmentId && latest.environmentId) {
+        return alert.environmentId === latest.environmentId;
+      }
+      return true;
+    });
     const status: AgentMemberStatus = retired
       ? "retired"
       : needsAttention
@@ -731,21 +814,38 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       latestError: null,
       latestCheckExitCode: latestVerifierByMember.get(sender) ?? null,
     };
-    drafts.set(id, {
-      member,
-      projectRoomId: undefined,
-      swarmRoomIds: new Set(),
-      lastActivityMs: lastMs,
-      unread: false,
-    });
-    memberIdBySender.set(sender, id);
+    if (!drafts.has(id)) {
+      drafts.set(id, {
+        member,
+        projectRoomId: undefined,
+        swarmRoomIds: new Set(),
+        lastActivityMs: lastMs,
+        unread: false,
+      });
+    }
+    recordMemberSender(sender, id, latest.environmentId);
+    if (entry.environmentId && entry.environmentId !== latest.environmentId) {
+      recordMemberSender(sender, id, entry.environmentId);
+    }
   }
 
   const memberIdOfEntry = (entry: BoardEntry): string | undefined => {
     if (isSelfEntry(entry)) return undefined;
     const key = shellKeyOfEntry(entry);
     if (key && memberIdByShellKey.has(key)) return memberIdByShellKey.get(key);
-    return memberIdBySender.get(normalizeSlug(entry.from));
+    if (isAmbiguousUnscopedThread(entry)) return undefined;
+    const sender = normalizeSlug(entry.from);
+    if (entry.environmentId) {
+      const byEnv = memberIdByEnvSender.get(envSenderKey(entry.environmentId, sender));
+      if (byEnv !== undefined) return byEnv ?? undefined;
+      const fallback = memberIdBySender.get(sender);
+      return fallback !== undefined &&
+        fallback !== null &&
+        drafts.get(fallback)?.member.environmentId === undefined
+        ? fallback
+        : undefined;
+    }
+    return memberIdBySender.get(sender) ?? undefined;
   };
 
   for (const entry of boardEntries) {
@@ -921,16 +1021,21 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
         routeNote: fromUser ? member.name : undefined,
       });
     }
-    if (threadFailed(shell) && shell.runtime?.lastError) {
+    if (threadFailed(shell)) {
+      const errorText = shell.runtime?.lastError?.trim() ?? "";
+      const errorTs =
+        shell.runtime?.status === "failed"
+          ? shell.runtime.updatedAt
+          : (shell.latestRun?.completedAt ?? shell.runtime?.updatedAt ?? shell.updatedAt);
       messages.push({
         ...base,
         ...senderFields(memberId),
         id: `thread:${shell.environmentId}:${shell.id}:error`,
-        ts: shell.runtime.updatedAt,
-        timeLabel: formatTimeLabel(shell.runtime.updatedAt),
+        ts: errorTs,
+        timeLabel: formatTimeLabel(errorTs),
         roomIds: roomIdsForMember(memberId, [NEEDS_YOU_ROOM_ID]),
         kind: "thread-error",
-        body: truncate(shell.runtime.lastError),
+        body: errorText.length > 0 ? truncate(errorText) : m(msg("Run failed")),
       });
     }
     const pending = shell.source.pendingRuntimeRequest;
@@ -1100,30 +1205,36 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
   const countIn = (memberIds: Iterable<string>) => {
     let active = 0;
     let urgent = 0;
+    let threadUrgent = 0;
     let unread = 0;
     for (const memberId of memberIds) {
       const draft = drafts.get(memberId);
       if (!draft) continue;
       if (draft.member.status === "running") active += 1;
-      if (draft.member.needsAttention) urgent += 1;
+      if (draft.member.needsAttention) {
+        urgent += 1;
+        if (draft.member.threadId !== undefined) threadUrgent += 1;
+      }
       if (draft.unread) unread += 1;
     }
-    return { active, urgent, unread };
+    return { active, urgent, threadUrgent, unread };
   };
 
   const rooms: Array<AgentChatRoom> = [];
-  const hostLabels = new Set<string>();
-  for (const env of input.environments) hostLabels.add(env.label);
-  for (const host of input.telemetryByHost) hostLabels.add(host.hostname);
-  for (const entry of boardEntries) if (entry.host) hostLabels.add(entry.host);
-  const connectedHosts = [...hostLabels];
+  const connectedHosts = Array.from(environmentById.values())
+    .filter((env) => env.connected !== false)
+    .map((env) => env.label);
+  const hosts = connectedHosts.length;
   const liveCounts = countIn(drafts.keys());
   rooms.push({
     id: LIVE_ROOM_ID,
     kind: "live",
     label: m(msg("live")),
     subtitle: m(
-      msg`${{ count: activeMembers.length }} active across ${{ hosts: connectedHosts.length }} hosts`,
+      msg`${{ count: activeMembers.length }} active across ${plural(
+        { hosts },
+        { one: part`${{ hosts }} host`, other: part`${{ hosts }} hosts` },
+      )}`,
     ),
     unreadCount: liveCounts.unread,
     urgentCount: needsYouCount,
@@ -1190,7 +1301,7 @@ export function buildAgentChatSnapshot(input: AgentChatProjectionInput): AgentCh
       projectSlug: project.slug,
       unreadCount: counts.unread,
       urgentCount:
-        counts.urgent +
+        counts.threadUrgent +
         openAlerts.filter(
           (entry) => normalizeSlug(entry.projectSlug ?? entry.mission) === project.slug,
         ).length,

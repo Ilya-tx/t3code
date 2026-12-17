@@ -1,3 +1,4 @@
+import type { PendingUserInputAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type {
   AgentOrgTier,
   BoardAuditMeta,
@@ -9,6 +10,8 @@ import type {
   BoardPointerMeta,
   BoardVerifierMeta,
   EnvironmentId,
+  ProjectId,
+  RunId,
   SwarmPhase,
   SwarmScaleMode,
   ThreadId,
@@ -24,11 +27,17 @@ export type AgentChatSignalFilter =
   | "pointers"
   | "media";
 
-export type AgentChatTab = "chat" | "visuals" | "org";
+export type AgentChatTab = "chat" | "visuals" | "workers" | "seats" | "map";
 
 export type ComposerDeliveryMode = "steer" | "queue" | "interrupt";
 
-export type AgentMemberStatus = "running" | "waiting" | "done" | "failed" | "retired";
+export type AgentMemberStatus =
+  | "running"
+  | "waiting"
+  | "done"
+  | "failed"
+  | "interrupted"
+  | "retired";
 
 export interface AgentChatRoom {
   readonly id: string;
@@ -59,6 +68,7 @@ export interface AgentChatMember {
   /** The provider instance the thread runs on; a model switch stays within it. */
   readonly providerInstanceId?: string | undefined;
   readonly hostLabel: string;
+  readonly projectId?: ProjectId | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly threadId?: ThreadId | undefined;
   readonly projectSlug?: string | undefined;
@@ -76,6 +86,7 @@ export interface AgentChatMember {
   readonly locks: ReadonlyArray<string>;
   readonly currentGoal?: string | undefined;
   readonly latestError?: string | null | undefined;
+  readonly activeRunId?: RunId | null | undefined;
   readonly activeSubagentId?: string | null | undefined;
   readonly pendingApprovalId?: string | null | undefined;
   readonly pendingApprovalSummary?: string | null | undefined;
@@ -202,9 +213,10 @@ export interface AgentChatActions {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly requestId: string;
-    readonly answer: string;
+    readonly answers: Readonly<Record<string, PendingUserInputAnswer>>;
   }) => Promise<void>;
   readonly postBoardAction: (input: {
+    readonly environmentId?: EnvironmentId | undefined;
     readonly mission: string;
     readonly kind: BoardEntryKind;
     readonly msg: string;

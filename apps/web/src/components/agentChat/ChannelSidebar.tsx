@@ -13,8 +13,9 @@ const STATUS_RANK: Record<AgentMemberStatus, number> = {
   waiting: 0,
   running: 1,
   failed: 2,
-  done: 3,
-  retired: 4,
+  interrupted: 3,
+  done: 4,
+  retired: 5,
 };
 
 function GroupLabel({ children }: { readonly children: ReactNode }) {

@@ -12,15 +12,14 @@ import {
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
+  AuthOrchestrationOperateScope,
   BOARD_STREAM_PATH,
   BoardStreamEvent,
   type BoardPostRequest,
   type BoardSnapshotQuery,
   type EnvironmentId,
   type MessageId,
-  NodeId,
-  RuntimeRequestId,
-  type ThreadId,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -39,12 +38,10 @@ import {
   buildAgentChatSnapshot,
   type DeliveryBatch,
   deliverToTargets,
-  deliveryCommandId,
   EMPTY_BOARD_FEED,
   mergeBoardFeeds,
   resolveAgentChatSendRoute,
   selectAgentChatBadges,
-  threadIsRunning,
 } from "../components/agentChat/agentChat.logic";
 import type {
   AgentChatActions,
@@ -57,13 +54,23 @@ import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { newMessageId } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import {
+  buildChangeModelCommand,
+  buildInterruptTurnCommand,
+  buildRespondToApprovalCommand,
+  buildRespondToUserInputCommand,
+  buildSteerTurnCommand,
+  buildStopSessionCommand,
+  isLiveThreadShell,
+  resolveMemberThread,
+} from "./agentChatActions.logic";
 import { readThreadShell } from "./entities";
 import { readPrimaryEnvironmentId } from "./environments";
+import { environmentSummaries } from "./presentation";
 import { environmentProjects } from "./projects";
-import { environmentSession } from "./session";
+import { environmentSession, readEnvironmentScope } from "./session";
 import { environmentThreadDetails, environmentThreadShells, threadEnvironment } from "./threads";
 import { useOrchestrationCommand } from "./use-orchestration-command";
-import { waitForAtomValue } from "./waitForAtomValue";
 
 const CLOCK_TICK_MS = 30_000;
 const FEED_IDLE_TTL_MS = 30_000;
@@ -74,7 +81,6 @@ const SNAPSHOT_POLL_MS = 20_000;
 const SNAPSHOT_RETRY_MIN_MS = 5_000;
 const SNAPSHOT_RETRY_MAX_MS = 30_000;
 const BOARD_REQUEST_TIMEOUT_MS = 8_000;
-const PENDING_REQUEST_WAIT_MS = 5_000;
 
 const decodeBoardStreamEvent = Schema.decodeUnknownOption(Schema.fromJsonString(BoardStreamEvent));
 
@@ -338,10 +344,14 @@ const clockAtom = Atom.make((get): number => {
 
 const agentChatSnapshotAtom = Atom.make((get): AgentChatSnapshot => {
   const board = mergeBoardFeeds(get(boardFeedsAtom));
+  const connected = new Set(get(environmentSummaries.connectedEnvironmentIdsAtom));
   return buildAgentChatSnapshot({
     shells: get(environmentThreadShells.threadShellsAtom),
     projects: get(environmentProjects.projectsAtom),
-    environments: get(agentChatEnvironmentsAtom),
+    environments: get(agentChatEnvironmentsAtom).map((env) => ({
+      ...env,
+      connected: connected.has(env.environmentId),
+    })),
     boardEntries: board.entries,
     boardHandoffs: board.handoffs,
     telemetryByHost: board.telemetry,
@@ -375,36 +385,41 @@ export function useAgentChatBadges(): AgentChatBadges {
   return useAtomValue(agentChatBadgesAtom);
 }
 
-function unwrap<A, E>(result: AtomCommandResult<A, E>): A | undefined {
+function unwrap<A, E>(result: AtomCommandResult<A, E>): A {
   if (result._tag === "Success") return result.value;
-  if (isAtomCommandInterrupted(result)) return undefined;
+  if (isAtomCommandInterrupted(result)) throw new Error(m(msg("The command was interrupted.")));
   const error = squashAtomCommandFailure(result);
   throw new Error(thrownErrorMessage(error, m) ?? m(msg("The command failed.")));
 }
 
-function memberThread(member: AgentChatMember): {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-} {
-  if (member.environmentId === undefined || member.threadId === undefined) {
-    throw new Error(m(msg`${{ name: member.name }} has no thread to message.`));
-  }
-  return { environmentId: member.environmentId, threadId: member.threadId };
-}
-
 const deliveryBatches = new Map<string, DeliveryBatch>();
+
+function readMemberShell(member: AgentChatMember) {
+  return readThreadShell(resolveMemberThread(member));
+}
 
 function deliveryBatchKey(roomId: string, mode: ComposerDeliveryMode, text: string): string {
   return `${roomId}\u0000${mode}\u0000${text}`;
 }
 
 function boardEnvironmentId(preferred?: EnvironmentId): EnvironmentId {
-  const environmentId =
-    readPrimaryEnvironmentId() ??
-    preferred ??
-    appAtomRegistry.get(agentChatEnvironmentsAtom)[0]?.environmentId;
+  const environmentId = preferred ?? readPrimaryEnvironmentId();
   if (!environmentId) throw new Error(m(msg("No environment is connected.")));
+  if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    throw new Error(m(msg("Read-only access")));
+  }
   return environmentId;
+}
+
+function readRequestState(ref: ScopedThreadRef) {
+  const shell = readThreadShell(ref);
+  const live =
+    isLiveThreadShell(shell) &&
+    appAtomRegistry.get(environmentThreadDetails.statusAtom(ref)) === "live";
+  return {
+    shell,
+    pending: live ? appAtomRegistry.get(environmentThreadDetails.pendingRequestsAtom(ref)) : null,
+  };
 }
 
 export function useAgentChatActions(): AgentChatActions {
@@ -429,7 +444,10 @@ export function useAgentChatActions(): AgentChatActions {
 
   const postBoard = async (
     payload: Omit<BoardPostRequest, "from">,
-    options: { readonly environmentId?: EnvironmentId; readonly reportFailure?: boolean } = {},
+    options: {
+      readonly environmentId?: EnvironmentId | undefined;
+      readonly reportFailure?: boolean;
+    } = {},
   ) => {
     const result = await runAtomCommand(
       appAtomRegistry,
@@ -450,28 +468,14 @@ export function useAgentChatActions(): AgentChatActions {
     mode: ComposerDeliveryMode = "steer",
     messageId: MessageId = newMessageId(),
   ): Promise<boolean> => {
-    const ref = memberThread(member);
-    const shell = readThreadShell(ref);
-    if (!shell) throw new Error(m(msg`${{ name: member.name }} is not loaded on this device.`));
-    const running = threadIsRunning(shell);
-    const dispatchMode = !running
-      ? "auto"
-      : mode === "interrupt"
-        ? "restart"
-        : mode === "queue"
-          ? "queue"
-          : "steer";
-    const result = await startTurn({
-      environmentId: ref.environmentId,
-      input: {
-        commandId: deliveryCommandId(messageId),
-        threadId: ref.threadId,
-        message: { messageId, role: "user", text, attachments: [] },
-        runtimeMode: shell.runtimeMode,
-        interactionMode: shell.interactionMode,
-        dispatchMode,
-      },
+    const command = buildSteerTurnCommand({
+      member,
+      shell: readMemberShell(member),
+      text,
+      mode,
+      messageId,
     });
+    const result = await startTurn(command);
     if (isAtomCommandInterrupted(result)) return false;
     unwrap(result);
     return true;
@@ -519,97 +523,52 @@ export function useAgentChatActions(): AgentChatActions {
       return { routedTo: route.targets.map((target) => target.name).join(", ") };
     },
     steerAgent: async (member, text, mode) => {
-      await steerAgent(member, text, mode);
+      if (!(await steerAgent(member, text, mode))) {
+        throw new Error(m(msg("The command was interrupted.")));
+      }
     },
     interruptAgent: async (member) => {
-      const ref = memberThread(member);
-      unwrap(
-        await interruptTurn({
-          environmentId: ref.environmentId,
-          input: {
-            threadId: ref.threadId,
-            ...(member.activeSubagentId
-              ? { subagentId: NodeId.make(member.activeSubagentId) }
-              : {}),
-          },
-        }),
-      );
+      const command = buildInterruptTurnCommand({ member, shell: readMemberShell(member) });
+      unwrap(await interruptTurn(command));
     },
     stopAgentSession: async (member) => {
-      const ref = memberThread(member);
-      unwrap(
-        await stopSession({ environmentId: ref.environmentId, input: { threadId: ref.threadId } }),
-      );
+      const command = buildStopSessionCommand({ member, shell: readMemberShell(member) });
+      unwrap(await stopSession(command));
     },
     changeAgentModel: async (member, model) => {
-      const ref = memberThread(member);
-      const shell = readThreadShell(ref);
-      if (!shell) throw new Error(m(msg`${{ name: member.name }} is not loaded on this device.`));
-      // The picker lists one provider's models; a thread that moved provider since must re-pick.
-      if (
-        member.providerInstanceId === undefined ||
-        shell.modelSelection.instanceId !== member.providerInstanceId
-      ) {
-        throw new Error(m(msg`${{ name: member.name }} changed provider. Pick the model again.`));
-      }
-      unwrap(
-        await setModelSelection({
-          environmentId: ref.environmentId,
-          input: { threadId: ref.threadId, modelSelection: { ...shell.modelSelection, model } },
-        }),
-      );
+      const command = buildChangeModelCommand({ member, shell: readMemberShell(member), model });
+      unwrap(await setModelSelection(command));
     },
-    respondToApproval: async (input) => {
-      unwrap(
-        await respondToApproval({
-          environmentId: input.environmentId,
-          input: {
-            threadId: input.threadId,
-            requestId: RuntimeRequestId.make(input.requestId),
-            decision: input.decision,
-          },
-        }),
-      );
+    respondToApproval: async ({ environmentId, threadId, requestId, decision }) => {
+      const command = buildRespondToApprovalCommand({
+        environmentId,
+        threadId,
+        requestId,
+        decision,
+        ...readRequestState({ environmentId, threadId }),
+      });
+      unwrap(await respondToApproval(command));
     },
-    respondToUserInput: async (input) => {
-      const ref = { environmentId: input.environmentId, threadId: input.threadId };
-      const pendingAtom = environmentThreadDetails.pendingRequestsAtom(ref);
-      const findRequest = () =>
-        appAtomRegistry
-          .get(pendingAtom)
-          ?.userInputs.find((request) => request.requestId === input.requestId);
-      // The questions live in the thread's detail, which loads once something subscribes.
-      if (!findRequest()) {
-        await waitForAtomValue({
-          registry: appAtomRegistry,
-          atom: pendingAtom,
-          predicate: (pending) =>
-            pending?.userInputs.some((request) => request.requestId === input.requestId) ?? false,
-          timeoutMs: PENDING_REQUEST_WAIT_MS,
-        });
-      }
-      const request = findRequest();
-      if (!request) throw new Error(m(msg("That question is no longer waiting for an answer.")));
-      unwrap(
-        await respondToUserInput({
-          environmentId: input.environmentId,
-          input: {
-            threadId: input.threadId,
-            requestId: request.requestId,
-            answers: Object.fromEntries(
-              request.questions.map((question) => [question.id, input.answer]),
-            ),
-          },
-        }),
-      );
+    respondToUserInput: async ({ environmentId, threadId, requestId, answers }) => {
+      const command = buildRespondToUserInputCommand({
+        environmentId,
+        threadId,
+        requestId,
+        answers,
+        ...readRequestState({ environmentId, threadId }),
+      });
+      unwrap(await respondToUserInput(command));
     },
     postBoardAction: async (input) => {
-      await postBoard({
-        mission: input.mission,
-        kind: input.kind,
-        msg: input.msg,
-        ...(input.replyTo ? { replyTo: boardReplyRef(input.replyTo) } : {}),
-      });
+      await postBoard(
+        {
+          mission: input.mission,
+          kind: input.kind,
+          msg: input.msg,
+          ...(input.replyTo ? { replyTo: boardReplyRef(input.replyTo) } : {}),
+        },
+        { environmentId: input.environmentId },
+      );
     },
   };
 }

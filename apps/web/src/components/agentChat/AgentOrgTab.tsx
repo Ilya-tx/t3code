@@ -1,54 +1,54 @@
-import { useGT } from "gt-react";
-import { useState } from "react";
-
 import { useSeatThreads } from "~/state/agentSeats";
-import { AgentsMap, useOpenAgentThread } from "../AgentsMap";
-import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { agentKey } from "../agentsMap/agentsMap.logic";
+import { AgentsMap, type AgentThreadRef, useOpenAgentThread } from "../AgentsMap";
 import type { AgentChatSlotContext } from "./AgentChatPage";
+import { AgentRoster } from "./AgentRoster";
 import { AgentSeatMap, FrontDoorMenu } from "./AgentSeatMap";
 
-/** Who answers to whom: the fixed map of seats, or the pan-and-zoom map of every thread. */
-export function AgentOrgTab({ context }: { readonly context: AgentChatSlotContext }) {
-  const gt = useGT();
-  const [view, setView] = useState<"seats" | "map">("seats");
+type OrgView = "seats" | "map" | "workers";
+
+export function AgentOrgTab({
+  context,
+  view,
+}: {
+  readonly context: AgentChatSlotContext;
+  readonly view: OrgView;
+}) {
   const openThread = useOpenAgentThread();
   const threads = useSeatThreads();
   const members = Array.from(context.snapshot.members.values());
+  const memberByThread = new Map(
+    members.flatMap((member) =>
+      member.environmentId && member.threadId
+        ? [[agentKey(member.environmentId, member.threadId), member.id] as const]
+        : [],
+    ),
+  );
+  /** Seats and map open the agent's profile in place; a thread with no member opens directly. */
+  const openAgent = (ref: AgentThreadRef) => {
+    const memberId = memberByThread.get(agentKey(ref.environmentId, ref.threadId));
+    if (memberId === undefined) openThread(ref);
+    else context.openProfile(memberId);
+  };
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">
-        <ToggleGroup
-          aria-label={gt`Show the org as`}
-          value={[view]}
-          onValueChange={(next) => {
-            if (next[0] === "seats" || next[0] === "map") setView(next[0]);
-          }}
-        >
-          <Toggle value="seats">
-            {gt({ context: "view agents placed in a fixed chart of roles" })`Seats`}
-          </Toggle>
-          <Toggle value="map">
-            {gt({ context: "view agents as a diagram of who started whom" })`Map`}
-          </Toggle>
-        </ToggleGroup>
-        {view === "seats" && threads.some((thread) => thread.frontDoor) ? (
+      {view === "seats" && threads.some((thread) => thread.frontDoor) ? (
+        <div className="self-end px-3 py-1">
           <FrontDoorMenu threads={threads} />
-        ) : null}
-      </div>
+        </div>
+      ) : null}
       {view === "seats" ? (
-        <AgentSeatMap threads={threads} />
+        <AgentSeatMap threads={threads} onOpen={openAgent} />
+      ) : view === "map" ? (
+        <AgentsMap embedded onSelectAgent={openAgent} />
       ) : (
-        <AgentsMap
-          embedded
-          onSelectAgent={(ref) => {
-            const member = members.find(
-              (entry) =>
-                entry.environmentId === ref.environmentId && entry.threadId === ref.threadId,
-            );
-            if (member) context.openProfile(member.id);
-            else openThread(ref);
-          }}
-        />
+        <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col px-2 pt-4 sm:px-6 sm:pt-8">
+          <AgentRoster
+            members={members}
+            onOpenProfile={context.openProfile}
+            onOpenThread={openThread}
+          />
+        </div>
       )}
     </div>
   );

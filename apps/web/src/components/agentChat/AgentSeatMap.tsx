@@ -9,7 +9,7 @@ import { useThreadShell } from "~/state/entities";
 import { useEnvironmentMachines, useEnvironments } from "~/state/environments";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import type { AgentStatus } from "../agentsMap/agentsMap.logic";
-import { useOpenAgentThread } from "../AgentsMap";
+import { type AgentThreadRef, useOpenAgentThread } from "../AgentsMap";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { RelativeTime } from "../RelativeTime";
 import { Badge } from "../ui/badge";
@@ -111,7 +111,7 @@ function FilledSeat({
   readonly box: SeatBox;
   readonly kind: SeatKind;
   readonly thread: SeatThread;
-  readonly onOpen: (thread: SeatThread) => void;
+  readonly onOpen: (ref: AgentThreadRef) => void;
 }) {
   const gt = useGT();
   const { environments } = useEnvironments();
@@ -261,10 +261,17 @@ export function FrontDoorMenu({ threads }: { readonly threads: ReadonlyArray<Sea
   );
 }
 
-/** Who sits where: a fixed map of seats in layers, with the live threads in them. */
-export function AgentSeatMap({ threads }: { readonly threads: ReadonlyArray<SeatThread> }) {
+/** Who sits where: a fixed map of seats in layers. A seat opens `onOpen`, else its thread. */
+export function AgentSeatMap({
+  threads,
+  onOpen,
+}: {
+  readonly threads: ReadonlyArray<SeatThread>;
+  readonly onOpen?: ((ref: AgentThreadRef) => void) | undefined;
+}) {
   const gt = useGT();
   const openThread = useOpenAgentThread();
+  const open = onOpen ?? openThread;
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const [panel, setPanel] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number | null>(null);
@@ -324,7 +331,7 @@ export function AgentSeatMap({ threads }: { readonly threads: ReadonlyArray<Seat
                   box={box}
                   kind={box.kind}
                   thread={box.thread}
-                  onOpen={openThread}
+                  onOpen={open}
                 />
               ),
             )}

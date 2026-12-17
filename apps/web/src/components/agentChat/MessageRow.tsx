@@ -82,7 +82,8 @@ export function MemberAvatar({
 }
 
 const STATUS_DOT: Record<AgentMemberStatus, string> = {
-  running: "bg-success motion-safe:animate-status-pulse",
+  running: "bg-success",
+  interrupted: "bg-muted-foreground",
   waiting: "bg-warning",
   done: "bg-muted-foreground/45",
   failed: "bg-destructive",
@@ -114,6 +115,8 @@ export function statusLabel(gt: GT, status: AgentMemberStatus): string {
       return gt({ context: "an agent that finished or is idle" })`Done`;
     case "failed":
       return gt`Failed`;
+    case "interrupted":
+      return gt`Interrupted`;
     case "retired":
       return gt({ context: "an agent whose context was handed off and closed" })`Retired`;
   }
