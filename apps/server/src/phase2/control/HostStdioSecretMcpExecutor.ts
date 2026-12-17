@@ -133,17 +133,17 @@ const INTERPRETER_BASENAME_PATTERN =
 
 const BASELINE_HOST_ENV_ALLOWLIST: ReadonlyArray<string> = [
   "PATH",
-  "HOME",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
   "LANG",
   "LC_ALL",
   "TZ",
   "SYSTEMROOT",
 ];
 
-const BASELINE_HOST_ENV_SET: ReadonlySet<string> = new Set(BASELINE_HOST_ENV_ALLOWLIST);
+const PRIVATE_DIRECTORY_KEYS = ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"];
+const RESERVED_ENV_NAMES: ReadonlySet<string> = new Set([
+  ...BASELINE_HOST_ENV_ALLOWLIST,
+  ...PRIVATE_DIRECTORY_KEYS,
+]);
 
 const DANGEROUS_ENV_NAMES: ReadonlySet<string> = new Set([
   "APPDATA",
@@ -187,7 +187,6 @@ const DANGEROUS_ENV_NAMES: ReadonlySet<string> = new Set([
   "SSH_ASKPASS",
   "SSL_CERT_DIR",
   "SSL_CERT_FILE",
-  "USERPROFILE",
   "VIRTUAL_ENV",
   "VISUAL",
   "WINDIR",
@@ -257,7 +256,7 @@ const isInterpreterBasename = (basename: string): boolean =>
 
 const isDangerousEnvName = (name: string): boolean => {
   const upper = name.toUpperCase();
-  if (BASELINE_HOST_ENV_SET.has(upper) || DANGEROUS_ENV_NAMES.has(upper)) return true;
+  if (RESERVED_ENV_NAMES.has(upper) || DANGEROUS_ENV_NAMES.has(upper)) return true;
   if (upper.endsWith("_PROXY")) return true;
   return DANGEROUS_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
 };
@@ -780,6 +779,9 @@ const makeWithOptions = Effect.fn("HostStdioSecretMcpExecutor.make")(function* (
             ),
           );
 
+        for (const key of PRIVATE_DIRECTORY_KEYS) {
+          spawnEnv[key] = neutralCwd;
+        }
         const child = yield* spawner.value
           .spawn(
             ChildProcess.make(target.command, target.args, {

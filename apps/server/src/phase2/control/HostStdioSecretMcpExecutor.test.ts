@@ -159,6 +159,9 @@ rl.on("line", (line) => {
               hasSecondary: secondary === "synthetic-token-beta-4455",
               staticMode,
               leakedCanary,
+              privateProfile: ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"].every((key) =>
+                process.env[key] && fs.realpathSync(process.env[key]) === fs.realpathSync(".")
+              ),
             }),
           },
         ],
@@ -499,6 +502,7 @@ describe("HostStdioSecretMcpExecutor", () => {
                   hasSecondary: false,
                   staticMode: "readonly",
                   leakedCanary: null,
+                  privateProfile: true,
                 }),
                 type: "text",
               },
