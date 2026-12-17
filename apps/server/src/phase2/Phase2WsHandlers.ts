@@ -6,6 +6,7 @@ import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import * as AutomationService from "./automation/service.ts";
 import * as ControlService from "./control/service.ts";
+import * as LiveRelease from "./failover/liveRelease.ts";
 import * as FailoverService from "./failover/service.ts";
 import * as SearchService from "./search/service.ts";
 
@@ -47,6 +48,7 @@ export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession,
       const search = yield* SearchService.ScopedSearchService;
       const failover = yield* FailoverService.AccountFailoverService;
       const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+      const liveFailoverDeps = yield* LiveRelease.captureLiveFailoverDeps;
       const automation = yield* AutomationService.AutomationTriggerService;
       const sessionPrincipalId = wsSearchPrincipalForSession(currentSession);
 
@@ -63,9 +65,11 @@ export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession,
         [WS_METHODS.phase2SearchGrantScope]: (input) => search.grantScope(input),
         [WS_METHODS.phase2SearchReclassifyScope]: (input) => search.reclassifyScope(input),
         [WS_METHODS.phase2FailoverGetStatus]: (input) =>
-          Effect.flatMap(fenceGuard.activeEpoch(input.threadId), () => failover.getStatus(input)),
+          fenceGuard
+            .activeEpoch(input.threadId)
+            .pipe(Effect.andThen(LiveRelease.getLiveStatus(failover, input, liveFailoverDeps))),
         [WS_METHODS.phase2FailoverSwitchHumanAccount]: (input) =>
-          failover.switchHumanAccount(input),
+          LiveRelease.releaseLiveHumanAccount(failover, input, liveFailoverDeps),
         [WS_METHODS.phase2AutomationIngestEvent]: (input) => automation.ingestEvent(input),
         [WS_METHODS.phase2AutomationReadJobMemory]: (input) => automation.readJobMemory(input),
         [WS_METHODS.phase2AutomationWriteJobMemory]: (input) => automation.writeJobMemory(input),

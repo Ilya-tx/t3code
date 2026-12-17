@@ -528,6 +528,25 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: DispatchCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  /** Serialize a thread-scoped mutation with ordinary Orchestrator commands on that thread. */
+  readonly withThreadLock?: <A, E, R>(
+    threadId: ThreadId,
+    run: (locked: {
+      readonly setModelSelection: (input: {
+        readonly commandName: string;
+        readonly modelSelection: ModelSelection;
+      }) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+      readonly getProviderInstanceInfo: (
+        instanceId: ProviderInstanceId,
+      ) => Effect.Effect<
+        | {
+            readonly driver: ProviderDriverKind;
+            readonly enabled: boolean;
+          }
+        | undefined
+      >;
+    }) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -20965,6 +20984,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    withThreadLock: (threadId, run) =>
+      threadDispatch.withLock(
+        threadId,
+        run({
+          setModelSelection: Effect.fn("OrchestratorV2.lockedSetModelSelection")(function* (input) {
+            const commandId = yield* idAllocator.allocate
+              .command({ fixtureName: "phase2-failover", commandName: input.commandName })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorDispatchError({
+                      commandId: CommandId.make(`phase2-failover:${input.commandName}:${threadId}`),
+                      commandType: "thread.model-selection.set",
+                      cause,
+                    }),
+                ),
+              );
+            return yield* dispatchWithReceiptEffect({
+              type: "thread.model-selection.set",
+              commandId,
+              threadId,
+              modelSelection: input.modelSelection,
+            });
+          }),
+          getProviderInstanceInfo: (instanceId) =>
+            providerAdapters.getMetadata !== undefined
+              ? providerAdapters.getMetadata(instanceId).pipe(
+                  Effect.map((meta) => ({ driver: meta.driver, enabled: meta.enabled })),
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : providerAdapters.get(instanceId).pipe(
+                  Effect.map((adapter) => ({ driver: adapter.driver, enabled: true })),
+                  Effect.orElseSucceed(() => undefined),
+                ),
+        }),
+      ),
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,
