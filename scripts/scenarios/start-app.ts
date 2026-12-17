@@ -30,15 +30,20 @@ const REPLAY = { instanceId: "devReplay", model: "showcase" };
 // Mirror of TEXT_GENERATION_FALLBACK_DRIVERS in shared/serverSettings.
 const REAL_PROVIDERS = ["codex", "claudeAgent", "cursor", "muse", "pi", "opencode", "antigravity"];
 
-/** Captures must not depend on, or show, the machine that made them. */
 /** Where a scenario serves a fake Linear API; nothing listens there unless one does. */
 export const SCENARIO_LINEAR_PORT = 13_997;
 
-export const SCENARIO_MACHINE_ENV = {
-  T3CODE_ENVIRONMENT_LABEL: "Scenario",
-  T3CODE_ENVIRONMENT_MACHINE_KIND: "laptop",
-  T3CODE_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
-};
+/** Captures must not depend on, or show, the machine that made them. */
+export const scenarioEnv = Effect.fn("startApp.scenarioEnv")(function* (home: string) {
+  const path = yield* Path.Path;
+  return {
+    T3CODE_ENVIRONMENT_LABEL: "Scenario",
+    T3CODE_ENVIRONMENT_MACHINE_KIND: "laptop",
+    T3CODE_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
+    T3_BOARD_PATH: path.resolve(home, "userdata", "board", "board.jsonl"),
+    T3_BOARD_ALLOWED_ROOTS: "",
+  };
+});
 
 const encodeSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -131,7 +136,7 @@ const startApp = Effect.fn("startApp")(function* (input: {
       (yield* HostProcess.Platform) === "win32" ? ";" : ":",
     ),
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    ...SCENARIO_MACHINE_ENV,
+    ...(yield* scenarioEnv(input.home)),
   };
   const devRunner = (mode: string, args: ReadonlyArray<string>) => [
     "scripts/dev-runner.ts",
