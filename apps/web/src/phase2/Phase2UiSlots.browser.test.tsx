@@ -173,6 +173,14 @@ function textOf(screen: { readonly container: HTMLElement }) {
 const handle = (label: string) => AccountHandleId.make(`handle:${label.toLowerCase()}`);
 const resetsAt = "2026-12-16T14:20:00.000Z";
 
+/** Rows carrying the verified current-account marker, by their text. */
+function currentRows(screen: Awaited<ReturnType<typeof renderSlot>>) {
+  return screen
+    .getByText("Current", { exact: true })
+    .elements()
+    .map((element) => element.closest("li")?.textContent);
+}
+
 function accountPool(overrides: Partial<Phase2AccountPool> = {}): Phase2AccountPool {
   return {
     environmentId,
@@ -303,6 +311,8 @@ describe("phase 2 inline slots", () => {
       await expect.element(screen.getByText(/^Cooling down · resets .+/)).toBeVisible();
       expect(screen.getByText("Active", { exact: true }).elements()).toHaveLength(2);
       await expect.element(screen.getByText("Pinned by you")).toBeVisible();
+      await expect.element(screen.getByText("Current", { exact: true })).toBeVisible();
+      expect(currentRows(screen)).toEqual([expect.stringContaining("Work")]);
       await expect.element(screen.getByRole("button", { name: "Release" })).toBeVisible();
     });
 
@@ -667,6 +677,7 @@ describe("phase 2 inline slots", () => {
       await expect
         .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
         .toContain("Personal");
+      expect(currentRows(screen)).toEqual([expect.stringContaining("Personal")]);
       expect(switchHumanAccount.calls).toEqual([
         {
           environmentId,
@@ -905,6 +916,7 @@ describe("phase 2 inline slots", () => {
         await expect
           .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
           .toContain("Work");
+        expect(currentRows(screen)).toEqual([expect.stringContaining("Work")]);
         expect(textOf(screen)).not.toMatch(/claude_|thread:|@/);
 
         // Only the ready Work pin exists, so Release has no ready target yet.
@@ -939,11 +951,16 @@ describe("phase 2 inline slots", () => {
 
         await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
         await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect.poll(() => currentRows(screen)).toEqual([expect.stringContaining("Work")]);
         await userEvent.click(screen.getByRole("button", { name: "Release" }));
 
         await expect
           .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
           .toContain("Spare");
+        expect(currentRows(screen)).toEqual([expect.stringContaining("Spare")]);
+        await userEvent.click(screen.getByRole("button", { expanded: true }));
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect.poll(() => currentRows(screen)).toEqual([expect.stringContaining("Spare")]);
         expect(switchHumanAccount.calls).toEqual([
           {
             environmentId,
@@ -1011,6 +1028,7 @@ describe("phase 2 inline slots", () => {
         expect(screen.getByText("Spare").element().closest("li")?.textContent).not.toContain(
           "Pinned",
         );
+        expect(currentRows(screen)).toEqual([expect.stringContaining("Spare")]);
       });
 
       it.each([
@@ -1049,6 +1067,7 @@ describe("phase 2 inline slots", () => {
         expect(screen.getByText("Pinned by you").element().closest("li")?.textContent).toContain(
           "Work",
         );
+        expect(currentRows(screen)).toEqual([expect.stringContaining("Work")]);
       });
 
       it("keeps Release disabled when the pin is not the thread's current instance", async () => {
@@ -1244,6 +1263,7 @@ describe("phase 2 inline slots", () => {
             },
           ]);
           expect(screen.getByRole("button", { name: "Pin" }).elements()).toHaveLength(0);
+          expect(currentRows(screen)).toEqual([expect.stringContaining("Work")]);
           await expect.element(screen.getByRole("button", { name: "Release" })).toBeEnabled();
           expect(appAtomRegistry.get(phase2FailoverPoolsAtom)).toEqual([]);
         });
@@ -1328,6 +1348,7 @@ describe("phase 2 inline slots", () => {
           await expect.poll(() => switchHumanAccount.calls).toHaveLength(1);
           await expect.element(screen.getByRole("button", { name: "Pin" })).toBeEnabled();
           expect(screen.getByText("Pinned by you").elements()).toHaveLength(0);
+          expect(currentRows(screen)).toEqual([]);
           expect(screen.getByRole("button", { name: "Release" }).elements()).toHaveLength(0);
         });
       });
