@@ -131,44 +131,42 @@ const handlers = {
       }),
     ),
   ),
-  t3_automation_memory: McpToolAccess.either(
+  // Full job memory notes and trigger payloads require the same task authority as writing them.
+  t3_automation_memory: McpToolAccess.writes(
     (input) =>
-      input.action === "read" || (input.action === undefined && input.contentMd === undefined),
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const automation = yield* AutomationService.AutomationTriggerService;
-        const memory = yield* automation
-          .readJobMemory({ taskId: input.taskId })
-          .pipe(Effect.mapError(toFailure));
-        const latestTriggerContext = yield* automation.getLatestTriggerContext({
-          taskId: input.taskId,
-        });
-        return latestTriggerContext === null
-          ? memory
-          : {
-              ...memory,
-              latestTriggerContext: {
-                eventId: latestTriggerContext.eventId,
-                source: latestTriggerContext.source,
-                occurredAt: latestTriggerContext.occurredAt,
-                ...(latestTriggerContext.coalesceKey === undefined
-                  ? {}
-                  : { coalesceKey: latestTriggerContext.coalesceKey }),
-                ...(latestTriggerContext.payloadSummary === undefined
-                  ? {}
-                  : { payloadSummary: latestTriggerContext.payloadSummary }),
-                recordedAt: latestTriggerContext.recordedAt,
-              },
-            };
-      }),
-    ),
-    McpToolAccess.writes((input) =>
       Effect.gen(function* () {
         yield* assertCallerWithinTaskLimits(input.taskId);
+        const automation = yield* AutomationService.AutomationTriggerService;
+        const isRead =
+          input.action === "read" || (input.action === undefined && input.contentMd === undefined);
+        if (isRead) {
+          const memory = yield* automation
+            .readJobMemory({ taskId: input.taskId })
+            .pipe(Effect.mapError(toFailure));
+          const latestTriggerContext = yield* automation.getLatestTriggerContext({
+            taskId: input.taskId,
+          });
+          return latestTriggerContext === null
+            ? memory
+            : {
+                ...memory,
+                latestTriggerContext: {
+                  eventId: latestTriggerContext.eventId,
+                  source: latestTriggerContext.source,
+                  occurredAt: latestTriggerContext.occurredAt,
+                  ...(latestTriggerContext.coalesceKey === undefined
+                    ? {}
+                    : { coalesceKey: latestTriggerContext.coalesceKey }),
+                  ...(latestTriggerContext.payloadSummary === undefined
+                    ? {}
+                    : { payloadSummary: latestTriggerContext.payloadSummary }),
+                  recordedAt: latestTriggerContext.recordedAt,
+                },
+              };
+        }
         if (input.contentMd === undefined) {
           return yield* invalidRequest("Writing job memory requires `contentMd`.");
         }
-        const automation = yield* AutomationService.AutomationTriggerService;
         return yield* automation
           .writeJobMemory({
             taskId: input.taskId,
@@ -177,7 +175,7 @@ const handlers = {
           })
           .pipe(Effect.mapError(toFailure));
       }),
-    ),
+    { linkedCallers: { refused: "read or change this environment's automation memory" } },
   ),
 } satisfies McpToolAccess.Handlers<typeof Phase2AutomationToolkit.tools>;
 

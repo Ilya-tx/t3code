@@ -1013,12 +1013,13 @@ describe("AutomationTriggerService regression suite", () => {
 
         const observedQueries: Array<string> = [];
         const observedSql = new Proxy(sql, {
-          apply: (target, thisArg: unknown, argArray: ReadonlyArray<unknown>): unknown => {
+          get: (target, prop): unknown => Reflect.get(target, prop, target),
+          apply: (target, _thisArg: unknown, argArray: ReadonlyArray<unknown>): unknown => {
             const first = argArray[0];
             if (Array.isArray(first)) {
               observedQueries.push(first.map(String).join("?"));
             }
-            return Reflect.apply(target, thisArg, argArray);
+            return Reflect.apply(target, target, argArray);
           },
         });
         const automationLayer = AutomationService.layer.pipe(

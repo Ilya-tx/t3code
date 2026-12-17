@@ -13,6 +13,7 @@ import {
   ProviderInstanceId,
   ProjectId,
   IssueTrackerKind,
+  type ReadJobMemoryInput,
   ScheduledTaskId,
   SecretProviderId,
   ThreadId,
@@ -1101,11 +1102,12 @@ it.effect("keeps automation job memory WS reads behind orchestration operate sco
     const taskId = ScheduledTaskId.make("task:auth-memory");
 
     const reader = yield* clientWith(AuthOrchestrationReadScope);
-    for (const payload of [
+    const payloads: ReadonlyArray<ReadJobMemoryInput> = [
       { taskId },
       { taskId, metadataOnly: false },
       { taskId, metadataOnly: true },
-    ]) {
+    ];
+    for (const payload of payloads) {
       expect(
         yield* reader[WS_METHODS.phase2AutomationReadJobMemory](payload).pipe(Effect.flip),
       ).toMatchObject({

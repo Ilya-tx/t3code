@@ -194,13 +194,18 @@ describe("WebSocket RPC contracts", () => {
     }
 
     const decodePayload = Schema.decodeUnknownExit(rpc.payloadSchema);
-    expect(decodePayload({ taskId: "task-1" })).toEqual(Exit.succeed({ taskId: "task-1" }));
-    expect(decodePayload({ taskId: "task-1", metadataOnly: true })).toEqual(
-      Exit.succeed({ taskId: "task-1", metadataOnly: true }),
-    );
-    expect(decodePayload({ taskId: "task-1", metadataOnly: false })).toEqual(
-      Exit.succeed({ taskId: "task-1", metadataOnly: false }),
-    );
+    const plain = decodePayload({ taskId: "task-1" });
+    expect(Exit.isSuccess(plain) ? plain.value : null).toEqual({ taskId: "task-1" });
+    const metaTrue = decodePayload({ taskId: "task-1", metadataOnly: true });
+    expect(Exit.isSuccess(metaTrue) ? metaTrue.value : null).toEqual({
+      taskId: "task-1",
+      metadataOnly: true,
+    });
+    const metaFalse = decodePayload({ taskId: "task-1", metadataOnly: false });
+    expect(Exit.isSuccess(metaFalse) ? metaFalse.value : null).toEqual({
+      taskId: "task-1",
+      metadataOnly: false,
+    });
     expect(Exit.isFailure(decodePayload({ taskId: "task-1", metadataOnly: "yes" }))).toBe(true);
   });
 });
