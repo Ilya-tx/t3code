@@ -927,6 +927,11 @@ it.effect("a one-time task is removed once its turn completes", () =>
         runtimeMode: "full-access",
         interactionMode: "default",
       });
+      yield* sql`
+        INSERT INTO phase2_job_memories (task_id, content_md, byte_len, updated_at)
+        VALUES (${task.id}, 'note', 4, ${task.updatedAt})
+      `;
+      const savedNotes = sql`SELECT task_id FROM phase2_job_memories WHERE task_id = ${task.id}`;
       const dispatched = service.subscribeList().pipe(
         Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
         Stream.filter((current) => current?.lastRunStatus === "succeeded"),
@@ -941,6 +946,7 @@ it.effect("a one-time task is removed once its turn completes", () =>
       yield* TestClock.adjust("2 minutes");
       // The dispatch alone keeps it: the turn can still fail.
       assert.isNull(Option.getOrThrow(yield* Fiber.join(recorded))?.nextRunAt);
+      assert.lengthOf(yield* savedNotes, 1);
       const { runs } = yield* threadManagement.getThreadRecords(threadId, ["runs"]);
       const run = runs[0]!;
       const completedAt = yield* DateTime.now;
@@ -957,6 +963,7 @@ it.effect("a one-time task is removed once its turn completes", () =>
       });
       yield* Fiber.join(gone);
       assert.lengthOf((yield* service.list()).tasks, 0);
+      assert.lengthOf(yield* savedNotes, 0);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

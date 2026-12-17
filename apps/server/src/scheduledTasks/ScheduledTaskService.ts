@@ -925,14 +925,20 @@ export const layer = Layer.effect(
         LIMIT 1
       `.pipe(Effect.map((rows) => rows.length > 0));
 
+    const deleteTaskMemory = Effect.fn("ScheduledTaskService.deleteTaskMemory")(function* (
+      id: ScheduledTaskId,
+    ) {
+      if (yield* hasPhase2JobMemoriesTable()) {
+        yield* sql`DELETE FROM phase2_job_memories WHERE task_id = ${id}`;
+      }
+    });
+
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
             yield* sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`;
-            if (yield* hasPhase2JobMemoriesTable()) {
-              yield* sql`DELETE FROM phase2_job_memories WHERE task_id = ${id}`;
-            }
+            yield* deleteTaskMemory(id);
             yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`;
           }),
         )
@@ -1278,16 +1284,23 @@ export const layer = Layer.effect(
         if (run.status === "completed" && !undelivered) {
           const cleared = yield* clearHeldWarning;
           const unqueued = yield* markQueued(false);
-          const removed = yield* sql`
-            DELETE FROM scheduled_tasks
-            WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-              AND pending_outcome_message_id = ${messageId}
-              AND last_run_status = 'succeeded' AND next_run_at IS NULL
-              AND json_extract(schedule_json, '$.type') = 'once'
-              AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
-            RETURNING task_id
-          `;
-          if (cleared || unqueued || removed.length > 0) yield* notifyChanged;
+          const removed = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const rows = yield* sql`
+                DELETE FROM scheduled_tasks
+                WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+                  AND pending_outcome_message_id = ${messageId}
+                  AND last_run_status = 'succeeded' AND next_run_at IS NULL
+                  AND json_extract(schedule_json, '$.type') = 'once'
+                  AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
+                RETURNING task_id
+              `;
+              if (rows.length === 0) return false;
+              yield* deleteTaskMemory(taskId);
+              return true;
+            }),
+          );
+          if (cleared || unqueued || removed) yield* notifyChanged;
           return yield* finished;
         }
         // A cancelled queued run never delivered its message, so it fails like any other end.
