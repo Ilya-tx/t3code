@@ -163,7 +163,7 @@ const ThreadLaunchWorkspaceStrategy = Schema.Union([
 const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   ...shared,
   description:
-    "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
+    "Launch a top-level thread (on user request or authorized phase/lead mission). Task in `message`. Omit `projectId`, model, modes to inherit (outside a thread: `projectId` or `scratch`); modes can't exceed yours. Retry with `clientRequestId`. Follow with `t3_thread_read`/`t3_thread_wait`; cite `link`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -181,7 +181,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     workspaceStrategy: Schema.optional(
       ThreadLaunchWorkspaceStrategy.annotate({
         description:
-          "'worktree': new checkout from `baseRef` (omit for project default branch). Honor a requested base. Otherwise, independent work uses `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, local default. Unpublished or stacked work: local base, `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied.",
+          "'worktree': new checkout from `baseRef` (omit for default branch). Honor a requested base; else independent work uses `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true` (local default if no remote), and unpublished/stacked work uses local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`. 'root': project checkout (default, not your worktree). Uncommitted edits are not copied.",
       }),
     ),
     message: Schema.optional(
