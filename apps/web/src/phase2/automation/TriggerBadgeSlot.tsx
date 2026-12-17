@@ -80,15 +80,25 @@ function JobMemoryBadge(props: {
   readonly taskId: ScheduledTaskId;
   readonly readJobMemory: TriggerBadgeCommands["readJobMemory"];
 }) {
+  const allowed = useAtomValue(props.readJobMemory.permissionAtom(props.environmentId));
+  // Remount per environment and grant so no read outlives the scope that answered it.
+  return allowed ? (
+    <PermittedJobMemoryBadge key={`${props.environmentId}:${props.taskId}`} {...props} />
+  ) : null;
+}
+
+function PermittedJobMemoryBadge(props: {
+  readonly environmentId: EnvironmentId;
+  readonly taskId: ScheduledTaskId;
+  readonly readJobMemory: TriggerBadgeCommands["readJobMemory"];
+}) {
   const gt = useGT();
   const registry = useContext(RegistryContext);
   const [memory, setMemory] = useState<JobMemorySpec | null>(null);
   const { environmentId, taskId, readJobMemory } = props;
-  const allowed = useAtomValue(readJobMemory.permissionAtom(environmentId));
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- read the task's memory from the external automation RPC
   useEffect(() => {
-    if (!allowed) return;
     const controller = new AbortController();
     void runAtomCommand(
       registry,
@@ -99,9 +109,9 @@ function JobMemoryBadge(props: {
       if (!controller.signal.aborted && AsyncResult.isSuccess(result)) setMemory(result.value);
     });
     return () => controller.abort();
-  }, [allowed, environmentId, readJobMemory, registry, taskId]);
+  }, [environmentId, readJobMemory, registry, taskId]);
 
-  if (!allowed || memory === null || memory.taskId !== taskId || memory.byteLen === 0) return null;
+  if (memory === null || memory.taskId !== taskId || memory.byteLen === 0) return null;
   return (
     <Badge variant="outline">
       {gt`Memory ${{ used: formatBytes(memory.byteLen) }} of ${{ max: formatBytes(memory.maxBytes) }}`}
