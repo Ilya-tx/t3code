@@ -3,6 +3,7 @@ import { mSource, useMessages, T, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
 import {
+  type AccountEpoch,
   type EnvironmentId,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2LimitRecoveryUpdate,
@@ -33,6 +34,7 @@ import {
   useRecoveryNotices,
   type RecoveryNoticeCommands,
   type RecoveryNotices,
+  type RecoveryScope,
 } from "../../phase2/control/useRecoveryNotices";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
@@ -41,6 +43,9 @@ type RecoveryProps = {
   environmentId?: EnvironmentId;
   threadId?: ThreadId;
   providerDriver?: ProviderDriverKind | null;
+  providerInstances?: RecoveryScope["providerInstances"];
+  /** Set on the server's failover continuation, which shows only the account notice. */
+  resumeEpoch?: AccountEpoch;
   errorCode: string | null;
   resetAt: string | null;
   stoppedAt: string;
@@ -105,6 +110,8 @@ export function useUsageLimitRecoveryBannerItem(
           threadId: props.threadId,
           runId: props.runId,
           providerDriver: props.providerDriver ?? null,
+          providerInstances: props.providerInstances ?? [],
+          resumeEpoch: props.resumeEpoch ?? null,
         }
       : null,
     recoveryCommands,
@@ -113,6 +120,9 @@ export function useUsageLimitRecoveryBannerItem(
   const runNotices = [...phase2Notices, ...recoveryNotices.notices].filter(
     (notice) => notice.runId === props.runId,
   );
+  if (props.resumeEpoch !== undefined && !runNotices.some((notice) => notice.kind === "failover")) {
+    return null;
+  }
   return usageLimitRecoveryBannerItem(
     { ...props, resetPassed, displayPassed },
     runNotices,

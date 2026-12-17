@@ -4,6 +4,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createPhase2ControlCommands } from "@t3tools/client-runtime/phase2/control";
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
 import type {
+  AccountEpoch,
   EnvironmentId,
   FailoverStatus,
   FailoverStatusInput,
@@ -18,13 +19,11 @@ import { Atom, AsyncResult } from "effect/reactivity";
 import { createContext, useContext, useEffect, useState } from "react";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
+import type { ProviderInstanceEntry } from "../../providerInstances";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import {
-  phase2FailoverPoolsAtom,
-  type Phase2BannerNotice,
-  type Phase2Command,
-} from "../phase2UiState";
+import type { Phase2BannerNotice, Phase2Command } from "../phase2UiState";
 
+// Mirrors ReviewEdgeSummary from phase2.control.listReviewEdges until contracts carry it.
 export interface ReviewEdge {
   readonly edgeId: ParentEdgeId;
   readonly childThreadId: ThreadId;
@@ -71,6 +70,26 @@ export interface RecoveryScope {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerDriver: ProviderDriverKind | null;
+  /** The shown chat's provider entries; an account handle is its instance id. */
+  readonly providerInstances: ReadonlyArray<
+    Pick<ProviderInstanceEntry, "instanceId" | "driverKind" | "displayName">
+  >;
+  /** Epoch named by the server's failover-resume message, when the run continued. */
+  readonly resumeEpoch: AccountEpoch | null;
+}
+
+/** A user-visible account name, never an id or an email address. */
+function accountLabel(
+  entries: RecoveryScope["providerInstances"],
+  status: FailoverStatus,
+): string | undefined {
+  const entry = entries.find(
+    (candidate) =>
+      candidate.instanceId === status.activeHandleId &&
+      candidate.driverKind === status.providerDriver,
+  );
+  const label = entry?.displayName.trim();
+  return label && !label.includes("@") && label !== entry?.instanceId ? label : undefined;
 }
 
 const denied = Atom.make(false);
@@ -101,8 +120,11 @@ export function useRecoveryNotices(
   const getStatus = commands.getStatus;
   const mayList = useAtomValue(list?.permissionAtom(environmentId) ?? denied);
   const mayStatus = useAtomValue(getStatus?.permissionAtom(environmentId) ?? denied);
-  const pools = useAtomValue(phase2FailoverPoolsAtom);
-  const key = `${environmentId}\u0000${threadId}\u0000${runId}\u0000${providerDriver}`;
+  const resumeEpoch = scope?.resumeEpoch ?? null;
+  // Permissions are part of the key, so a revoked read hides its result at once.
+  const key = [environmentId, threadId, runId, providerDriver, resumeEpoch, mayList, mayStatus]
+    .map(String)
+    .join("\u0000");
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [settled, setSettled] = useState<Settled | null>(null);
 
@@ -178,20 +200,17 @@ export function useRecoveryNotices(
       },
     ];
   });
-  // Only a confirmed rotation of this very run names an account, and only by its pool label.
+  // Only a confirmed rotation of this very run names an account.
   const status = loaded.status;
-  const accountLabel =
-    status?.state === "ROTATED" &&
+  const label =
+    status !== null &&
+    status.state === "ROTATED" &&
     status.threadId === threadId &&
+    status.providerDriver === providerDriver &&
     status.activeRunId === runId &&
-    status.activeHandleId !== null
-      ? pools
-          .find(
-            (pool) =>
-              pool.environmentId === environmentId && pool.providerDriver === status.providerDriver,
-          )
-          ?.accounts.find((account) => account.handleId === status.activeHandleId)?.label
+    (resumeEpoch === null || status.accountEpoch === resumeEpoch)
+      ? accountLabel(scope?.providerInstances ?? [], status)
       : undefined;
-  if (accountLabel !== undefined) notices.push({ kind: "failover", runId, accountLabel });
+  if (label !== undefined) notices.push({ kind: "failover", runId, accountLabel: label });
   return { notices, settle, openChild };
 }

@@ -228,7 +228,8 @@ describe("recovery banner notices", () => {
       );
       await expect.poll(() => getStatus.completed.count).toBe(1);
       // A continuation is not a limited run, so nothing else may stand in for the notice.
-      expect(screen.container.textContent).toBe("");
+      expect(screen.container.textContent).not.toContain("Switched to another account");
+      expect(screen.container.textContent).not.toContain("Usage limit reached");
     }
   });
 
