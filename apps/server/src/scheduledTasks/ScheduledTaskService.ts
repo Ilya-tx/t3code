@@ -1,6 +1,7 @@
 import {
   CommandId,
   MessageId,
+  type MissedRunPolicy,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
   ScheduledTask,
@@ -72,8 +73,11 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  computeMissedSlots,
   currentFixedTimeSlot,
+  evaluateMissedRunSlots,
   isMissedFixedTimeRun,
+  isNormalDueRun,
   isSameSchedule,
   nextScheduledRunAt,
 } from "./Schedule.ts";
@@ -213,7 +217,11 @@ export type WebhookTriggerResult =
 const webhookFilters = (filters: ReadonlyArray<ScheduledTaskWebhookFilter> | undefined) =>
   filters?.length ? { filters } : {};
 
+const missedRunPolicyField = (policy: MissedRunPolicy | undefined) =>
+  policy === undefined ? {} : { missedRunPolicy: policy };
+
 const decodeTask = Schema.decodeUnknownEffect(ScheduledTask);
+const sameStoredSchedule = Schema.toEquivalence(ScheduledTask.fields.schedule);
 const decodeTaskId = Schema.decodeUnknownOption(ScheduledTaskId);
 const decodeScheduleJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ScheduledTask.fields.schedule),
@@ -604,6 +612,23 @@ export const layer = Layer.effect(
       ReadonlyMap<ScheduledTaskId, ReadonlyArray<number>>
     >(new Map());
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
+    interface PendingMissedRun {
+      readonly token: symbol;
+      readonly nextRunAt: string;
+      readonly schedule: ScheduledTask["schedule"];
+      readonly updatedAt: string;
+    }
+    const missedRunTimers = yield* FiberMap.make<ScheduledTaskId>();
+    const pendingMissedRuns = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingMissedRun>>(
+      new Map(),
+    );
+    const cancelPendingMissedRun = (id: ScheduledTaskId) =>
+      Ref.update(pendingMissedRuns, (current) => {
+        if (!current.has(id)) return current;
+        const next = new Map(current);
+        next.delete(id);
+        return next;
+      }).pipe(Effect.andThen(FiberMap.remove(missedRunTimers, id)));
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
@@ -1776,6 +1801,134 @@ export const layer = Layer.effect(
       if (updated.length > 0) yield* notifyChanged;
     });
 
+    const handleOptedInDueTask = Effect.fn("ScheduledTaskService.handleOptedInDueTask")(function* (
+      task: ScheduledTask,
+      dueAt: DateTime.DateTime,
+      now: DateTime.Zoned,
+    ) {
+      if (task.schedule.type === "webhook" || task.schedule.missedRunPolicy === undefined) {
+        return;
+      }
+      const policy = task.schedule.missedRunPolicy;
+      const scheduledSlots = computeMissedSlots({
+        schedule: task.schedule,
+        dueAt,
+        now,
+        graceMs: policy.graceMs,
+      });
+      if (isNormalDueRun(dueAt, now, scheduledSlots)) {
+        yield* cancelPendingMissedRun(task.id);
+        yield* runTask(task, "scheduled", undefined, dueAt);
+        return;
+      }
+
+      const evaluation = evaluateMissedRunSlots({
+        taskId: task.id,
+        now: iso(now),
+        scheduledSlots,
+        policy,
+      });
+
+      if (evaluation.selectedSlot === null) {
+        yield* cancelPendingMissedRun(task.id);
+        yield* rescheduleMissedRun(
+          task,
+          now,
+          policy.coalescePolicy === "skip" ? "missed_run_policy_skip" : "missed_run_policy_expired",
+          policy.coalescePolicy === "skip"
+            ? undefined
+            : "Missed a scheduled run because the server was not running at that time.",
+        );
+        return;
+      }
+
+      const selectedSlot = DateTime.make(evaluation.selectedSlot);
+      if (Option.isNone(selectedSlot)) return;
+
+      if (evaluation.spreadDelayMs <= 0) {
+        yield* cancelPendingMissedRun(task.id);
+        yield* runTask(task, "scheduled", undefined, selectedSlot.value);
+        return;
+      }
+
+      const expectedNextRunAt = task.nextRunAt;
+      if (expectedNextRunAt === null) return;
+      const expectedUpdatedAt = task.updatedAt;
+      const token = Symbol(task.id);
+
+      const claimed = yield* Ref.modify(pendingMissedRuns, (current) => {
+        const existing = current.get(task.id);
+        if (
+          existing !== undefined &&
+          existing.nextRunAt === expectedNextRunAt &&
+          sameStoredSchedule(existing.schedule, task.schedule) &&
+          existing.updatedAt === expectedUpdatedAt
+        ) {
+          return [false, current] as const;
+        }
+        const next = new Map(current);
+        next.set(task.id, {
+          token,
+          nextRunAt: expectedNextRunAt,
+          schedule: task.schedule,
+          updatedAt: expectedUpdatedAt,
+        });
+        return [true, next] as const;
+      });
+      if (!claimed) return;
+
+      const releaseClaim = Ref.update(pendingMissedRuns, (current) => {
+        if (current.get(task.id)?.token !== token) return current;
+        const next = new Map(current);
+        next.delete(task.id);
+        return next;
+      });
+
+      const selectedSlotIso = evaluation.selectedSlot;
+      const delayedDispatch = Effect.sleep(Duration.millis(evaluation.spreadDelayMs)).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const current = yield* findTask(task.id);
+            if (
+              current === null ||
+              !current.enabled ||
+              current.lastRunStatus === "running" ||
+              current.nextRunAt !== expectedNextRunAt ||
+              current.updatedAt !== expectedUpdatedAt ||
+              current.schedule.type === "webhook" ||
+              current.schedule.missedRunPolicy === undefined ||
+              current.schedule.missedRunPolicy.coalescePolicy === "skip" ||
+              !sameStoredSchedule(current.schedule, task.schedule)
+            ) {
+              return;
+            }
+            const wakeNowMs = yield* Clock.currentTimeMillis;
+            const slotMs = Date.parse(selectedSlotIso);
+            if (
+              !Number.isFinite(slotMs) ||
+              wakeNowMs < slotMs ||
+              wakeNowMs - slotMs > current.schedule.missedRunPolicy.graceMs
+            ) {
+              yield* dueTasks.invalidate;
+              return;
+            }
+            yield* runTask(current, "scheduled", undefined, selectedSlot.value);
+          }),
+        ),
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Delayed missed scheduled task run failed", {
+                taskId: task.id,
+                cause,
+              }),
+        ),
+        Effect.ensuring(releaseClaim),
+      );
+
+      yield* delayedDispatch.pipe(FiberMap.run(missedRunTimers, task.id), Effect.asVoid);
+    });
+
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
         const nowMs = yield* Clock.currentTimeMillis;
@@ -1811,6 +1964,9 @@ export const layer = Layer.effect(
           due,
           ({ task, dueAt }) =>
             Effect.suspend(() => {
+              if (task.schedule.type !== "webhook" && task.schedule.missedRunPolicy !== undefined) {
+                return handleOptedInDueTask(task, dueAt, now);
+              }
               // A missed slot does not skip a later one the server is back in time for.
               const slot = isMissedFixedTimeRun(task.schedule, dueAt, now)
                 ? currentFixedTimeSlot(task.schedule, now)
@@ -2087,6 +2243,15 @@ export const layer = Layer.effect(
       // Keep the existing next_run_at when the schedule itself is untouched:
       // editing a title or prompt must not postpone (or resurrect) a due
       // run — only schedule/enabled changes restart the clock.
+      const existingMissedRunPolicy =
+        existingTask !== null && existingTask.schedule.type !== "webhook"
+          ? existingTask.schedule.missedRunPolicy
+          : undefined;
+      const resolveMissedRunPolicy = (
+        inputPolicy: MissedRunPolicy | null | undefined,
+      ): MissedRunPolicy | undefined =>
+        inputPolicy === undefined ? existingMissedRunPolicy : (inputPolicy ?? undefined);
+
       const schedule: ScheduledTask["schedule"] =
         input.schedule.type === "webhook"
           ? {
@@ -2116,8 +2281,25 @@ export const layer = Layer.effect(
               ),
             }
           : input.schedule.type === "once"
-            ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
-            : input.schedule;
+            ? {
+                type: "once",
+                runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)),
+                ...missedRunPolicyField(resolveMissedRunPolicy(input.schedule.missedRunPolicy)),
+              }
+            : input.schedule.type === "interval"
+              ? {
+                  type: "interval",
+                  everyMs: input.schedule.everyMs,
+                  ...missedRunPolicyField(resolveMissedRunPolicy(input.schedule.missedRunPolicy)),
+                }
+              : {
+                  type: "fixed_time",
+                  timeOfDay: input.schedule.timeOfDay,
+                  ...(input.schedule.weekdays === undefined
+                    ? {}
+                    : { weekdays: input.schedule.weekdays }),
+                  ...missedRunPolicyField(resolveMissedRunPolicy(input.schedule.missedRunPolicy)),
+                };
       let webhook;
       if (input.schedule.type === "webhook") {
         const existing = existingTask === null ? null : yield* findWebhookCredentials(id);
@@ -2201,6 +2383,7 @@ export const layer = Layer.effect(
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
+      yield* cancelPendingMissedRun(id);
       yield* notifyChanged;
       return { task: (yield* findTask(id)) ?? task };
     });
@@ -2248,6 +2431,7 @@ export const layer = Layer.effect(
       if (updated.length === 0) {
         return yield* taskError("Schedule task not found.", { taskId: input.id });
       }
+      yield* cancelPendingMissedRun(input.id);
       yield* notifyChanged;
       return {
         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
@@ -2288,6 +2472,7 @@ export const layer = Layer.effect(
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
       deleteRow(input.id).pipe(
+        Effect.andThen(cancelPendingMissedRun(input.id)),
         Effect.andThen(forgetWebhookTask(input.id)),
         Effect.andThen(notifyChanged),
         Effect.as({ id: input.id }),
@@ -2315,9 +2500,12 @@ export const layer = Layer.effect(
             taskError("Could not delete thread's schedule tasks.", { cause }),
           ),
         );
-      yield* Effect.forEach(removed, ({ task_id }) => forgetWebhookTask(task_id), {
-        discard: true,
-      });
+      yield* Effect.forEach(
+        removed,
+        ({ task_id }) =>
+          cancelPendingMissedRun(task_id).pipe(Effect.andThen(forgetWebhookTask(task_id))),
+        { discard: true },
+      );
       if (removed.length > 0) yield* notifyChanged;
     });
 
@@ -2346,6 +2534,7 @@ export const layer = Layer.effect(
           taskId: input.id,
         });
       }
+      yield* cancelPendingMissedRun(task.id);
       return yield* runTask(task, "manual").pipe(
         Effect.mapError((cause) =>
           isScheduledTaskError(cause)

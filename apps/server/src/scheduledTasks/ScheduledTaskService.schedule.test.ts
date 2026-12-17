@@ -661,3 +661,529 @@ it.effect("a dispatch that never returns does not stop other due tasks", () =>
     }).pipe(Effect.provide(serviceLayer));
   }),
 );
+
+it.effect(
+  "persists opt-in missedRunPolicy across upsert/list, preserves omission on unrelated edits, allows explicit clear, and runs normal due slots on time",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const launched = yield* Deferred.make<string>();
+      const serviceLayer = makeScheduledTaskServiceLayer({
+        decorateLaunch: (real) => ({
+          ...real,
+          isNonGitProject: () => Effect.succeed(false),
+          launch: (input) =>
+            Deferred.succeed(launched, input.title).pipe(
+              Effect.as(makeStubLaunchResult(ThreadId.make("thread-policy-normal"), input)),
+            ),
+        }),
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const policy = {
+          graceMs: 600_000,
+          spreadMs: 25_000,
+          coalescePolicy: "skip" as const,
+        };
+        const projectId = ProjectId.make("project-missed-policy-crud");
+        const baseFields = {
+          prompt: "Check deployment health.",
+          enabled: true,
+          projectId,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+
+        const { task: optedIn } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: "scheduled-task:policy-interval",
+            title: "Opted-in interval",
+            schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: policy },
+          }),
+        );
+        const { task: fixedTask } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: "scheduled-task:policy-fixed",
+            title: "Opted-in fixed",
+            schedule: { type: "fixed_time", timeOfDay: "09:30", missedRunPolicy: policy },
+          }),
+        );
+        const { task: onceTask } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: "scheduled-task:policy-once",
+            title: "Opted-in once",
+            schedule: {
+              type: "once",
+              runAt: "2026-07-01T10:00:00.000Z",
+              missedRunPolicy: policy,
+            },
+          }),
+        );
+        const { task: ordinary } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: "scheduled-task:policy-ordinary",
+            title: "Ordinary interval",
+            schedule: { type: "interval", everyMs: 120_000 },
+          }),
+        );
+
+        const listed = (yield* service.list()).tasks;
+        expect(listed.find((t) => t.id === optedIn.id)?.schedule).toEqual({
+          type: "interval",
+          everyMs: 60_000,
+          missedRunPolicy: policy,
+        });
+        expect(listed.find((t) => t.id === fixedTask.id)?.schedule).toEqual({
+          type: "fixed_time",
+          timeOfDay: "09:30",
+          missedRunPolicy: policy,
+        });
+        expect(listed.find((t) => t.id === onceTask.id)?.schedule).toEqual({
+          type: "once",
+          runAt: "2026-07-01T10:00:00.000Z",
+          missedRunPolicy: policy,
+        });
+        const listedOrdinary = listed.find((t) => t.id === ordinary.id);
+        expect(listedOrdinary?.schedule).toEqual({ type: "interval", everyMs: 120_000 });
+        expect("missedRunPolicy" in (listedOrdinary?.schedule ?? {})).toBe(false);
+
+        // Older clients omit missedRunPolicy on unrelated edits; the stored policy and cadence stay.
+        const { task: edited } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: optedIn.id,
+            title: "Opted-in interval renamed",
+            schedule: { type: "interval", everyMs: 60_000 },
+          }),
+        );
+        expect(edited.schedule).toEqual({
+          type: "interval",
+          everyMs: 60_000,
+          missedRunPolicy: policy,
+        });
+        expect(edited.nextRunAt).toBe(optedIn.nextRunAt);
+
+        // A normal on-time tick still executes despite coalescePolicy: "skip" and spreadMs > 0.
+        yield* TestClock.adjust("61 seconds");
+        expect(yield* Deferred.await(launched)).toBe("Opted-in interval renamed");
+        const settled = yield* service.findSettled(optedIn.id);
+        expect(settled?.runCount).toBe(1);
+        expect(settled?.nextRunAt).toBe("2026-07-01T09:02:00.000Z");
+
+        // Passing null explicitly clears missedRunPolicy.
+        const { task: cleared } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...baseFields,
+            id: optedIn.id,
+            title: "Opted-in interval cleared",
+            schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: null },
+          }),
+        );
+        expect(cleared.schedule).toEqual({ type: "interval", everyMs: 60_000 });
+        expect("missedRunPolicy" in cleared.schedule).toBe(false);
+        const afterClear = (yield* service.list()).tasks.find((t) => t.id === optedIn.id);
+        expect(afterClear?.schedule).toEqual({ type: "interval", everyMs: 60_000 });
+        expect("missedRunPolicy" in (afterClear?.schedule ?? {})).toBe(false);
+      }).pipe(Effect.provide(serviceLayer));
+    }),
+);
+
+it.effect(
+  "coalesces five missed intervals per missedRunPolicy through the registered scheduler, preserves cadence and receipts, and moves skip/expired to future",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<
+        ReadonlyArray<{ readonly title: string; readonly commandId: string }>
+      >([]);
+      const latestLaunched = yield* Deferred.make<void>();
+      const runOnceLaunched = yield* Deferred.make<void>();
+      const ordinaryLaunched = yield* Deferred.make<void>();
+      const spreadLaunched = yield* Deferred.make<void>();
+
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.update(launches, (items) => [
+                      ...items,
+                      { title: input.title, commandId: input.commandId },
+                    ]).pipe(
+                      Effect.tap(() =>
+                        input.title === "Missed latest"
+                          ? Deferred.succeed(latestLaunched, undefined)
+                          : input.title === "Missed run_once"
+                            ? Deferred.succeed(runOnceLaunched, undefined)
+                            : input.title === "Ordinary interval"
+                              ? Deferred.succeed(ordinaryLaunched, undefined)
+                              : input.title === "Missed spread"
+                                ? Deferred.succeed(spreadLaunched, undefined)
+                                : Effect.void,
+                      ),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      const latestId = ScheduledTaskId.make("scheduled-task:missed-latest");
+      const runOnceId = ScheduledTaskId.make("scheduled-task:missed-run-once");
+      // Deterministic FNV-1a spreadDelayMs for this id with spreadMs=25_000 is 21_624ms.
+      const spreadId = ScheduledTaskId.make("scheduled-task:missed-spread-2");
+      const skipId = ScheduledTaskId.make("scheduled-task:missed-skip");
+      const expiredIntervalId = ScheduledTaskId.make("scheduled-task:missed-expired-interval");
+      const expiredOnceId = ScheduledTaskId.make("scheduled-task:missed-expired-once");
+      const ordinaryId = ScheduledTaskId.make("scheduled-task:missed-ordinary");
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const projectId = ProjectId.make("project-five-missed");
+          const base = {
+            prompt: "Run scheduled check.",
+            enabled: true,
+            projectId,
+            workspaceStrategy: { type: "root" as const },
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+          };
+
+          for (const entry of [
+            {
+              id: latestId,
+              title: "Missed latest",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+              },
+            },
+            {
+              id: runOnceId,
+              title: "Missed run_once",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "run_once" },
+              },
+            },
+            {
+              id: spreadId,
+              title: "Missed spread",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 600_000, spreadMs: 25_000, coalescePolicy: "latest" },
+              },
+            },
+            {
+              id: skipId,
+              title: "Missed skip",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "skip" },
+              },
+            },
+            {
+              id: expiredIntervalId,
+              title: "Missed expired interval",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 10_000, spreadMs: 0, coalescePolicy: "latest" },
+              },
+            },
+            {
+              id: expiredOnceId,
+              title: "Missed expired once",
+              schedule: {
+                type: "once",
+                runAt: "2026-07-01T09:01:00.000Z",
+                missedRunPolicy: { graceMs: 60_000, spreadMs: 0, coalescePolicy: "latest" },
+              },
+            },
+            {
+              id: ordinaryId,
+              title: "Ordinary interval",
+              schedule: { type: "interval", everyMs: 60_000 },
+            },
+          ]) {
+            yield* service.upsert(yield* decodeUpsertInput({ ...base, ...entry }));
+          }
+        }),
+      );
+
+      // Server is off across five missed 1-minute slots: 09:01, 09:02, 09:03, 09:04, 09:05.
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:05:30.000Z"));
+      const afterRestart = yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* Effect.all([
+            Deferred.await(latestLaunched),
+            Deferred.await(runOnceLaunched),
+            Deferred.await(ordinaryLaunched),
+            service.subscribeList().pipe(
+              Stream.filter(({ tasks }) => {
+                const byId = new Map(tasks.map((t) => [t.id, t]));
+                return (
+                  byId.get(skipId)?.nextRunAt !== "2026-07-01T09:01:00.000Z" &&
+                  byId.get(expiredIntervalId)?.nextRunAt !== "2026-07-01T09:01:00.000Z" &&
+                  byId.get(expiredOnceId)?.nextRunAt === null
+                );
+              }),
+              Stream.runHead,
+            ),
+          ]);
+
+          // Advance one 5s scheduler tick before spreadDelayMs (21.624s) elapses.
+          yield* TestClock.adjust("5 seconds");
+          const beforeSpreadLaunches = yield* Ref.get(launches);
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Missed spread"),
+          ).toHaveLength(0);
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Missed latest"),
+          ).toHaveLength(1);
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Missed run_once"),
+          ).toHaveLength(1);
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Ordinary interval"),
+          ).toHaveLength(1);
+          expect(beforeSpreadLaunches.filter((item) => item.title === "Missed skip")).toHaveLength(
+            0,
+          );
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Missed expired interval"),
+          ).toHaveLength(0);
+          expect(
+            beforeSpreadLaunches.filter((item) => item.title === "Missed expired once"),
+          ).toHaveLength(0);
+
+          // Advance past spreadDelayMs while staying before the 09:06:00Z slot.
+          yield* TestClock.adjust("24 seconds");
+          yield* Deferred.await(spreadLaunched);
+
+          const [latest, runOnce, spread, skipped, expiredInterval, expiredOnce, ordinary] =
+            yield* Effect.all([
+              service.findSettled(latestId),
+              service.findSettled(runOnceId),
+              service.findSettled(spreadId),
+              service.findSettled(skipId),
+              service.findSettled(expiredIntervalId),
+              service.findSettled(expiredOnceId),
+              service.findSettled(ordinaryId),
+            ]);
+          return {
+            latest,
+            runOnce,
+            spread,
+            skipped,
+            expiredInterval,
+            expiredOnce,
+            ordinary,
+            finalLaunches: yield* Ref.get(launches),
+          };
+        }),
+      );
+
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed latest"),
+      ).toHaveLength(1);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed run_once"),
+      ).toHaveLength(1);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed spread"),
+      ).toHaveLength(1);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Ordinary interval"),
+      ).toHaveLength(1);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed skip"),
+      ).toHaveLength(0);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed expired interval"),
+      ).toHaveLength(0);
+      expect(
+        afterRestart.finalLaunches.filter((item) => item.title === "Missed expired once"),
+      ).toHaveLength(0);
+
+      for (const launch of afterRestart.finalLaunches) {
+        expect(launch.commandId.endsWith(":scheduled")).toBe(true);
+      }
+
+      // Cadence stays aligned to :00 and skip/expired rows advance instead of staying stuck.
+      expect(afterRestart.latest?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(afterRestart.runOnce?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(afterRestart.spread?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(afterRestart.skipped?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(afterRestart.skipped?.runCount).toBe(0);
+      expect(afterRestart.expiredInterval?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(afterRestart.expiredInterval?.runCount).toBe(0);
+      expect(afterRestart.expiredOnce?.nextRunAt).toBeNull();
+      expect(afterRestart.expiredOnce?.runCount).toBe(0);
+      expect(afterRestart.ordinary?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "cancels pending spread dispatch on disable or edit during spread without double fire",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const controlLaunched = yield* Deferred.make<void>();
+
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.update(launches, (items) => [...items, input.title]).pipe(
+                      Effect.tap(() =>
+                        input.title === "Spread control"
+                          ? Deferred.succeed(controlLaunched, undefined)
+                          : Effect.void,
+                      ),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      // All four ids have deterministic spreadDelayMs in [13.8s, 21.7s] for spreadMs=25_000.
+      const disableId = ScheduledTaskId.make("scheduled-task:spread-disable-4");
+      const editScheduleId = ScheduledTaskId.make("scheduled-task:spread-edit-6");
+      const editSkipId = ScheduledTaskId.make("scheduled-task:spread-skip-3");
+      const controlId = ScheduledTaskId.make("scheduled-task:spread-control-6");
+      const projectId = ProjectId.make("project-spread-cancel");
+      const spreadPolicy = {
+        graceMs: 600_000,
+        spreadMs: 25_000,
+        coalescePolicy: "latest" as const,
+      };
+      const base = {
+        prompt: "Run spread check.",
+        enabled: true,
+        projectId,
+        workspaceStrategy: { type: "root" as const },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          for (const entry of [
+            { id: disableId, title: "Spread disable" },
+            { id: editScheduleId, title: "Spread edit schedule" },
+            { id: editSkipId, title: "Spread edit skip" },
+            { id: controlId, title: "Spread control" },
+          ]) {
+            yield* service.upsert(
+              yield* decodeUpsertInput({
+                ...base,
+                ...entry,
+                schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: spreadPolicy },
+              }),
+            );
+          }
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:05:30.000Z"));
+      const outcome = yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* TestClock.adjust("5 seconds");
+          expect(yield* Ref.get(launches)).toEqual([]);
+
+          yield* service.setEnabled({ id: disableId, enabled: false });
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: editScheduleId,
+              title: "Spread edit schedule",
+              schedule: { type: "interval", everyMs: 120_000, missedRunPolicy: spreadPolicy },
+            }),
+          );
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: editSkipId,
+              title: "Spread edit skip",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { ...spreadPolicy, coalescePolicy: "skip" },
+              },
+            }),
+          );
+
+          yield* TestClock.adjust("24 seconds");
+          yield* Deferred.await(controlLaunched);
+          yield* service.subscribeList().pipe(
+            Stream.filter(
+              ({ tasks }) =>
+                tasks.find((t) => t.id === editSkipId)?.nextRunAt === "2026-07-01T09:06:00.000Z",
+            ),
+            Stream.runHead,
+          );
+
+          const [disabled, editedSchedule, editedSkip, control] = yield* Effect.all([
+            service.findSettled(disableId),
+            service.findSettled(editScheduleId),
+            service.findSettled(editSkipId),
+            service.findSettled(controlId),
+          ]);
+          return { disabled, editedSchedule, editedSkip, control };
+        }),
+      );
+
+      expect(yield* Ref.get(launches)).toEqual(["Spread control"]);
+      expect(outcome.disabled?.enabled).toBe(false);
+      expect(outcome.disabled?.nextRunAt).toBeNull();
+      expect(Date.parse(outcome.editedSchedule?.nextRunAt ?? "")).toBeGreaterThan(
+        Date.parse("2026-07-01T09:06:00.000Z"),
+      );
+      expect(outcome.editedSkip?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(outcome.control?.runCount).toBe(1);
+      expect(outcome.control?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

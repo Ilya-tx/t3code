@@ -73,7 +73,6 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
-import * as MissedRunWorker from "../phase2/automation/MissedRunWorker.ts";
 import * as Phase2Layers from "../phase2/Phase2Layers.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
@@ -456,7 +455,6 @@ export const layerProduction = Layer.mergeAll(
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
   ),
-  MissedRunWorker.layer.pipe(Layer.provide(layerScheduledTaskProvided)),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),

@@ -1,8 +1,25 @@
-import { MIN_SCHEDULED_TASK_INTERVAL_MS, type ScheduledTaskSchedule } from "@t3tools/contracts";
+import {
+  type EvaluateMissedRunsInput,
+  type EvaluateMissedRunsResult,
+  type IsoDateTime,
+  MIN_SCHEDULED_TASK_INTERVAL_MS,
+  type ScheduledTaskSchedule,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
+const MAX_MISSED_RUN_SLOTS = 256;
+const FIXED_TIME_LOOKBACK_BUFFER_WEEKS = 3;
+const MAX_FIXED_TIME_SCAN = MAX_MISSED_RUN_SLOTS + 64;
+// Covers the 5s scheduler tick plus minor jitter so normal on-time runs bypass missed-run handling.
+const NORMAL_DUE_TOLERANCE_MS = 6_000;
+
+export type NonWebhookScheduledTaskSchedule = Exclude<
+  ScheduledTaskSchedule,
+  { readonly type: "webhook" }
+>;
 
 export function parseTimeOfDay(value: string): { hour: number; minute: number } | null {
   const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
@@ -111,4 +128,117 @@ export function currentFixedTimeSlot(
     DateTime.subtract(now, { milliseconds: MISSED_FIXED_TIME_GRACE_MS + 1 }),
   );
   return slot !== null && DateTime.toEpochMillis(slot) <= DateTime.toEpochMillis(now) ? slot : null;
+}
+
+function deterministicSpreadDelayMs(taskId: string, spreadMs: number): number {
+  if (spreadMs <= 0) return 0;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < taskId.length; index += 1) {
+    hash ^= taskId.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash % (spreadMs + 1);
+}
+
+/** Bounded list of overdue occurrences up to `now`, keeping the newest 256 slots. */
+export function computeMissedSlots(input: {
+  readonly schedule: NonWebhookScheduledTaskSchedule;
+  readonly dueAt: DateTime.DateTime;
+  readonly now: DateTime.DateTime;
+  readonly graceMs: number;
+}): ReadonlyArray<IsoDateTime> {
+  const dueAtMs = DateTime.toEpochMillis(input.dueAt);
+  const nowMs = DateTime.toEpochMillis(input.now);
+  if (!Number.isFinite(dueAtMs) || !Number.isFinite(nowMs) || dueAtMs > nowMs) {
+    return [];
+  }
+
+  if (input.schedule.type === "once") {
+    return [DateTime.formatIso(DateTime.toUtc(input.dueAt))];
+  }
+
+  if (input.schedule.type === "interval") {
+    const stepMs = effectiveIntervalMs(input.schedule.everyMs);
+    const totalSlots = Math.floor((nowMs - dueAtMs) / stepMs) + 1;
+    const startIndex = Math.max(0, totalSlots - MAX_MISSED_RUN_SLOTS);
+    const slots: Array<IsoDateTime> = [];
+    for (let index = startIndex; index < totalSlots; index += 1) {
+      slots.push(DateTime.formatIso(DateTime.makeUnsafe(dueAtMs + index * stepMs)));
+    }
+    return slots;
+  }
+
+  const uniqueWeekdays =
+    input.schedule.weekdays && input.schedule.weekdays.length > 0
+      ? new Set(input.schedule.weekdays)
+      : null;
+  const slotsPerWeek = uniqueWeekdays === null ? 7 : uniqueWeekdays.size;
+  const lookbackWeeks =
+    Math.ceil(MAX_MISSED_RUN_SLOTS / slotsPerWeek) + FIXED_TIME_LOOKBACK_BUFFER_WEEKS;
+  const windowStartMs = nowMs - lookbackWeeks * 7 * DAY_MS;
+  const nowZoned = DateTime.setZone(input.now, DateTime.zoneMakeLocal());
+  const earliestRelevantMs = Math.max(dueAtMs, nowMs - input.graceMs, windowStartMs);
+  let cursor: DateTime.DateTime | null =
+    dueAtMs >= earliestRelevantMs
+      ? DateTime.setZone(input.dueAt, nowZoned.zone)
+      : nextScheduledRunAt(
+          input.schedule,
+          DateTime.setZone(DateTime.makeUnsafe(earliestRelevantMs - 1), nowZoned.zone),
+        );
+  const slots: Array<IsoDateTime> = [];
+  let steps = 0;
+  while (
+    cursor !== null &&
+    DateTime.toEpochMillis(cursor) <= nowMs &&
+    steps < MAX_FIXED_TIME_SCAN
+  ) {
+    slots.push(DateTime.formatIso(DateTime.toUtc(cursor)));
+    steps += 1;
+    const next = nextScheduledRunAt(input.schedule, cursor);
+    if (next === null || DateTime.toEpochMillis(next) <= DateTime.toEpochMillis(cursor)) {
+      break;
+    }
+    cursor = next;
+  }
+  return slots.length > MAX_MISSED_RUN_SLOTS
+    ? slots.slice(slots.length - MAX_MISSED_RUN_SLOTS)
+    : slots;
+}
+
+export function evaluateMissedRunSlots(input: EvaluateMissedRunsInput): EvaluateMissedRunsResult {
+  const nowMs = Date.parse(input.now);
+  const eligible = input.scheduledSlots
+    .map((slotIso) => ({ iso: slotIso, ms: Date.parse(slotIso) }))
+    .filter(
+      ({ ms }) =>
+        Number.isFinite(ms) &&
+        Number.isFinite(nowMs) &&
+        ms <= nowMs &&
+        nowMs - ms <= input.policy.graceMs,
+    )
+    .toSorted((left, right) => left.ms - right.ms);
+
+  const coalescedCount = eligible.length;
+  let selectedSlot: IsoDateTime | null = null;
+  if (coalescedCount > 0 && input.policy.coalescePolicy !== "skip") {
+    const picked =
+      input.policy.coalescePolicy === "latest" ? eligible[coalescedCount - 1] : eligible[0];
+    selectedSlot = picked?.iso ?? null;
+  }
+
+  return {
+    taskId: input.taskId,
+    coalescedCount,
+    selectedSlot,
+    spreadDelayMs: deterministicSpreadDelayMs(input.taskId, input.policy.spreadMs),
+  };
+}
+
+export function isNormalDueRun(
+  dueAt: DateTime.DateTime,
+  now: DateTime.DateTime,
+  scheduledSlots: ReadonlyArray<IsoDateTime>,
+): boolean {
+  const latenessMs = DateTime.toEpochMillis(now) - DateTime.toEpochMillis(dueAt);
+  return scheduledSlots.length === 1 && latenessMs >= 0 && latenessMs <= NORMAL_DUE_TOLERANCE_MS;
 }
