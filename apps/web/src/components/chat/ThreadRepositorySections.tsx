@@ -99,6 +99,9 @@ const RepositorySection = memo(function RepositorySection(props: {
     }),
   );
   const summary = repositorySectionSummary(status.data);
+  const showsPullRequestWithCounts = Boolean(
+    summary?.isRepository && summary.pullRequest && summary.changedFiles > 0,
+  );
   const expandable = props.showActions || props.removable;
   const expanded = props.expanded && expandable;
   const Chevron = expanded ? ChevronDownIcon : ChevronRightIcon;
@@ -117,6 +120,7 @@ const RepositorySection = memo(function RepositorySection(props: {
         size="sm"
         variant="ghost"
         part="row"
+        multiline={showsPullRequestWithCounts}
         {...(expandable
           ? {
               "aria-expanded": expanded,
