@@ -130,15 +130,21 @@ const RepositorySection = memo(function RepositorySection(props: {
           aria-hidden
         />
         <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-          <span dir={textDirection(props.name)} className="max-w-2/3 shrink-0 truncate">
-            {props.name}
-          </span>
-          <span className="min-w-0 truncate font-normal text-muted-foreground">
-            {summary === null
-              ? (status.error ?? "")
-              : !summary.isRepository
-                ? gt`Not a Git repository`
-                : (summary.branch ?? gt`Detached HEAD`)}
+          {/* One text run: the branch clips before the name does, and the counts never clip. */}
+          <span className="min-w-0 flex-1 truncate">
+            <span
+              dir={textDirection(props.name)}
+              className="inline-block max-w-2/3 truncate align-bottom"
+            >
+              {props.name}
+            </span>
+            <span className="ms-1.5 font-normal text-muted-foreground">
+              {summary === null
+                ? (status.error ?? "")
+                : !summary.isRepository
+                  ? gt`Not a Git repository`
+                  : (summary.branch ?? gt`Detached HEAD`)}
+            </span>
           </span>
           {summary?.isRepository ? (
             <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
