@@ -146,7 +146,7 @@ const RepositorySection = memo(function RepositorySection(props: {
             </span>
           </span>
           {summary?.isRepository ? (
-            <span className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono tabular-nums">
+            <span className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono leading-none tabular-nums">
               {summary.pullRequest ? (
                 <span className="font-sans font-normal text-muted-foreground">
                   #{summary.pullRequest.number}
