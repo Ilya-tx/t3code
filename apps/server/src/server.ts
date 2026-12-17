@@ -115,6 +115,7 @@ import * as ProviderHostPathWatcher from "./provider/ProviderHostPathWatcher.ts"
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as Phase2Layers from "./phase2/Phase2Layers.ts";
+import * as Phase2Control from "./phase2/control/service.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
@@ -791,9 +792,8 @@ const layerServerRestart = Layer.effect(
 );
 
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
-  // Built after layerOrchestrationApplication so TaskControlService sees live OrchestratorV2,
-  // SecretRequests, SecretResolver, ServerSettingsService, and ChildProcessSpawner.
-  Phase2Layers.layerControl,
+  // Keep live approval dispatch available without granting host secret execution.
+  Phase2Control.layer,
   AgentAwarenessRelay.layer,
   ProviderHostPathWatcher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
   HeldHooksWaker.layer,
