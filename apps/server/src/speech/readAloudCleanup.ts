@@ -27,10 +27,11 @@ export class ReadAloudCleanup extends Context.Service<
   }
 >()("t3/speech/readAloudCleanup") {}
 
-const make = Effect.gen(function* () {
+export const make = Effect.fnUntraced(function* (
+  generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
+) {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const fileSystem = yield* FileSystem.FileSystem;
-  const textGeneration = yield* TextGeneration.TextGeneration;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
 
   const rewrite = Effect.fn("ReadAloudCleanup.rewrite")(function* (input: ReadAloudPrepareRequest) {
@@ -41,7 +42,7 @@ const make = Effect.gen(function* () {
       (mode === "custom" ? customInstructions.trim() : "") || DEFAULT_READ_ALOUD_CLEANUP_PROMPT;
     // Providers run in a working directory; cleanup must not read a checkout.
     const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-read-aloud-" });
-    const generated = yield* textGeneration.generateTranscriptionPostProcessing({
+    const generated = yield* generate({
       cwd,
       // Code never reaches the model, whichever client sent the reply.
       prompt: buildReadAloudCleanupPrompt(instructions, omitCodeBlocks(input.text)),
@@ -75,4 +76,9 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(ReadAloudCleanup, make);
+export const layer = Layer.effect(
+  ReadAloudCleanup,
+  Effect.flatMap(TextGeneration.TextGeneration, (service) =>
+    make(service.generateTranscriptionPostProcessing),
+  ),
+);

@@ -15,7 +15,6 @@ import { TestClock } from "effect/testing";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ReadAloudCleanup from "./readAloudCleanup.ts";
 
 const REPLY =
@@ -30,28 +29,13 @@ const request = (
   },
 ): ReadAloudPrepareRequest => ({ text, options: { readAloudCleanupPrompt: prompt } });
 
-const makeTextGeneration = (
-  generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
-) =>
-  Layer.succeed(
-    TextGeneration.TextGeneration,
-    TextGeneration.TextGeneration.of({
-      generateCommitMessage: () => Effect.die("not used"),
-      generatePrContent: () => Effect.die("not used"),
-      generateBranchName: () => Effect.die("not used"),
-      generateThreadTitle: () => Effect.die("not used"),
-      generateReviewGuide: () => Effect.die("not used"),
-      generateTranscriptionPostProcessing: generate,
-    }),
-  );
-
 const cleanupWith = (
-  generate: TextGeneration.TextGeneration["Service"]["generateTranscriptionPostProcessing"],
+  generate: Parameters<typeof ReadAloudCleanup.make>[0],
+  settings = ServerSettings.ServerSettingsService.layerTest(),
 ) =>
-  ReadAloudCleanup.layer.pipe(
-    Layer.provide(makeTextGeneration(generate)),
+  Layer.effect(ReadAloudCleanup.ReadAloudCleanup, ReadAloudCleanup.make(generate)).pipe(
     Layer.provide(ProviderRegistry.layerEmpty),
-    Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+    Layer.provide(settings),
     Layer.provide(NodeServices.layer),
   );
 
@@ -159,19 +143,12 @@ it.effect("uses the configured cleanup model", () =>
     const used = yield* Ref.make<unknown>(null);
     yield* prepare(request(REPLY)).pipe(
       Effect.provide(
-        ReadAloudCleanup.layer.pipe(
-          Layer.provide(
-            makeTextGeneration((input) =>
-              Ref.set(used, input.modelSelection).pipe(Effect.as({ transcription: "Done." })),
-            ),
-          ),
-          Layer.provide(ProviderRegistry.layerEmpty),
-          Layer.provide(
-            ServerSettings.ServerSettingsService.layerTest({
-              textGenerationModelSelection: selection,
-            }),
-          ),
-          Layer.provide(NodeServices.layer),
+        cleanupWith(
+          (input) =>
+            Ref.set(used, input.modelSelection).pipe(Effect.as({ transcription: "Done." })),
+          ServerSettings.ServerSettingsService.layerTest({
+            textGenerationModelSelection: selection,
+          }),
         ),
       ),
     );
