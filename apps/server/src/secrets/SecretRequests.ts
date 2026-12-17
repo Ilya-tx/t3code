@@ -83,6 +83,10 @@ export class SecretRequests extends Context.Service<
       readonly ref: SecretRef;
       readonly projectId: ProjectId;
     }) => Effect.Effect<string, SecretRequestError>;
+    readonly consumeMany?: (input: {
+      readonly refs: ReadonlyArray<SecretRef>;
+      readonly projectId: ProjectId;
+    }) => Effect.Effect<ReadonlyMap<SecretRef, string>, SecretRequestError>;
     /** Moves a saved `file` request's values to owner-only files, one per field. */
     readonly saveToFile: (input: {
       readonly threadId: ThreadId;
@@ -318,6 +322,38 @@ const make = Effect.gen(function* () {
     return value;
   });
 
+  const consumeMany: NonNullable<SecretRequests["Service"]["consumeMany"]> = Effect.fn(
+    "SecretRequests.consumeMany",
+  )(
+    function* (input) {
+      const uniqueRefs = Array.from(new Set(input.refs));
+      if (uniqueRefs.length === 0) {
+        return yield* new SecretRequestError({ reason: "invalid_ref" });
+      }
+      // Validate and read every project-bound ref before deleting any so a missing,
+      // wrong-project, or expired ref never partially burns earlier one-use refs.
+      const resolved = new Map<SecretRef, string>();
+      for (const ref of uniqueRefs) {
+        const value = yield* readRef({ ref, projectId: input.projectId });
+        if (value.length === 0) {
+          return yield* new SecretRequestError({ reason: "ref_unavailable" });
+        }
+        resolved.set(ref, value);
+      }
+      for (const ref of uniqueRefs) {
+        if (!(yield* removeLogged(storeName(ref)))) {
+          return yield* new SecretRequestError({ reason: "consume_failed" });
+        }
+      }
+      return resolved as ReadonlyMap<SecretRef, string>;
+    },
+    consumeLock.withPermits(1),
+    Effect.tap(() => Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "used" })),
+    Effect.tapError(() =>
+      Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "rejected" }),
+    ),
+  );
+
   const writeSecretFile = (dir: string, file: string, value: string) => {
     const partial = `${file}.partial`;
     return fileSystem.makeDirectory(dir, { recursive: true, mode: 0o700 }).pipe(
@@ -455,7 +491,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
+  return SecretRequests.of({ answer, savedRef, consume, consumeMany, saveToFile, savePasted });
 });
 
 export const layer = Layer.effect(SecretRequests, make);

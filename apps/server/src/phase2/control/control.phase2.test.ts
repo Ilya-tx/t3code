@@ -7,8 +7,10 @@ import {
   type OwnerOnlyAction,
   ParentEdgeId,
   type ParentEdgeState,
+  ProjectId,
   RuntimeRequestId,
   SecretRef,
+  SecretRequestError,
   StaleLeaseError,
   type TaskControlError,
   ThreadId,
@@ -26,7 +28,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import { makeSqlStatementCounter } from "../../../benchmarks/SqlStatementCounter.integration.ts";
+import * as Guard from "../../guard/Guard.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as ControlService from "./service.ts";
 
 const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
@@ -105,9 +109,48 @@ const makeTestSecretMcpExecutorLayer = () =>
     }),
   );
 
+const DEFAULT_TEST_PROJECT_ID = ProjectId.make("project-phase2-control-test");
+
+const makeAllowGuardLayer = () =>
+  Layer.succeed(
+    Guard.Guard,
+    Guard.Guard.of({
+      active: Effect.succeed(true),
+      instructions: () => Effect.succeed(""),
+      check: () => Effect.succeed({ verdict: "allow" }),
+      answered: () => Effect.succeed({ verdict: "allow" }),
+      checkMcp: () => Effect.succeed({ verdict: "allow" }),
+    }),
+  );
+
+const makeSyntheticSecretRequestsLayer = (projectId: ProjectId = DEFAULT_TEST_PROJECT_ID) =>
+  Layer.succeed(
+    SecretRequests.SecretRequests,
+    SecretRequests.SecretRequests.of({
+      answer: () => Effect.void,
+      savedRef: () => Effect.succeedNone,
+      consume: ({ projectId: reqProjectId }) =>
+        reqProjectId === projectId
+          ? Effect.succeed("synthetic-control-phase2-secret")
+          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+      consumeMany: ({ refs, projectId: reqProjectId }) =>
+        reqProjectId === projectId
+          ? Effect.succeed(new Map(refs.map((ref) => [ref, "synthetic-control-phase2-secret"])))
+          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+      saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+      savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
+    }),
+  );
+
 const makeControlLayerWithSecretExecutor = () =>
   ControlService.layer.pipe(
-    Layer.provideMerge(makeTestSecretMcpExecutorLayer()),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        makeTestSecretMcpExecutorLayer(),
+        makeAllowGuardLayer(),
+        makeSyntheticSecretRequestsLayer(),
+      ),
+    ),
     Layer.provideMerge(SqlitePersistence.layerMemory),
   );
 
@@ -163,6 +206,35 @@ const seedParentEdge = Effect.fnUntraced(function* (input: {
       ${updatedAt}
     )
   `;
+  yield* sql`
+    INSERT OR IGNORE INTO orchestration_v2_projection_threads (
+      thread_id,
+      project_id,
+      title,
+      default_provider,
+      runtime_mode,
+      interaction_mode,
+      active_provider_thread_id,
+      created_at,
+      updated_at,
+      archived_at,
+      deleted_at,
+      payload_json
+    ) VALUES (
+      ${input.childThreadId},
+      ${DEFAULT_TEST_PROJECT_ID},
+      'Phase2 Control Child',
+      'codex',
+      'auto-accept-edits',
+      'default',
+      NULL,
+      ${updatedAt},
+      ${updatedAt},
+      NULL,
+      NULL,
+      ${JSON.stringify({ worktreePath: authority.worktreeLease })}
+    )
+  `;
 });
 
 const readParentEdge = Effect.fnUntraced(function* (edgeId: ParentEdgeId) {
@@ -205,7 +277,12 @@ const withFreshControlService = <A, E>(
     const sharedSqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
     const deps =
       options?.withSecretExecutor === true
-        ? Layer.mergeAll(sharedSqlLayer, makeTestSecretMcpExecutorLayer())
+        ? Layer.mergeAll(
+            sharedSqlLayer,
+            makeTestSecretMcpExecutorLayer(),
+            makeAllowGuardLayer(),
+            makeSyntheticSecretRequestsLayer(),
+          )
         : sharedSqlLayer;
     return yield* effect.pipe(Effect.provide(ControlService.layer.pipe(Layer.provideMerge(deps))));
   });
