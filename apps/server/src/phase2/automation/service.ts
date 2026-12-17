@@ -1,5 +1,6 @@
 import {
   AutomationDisabledError,
+  type AutomationEventId,
   type AutomationTriggerError,
   type DisableAutomationInput,
   type DisableAutomationResult,
@@ -12,6 +13,7 @@ import {
   type JobMemorySpec,
   PHASE2_JOB_MEMORY_MAX_BYTES,
   type ReadJobMemoryInput,
+  type ScheduledTaskId,
   type WriteJobMemoryInput,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -19,6 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -27,7 +30,18 @@ import { AutomationTestHooks } from "./testHooks.ts";
 
 const DEFAULT_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_COALESCE_WINDOW_MS = 60_000;
+const MAX_TRACKED_TRIGGER_CONTEXTS = 500;
 const textEncoder = new TextEncoder();
+
+export interface AutomationTriggerContext {
+  readonly taskId: ScheduledTaskId;
+  readonly eventId: AutomationEventId;
+  readonly source: string;
+  readonly occurredAt: IsoDateTime;
+  readonly coalesceKey?: string | undefined;
+  readonly payloadSummary?: string | undefined;
+  readonly recordedAt: IsoDateTime;
+}
 
 export class AutomationTriggerService extends Context.Service<
   AutomationTriggerService,
@@ -47,6 +61,9 @@ export class AutomationTriggerService extends Context.Service<
     readonly disableAutomation: (
       input: DisableAutomationInput,
     ) => Effect.Effect<DisableAutomationResult, AutomationTriggerError>;
+    readonly getLatestTriggerContext: (input: {
+      readonly taskId: ScheduledTaskId;
+    }) => Effect.Effect<AutomationTriggerContext | null>;
   }
 >()("t3/phase2/automation/service/AutomationTriggerService") {}
 
@@ -103,6 +120,37 @@ const make = Effect.gen(function* () {
   const hooks = yield* Effect.serviceOption(AutomationTestHooks);
   // Serialize SQLite write transactions so concurrent event ingests cannot race BEGIN/INSERT.
   const writeLock = yield* Semaphore.make(1);
+  const triggerContexts = yield* Ref.make(new Map<ScheduledTaskId, AutomationTriggerContext>());
+
+  const recordTriggerContext = (context: AutomationTriggerContext) =>
+    Ref.modify(triggerContexts, (current) => {
+      const previous = current.get(context.taskId);
+      const next = new Map(current);
+      next.delete(context.taskId);
+      next.set(context.taskId, context);
+      while (next.size > MAX_TRACKED_TRIGGER_CONTEXTS) {
+        const oldestKey = next.keys().next().value;
+        if (oldestKey === undefined) break;
+        next.delete(oldestKey);
+      }
+      return [previous, next] as const;
+    });
+
+  const rollbackTriggerContext = (
+    taskId: ScheduledTaskId,
+    eventId: AutomationEventId,
+    previous: AutomationTriggerContext | undefined,
+  ) =>
+    Ref.update(triggerContexts, (current) => {
+      if (current.get(taskId)?.eventId !== eventId) return current;
+      const next = new Map(current);
+      if (previous === undefined) {
+        next.delete(taskId);
+      } else {
+        next.set(taskId, previous);
+      }
+      return next;
+    });
 
   const ingestEvent = Effect.fn("Phase2Automation.ingestEvent")(function* (
     input: IngestAutomationEventInput,
@@ -209,6 +257,16 @@ const make = Effect.gen(function* () {
     );
 
     if (outcome === "ENQUEUED_SUPERVISED_TASK") {
+      const nextContext: AutomationTriggerContext = {
+        taskId: input.taskId,
+        eventId: input.eventId,
+        source: input.source,
+        occurredAt: input.occurredAt,
+        ...(input.coalesceKey === undefined ? {} : { coalesceKey: input.coalesceKey }),
+        ...(input.payloadSummary === undefined ? {} : { payloadSummary: input.payloadSummary }),
+        recordedAt: nowIso,
+      };
+      const previousContext = yield* recordTriggerContext(nextContext);
       if (Option.isSome(hooks) && hooks.value.onEnqueueSupervisedTask !== undefined) {
         yield* hooks.value.onEnqueueSupervisedTask(input);
       } else {
@@ -221,11 +279,16 @@ const make = Effect.gen(function* () {
             eventId: input.eventId,
             source: input.source,
             hasPayloadSummary: input.payloadSummary !== undefined,
+            payloadSummaryBytes:
+              input.payloadSummary === undefined
+                ? 0
+                : textEncoder.encode(input.payloadSummary).byteLength,
           });
           yield* scheduledTasks.value.runNow({ id: input.taskId }).pipe(
             Effect.catch((error) =>
               Effect.gen(function* () {
-                // Roll back the ENQUEUED claim so failed dispatches neither drop nor falsely report success.
+                // Roll back the ENQUEUED claim and trigger context so failed dispatches neither drop nor leak stale context.
+                yield* rollbackTriggerContext(input.taskId, input.eventId, previousContext);
                 yield* writeLock.withPermits(1)(
                   sql`
                     DELETE FROM phase2_event_dedupe
@@ -409,12 +472,20 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const getLatestTriggerContext = Effect.fn("Phase2Automation.getLatestTriggerContext")(
+    function* (input: { readonly taskId: ScheduledTaskId }) {
+      const map = yield* Ref.get(triggerContexts);
+      return map.get(input.taskId) ?? null;
+    },
+  );
+
   return AutomationTriggerService.of({
     ingestEvent,
     evaluateMissedRuns,
     readJobMemory,
     writeJobMemory,
     disableAutomation,
+    getLatestTriggerContext,
   });
 });
 

@@ -89,6 +89,20 @@ const AutomationTriggerTool = Tool.make("t3_automation_trigger", {
 
 const AutomationMemoryAction = Schema.Literals(["read", "write"]);
 
+const LatestTriggerContext = Schema.Struct({
+  eventId: AutomationEventId,
+  source: TrimmedNonEmptyString,
+  occurredAt: IsoDateTime,
+  coalesceKey: Schema.optionalKey(TrimmedNonEmptyString),
+  payloadSummary: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4096))),
+  recordedAt: IsoDateTime,
+});
+
+const AutomationMemoryResult = Schema.Struct({
+  ...JobMemorySpec.fields,
+  latestTriggerContext: Schema.optionalKey(LatestTriggerContext),
+});
+
 const AutomationMemoryTool = Tool.make("t3_automation_memory", {
   description:
     "Read (`action:'read'`) or atomically replace (`action:'write'`) a scheduled automation's bounded plain-Markdown memory (max 32,768 UTF-8 bytes, no diff history). Keep notes concise and stateful across runs; never store secrets, tokens, or personal credentials.",
@@ -110,7 +124,7 @@ const AutomationMemoryTool = Tool.make("t3_automation_memory", {
       ).annotate({ description: "write: optional tighter cap (<=32768)." }),
     ),
   }),
-  success: JobMemorySpec,
+  success: AutomationMemoryResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,

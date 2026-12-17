@@ -1,9 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
-import { AutomationEventId, ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import {
+  AutomationEventId,
+  type IngestAutomationEventInput,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -13,8 +21,11 @@ import {
   makeStubLaunchResult,
 } from "../../../testkit/ScheduledTaskHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
+import * as MissedRunWorker from "./MissedRunWorker.ts";
 import * as AutomationService from "./service.ts";
+import { AutomationTestHooks } from "./testHooks.ts";
 
 const BASE_TIME = DateTime.makeUnsafe("2026-06-01T12:00:00.000Z");
 
@@ -69,6 +80,7 @@ describe("AutomationTriggerService regression suite", () => {
         const launchedTitles: Array<string> = [];
         const scheduledLayer = makeScheduledTaskServiceLayer({
           sql,
+          scheduler: { register: () => Effect.void },
           decorateLaunch: (real) => ({
             ...real,
             launch: (input) =>
@@ -310,6 +322,473 @@ describe("AutomationTriggerService regression suite", () => {
           SELECT event_id FROM phase2_event_dedupe WHERE task_id = ${webhookTaskId}
         `;
         expect(dedupeRows).toEqual([]);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "preserves source and payloadSummary on ingestEvent without mutating job memory and rolls back context on failed dispatch",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const armedTaskId = ScheduledTaskId.make("task:trigger-context-armed");
+        const webhookTaskId = ScheduledTaskId.make("task:trigger-context-webhook");
+        yield* seedTask({ taskId: armedTaskId, enabled: true });
+        yield* seedTask({
+          taskId: webhookTaskId,
+          enabled: true,
+          scheduleJson: '{"type":"webhook","secret":"whsec_ctx_123"}',
+        });
+
+        let observedDuringRun: AutomationService.AutomationTriggerContext | null = null;
+        const scheduledLayer = makeScheduledTaskServiceLayer({
+          sql,
+          scheduler: { register: () => Effect.void },
+          decorateLaunch: (real) => ({
+            ...real,
+            launch: (input) =>
+              Effect.sync(() => makeStubLaunchResult(ThreadId.make("thread:ctx-run"), input)),
+          }),
+        });
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+
+          const before = yield* automation.getLatestTriggerContext({ taskId: armedTaskId });
+          expect(before).toBeNull();
+
+          const first = yield* automation.ingestEvent({
+            taskId: armedTaskId,
+            eventId: AutomationEventId.make("evt:ctx-1"),
+            source: "github.pr",
+            coalesceKey: "pr:42",
+            occurredAt: DateTime.formatIso(BASE_TIME),
+            payloadSummary: "PR #42 opened: harden missed-run worker",
+          });
+          observedDuringRun = yield* automation.getLatestTriggerContext({ taskId: armedTaskId });
+
+          // Duplicate and coalesced events must not overwrite the enqueued trigger context.
+          yield* TestClock.adjust("5 seconds");
+          const duplicate = yield* automation.ingestEvent({
+            taskId: armedTaskId,
+            eventId: AutomationEventId.make("evt:ctx-1"),
+            source: "github.pr.spoof",
+            occurredAt: DateTime.formatIso(yield* DateTime.now),
+            payloadSummary: "should not overwrite",
+          });
+          const coalesced = yield* automation.ingestEvent({
+            taskId: armedTaskId,
+            eventId: AutomationEventId.make("evt:ctx-2"),
+            source: "github.pr.burst",
+            coalesceKey: "pr:42",
+            occurredAt: DateTime.formatIso(yield* DateTime.now),
+            payloadSummary: "burst update should not overwrite",
+          });
+          const afterBurst = yield* automation.getLatestTriggerContext({ taskId: armedTaskId });
+          const memory = yield* automation.readJobMemory({ taskId: armedTaskId });
+
+          // Failed dispatch (webhook runNow rejection) must roll back trigger context cleanly.
+          const failed = yield* automation
+            .ingestEvent({
+              taskId: webhookTaskId,
+              eventId: AutomationEventId.make("evt:ctx-webhook-fail"),
+              source: "github.webhook",
+              occurredAt: DateTime.formatIso(yield* DateTime.now),
+              payloadSummary: "must be rolled back",
+            })
+            .pipe(Effect.flip);
+          const afterFailed = yield* automation.getLatestTriggerContext({
+            taskId: webhookTaskId,
+          });
+
+          return { first, duplicate, coalesced, afterBurst, memory, failed, afterFailed };
+        }).pipe(Effect.provide(Layer.mergeAll(automationLayer, scheduledLayer)));
+
+        expect(result.first.outcome).toBe("ENQUEUED_SUPERVISED_TASK");
+        expect(result.duplicate.outcome).toBe("DEDUPED");
+        expect(result.coalesced.outcome).toBe("COALESCED");
+        expect(observedDuringRun).toEqual({
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:ctx-1"),
+          source: "github.pr",
+          coalesceKey: "pr:42",
+          occurredAt: DateTime.formatIso(BASE_TIME),
+          payloadSummary: "PR #42 opened: harden missed-run worker",
+          recordedAt: DateTime.formatIso(BASE_TIME),
+        });
+        expect(result.afterBurst).toEqual(observedDuringRun);
+        expect(result.memory.contentMd).toBe("");
+        expect(result.memory.byteLen).toBe(0);
+        expect(result.failed._tag).toBe("AutomationDisabledError");
+        expect(result.afterFailed).toBeNull();
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "MissedRunWorker sweeps overdue opted-in tasks via Scheduler idempotently, respects spreadDelayMs, and skips non-opted-in/webhook/disabled/skipped tasks",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+
+        const optedInImmediate = ScheduledTaskId.make("task:missed-immediate");
+        const optedInSpread = ScheduledTaskId.make("task:missed-spread");
+        const optedInSkip = ScheduledTaskId.make("task:missed-skip");
+        const optedInExpired = ScheduledTaskId.make("task:missed-expired");
+        const ordinaryUpstream = ScheduledTaskId.make("task:upstream-no-policy");
+        const disabledTask = ScheduledTaskId.make("task:missed-disabled");
+        const webhookTask = ScheduledTaskId.make("task:missed-webhook");
+        const futureTask = ScheduledTaskId.make("task:missed-future");
+
+        // 5 missed 1-minute slots ending at 11:59:00Z (now is 12:00:00Z).
+        yield* seedTask({
+          taskId: optedInImmediate,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:55:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: optedInSpread,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:56:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 30_000, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: optedInSkip,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:55:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "skip" },
+          }),
+        });
+        yield* seedTask({
+          taskId: optedInExpired,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:00:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "once",
+            runAt: "2026-06-01T11:00:00.000Z",
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: ordinaryUpstream,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:55:00.000Z",
+          scheduleJson: '{"type":"interval","everyMs":60000}',
+        });
+        yield* seedTask({
+          taskId: disabledTask,
+          enabled: false,
+          nextRunAt: "2026-06-01T11:55:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: webhookTask,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:55:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "webhook",
+            signature: null,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+        yield* seedTask({
+          taskId: futureTask,
+          enabled: true,
+          nextRunAt: "2026-06-01T12:05:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+
+        const enqueued: Array<IngestAutomationEventInput> = [];
+        const enqueuedQueue = yield* Queue.unbounded<IngestAutomationEventInput>();
+        const hooks = AutomationTestHooks.of({
+          onEnqueueSupervisedTask: (input) =>
+            Effect.sync(() => {
+              enqueued.push(input);
+            }).pipe(Effect.andThen(Queue.offer(enqueuedQueue, input)), Effect.asVoid),
+        });
+
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+          Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+        );
+        const workerLayer = MissedRunWorker.layer.pipe(
+          Layer.provideMerge(automationLayer),
+          Layer.provideMerge(Scheduler.layer),
+        );
+
+        const spreadEvaluation = yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+          const evaluated = yield* automation.evaluateMissedRuns({
+            taskId: optedInSpread,
+            now: DateTime.formatIso(BASE_TIME),
+            scheduledSlots: ["2026-06-01T12:00:00.000Z"],
+            policy: { graceMs: 600_000, spreadMs: 30_000, coalescePolicy: "latest" },
+          });
+          // Initial sweep dispatches immediate task without blocking on spreadDelayMs.
+          const firstEvent = yield* Queue.take(enqueuedQueue);
+          expect(firstEvent.taskId).toBe(optedInImmediate);
+          expect(firstEvent.eventId).toBe(
+            AutomationEventId.make(`missed:${optedInImmediate}:2026-06-01T12:00:00.000Z`),
+          );
+
+          // Advance past another scheduler tick before spreadDelayMs expires -> immediate task dedupes cleanly.
+          expect(evaluated.spreadDelayMs).toBeGreaterThan(5_000);
+          yield* TestClock.adjust("5 seconds");
+          expect(enqueued.map((e) => e.taskId)).toEqual([optedInImmediate]);
+
+          // Advance past the full spreadMs window -> spread task dispatches once, immediate remains deduped.
+          yield* TestClock.adjust(Duration.millis(35_000));
+          const secondEvent = yield* Queue.take(enqueuedQueue);
+          expect(secondEvent.taskId).toBe(optedInSpread);
+          expect(secondEvent.eventId).toBe(
+            AutomationEventId.make(`missed:${optedInSpread}:2026-06-01T12:00:00.000Z`),
+          );
+          expect(enqueued.filter((e) => e.taskId === optedInImmediate)).toHaveLength(1);
+          expect(enqueued.filter((e) => e.taskId === optedInSpread)).toHaveLength(1);
+          return evaluated;
+        }).pipe(Effect.provide(workerLayer));
+
+        expect(spreadEvaluation.spreadDelayMs).toBeGreaterThan(5_000);
+        expect(enqueued).toHaveLength(2);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "MissedRunWorker dispatches overdue opted-in task via ScheduledTaskService and degrades cleanly without AutomationTriggerService",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const taskId = ScheduledTaskId.make("task:missed-live-dispatch");
+        yield* seedTask({
+          taskId,
+          enabled: true,
+          nextRunAt: "2026-06-01T11:58:00.000Z",
+          scheduleJson: JSON.stringify({
+            type: "interval",
+            everyMs: 60_000,
+            missedRunPolicy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+          }),
+        });
+
+        // 1) Without AutomationTriggerService in context, MissedRunWorker.layer initializes as a no-op.
+        yield* TestClock.adjust("5 seconds").pipe(
+          Effect.provide(
+            MissedRunWorker.layer.pipe(
+              Layer.provide(Scheduler.layer),
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+            ),
+          ),
+        );
+
+        // 2) With AutomationTriggerService + ScheduledTaskService, MissedRunWorker dispatches via runNow.
+        const launchedTitles: Array<string> = [];
+        const launched = yield* Deferred.make<void>();
+        const scheduledLayer = makeScheduledTaskServiceLayer({
+          sql,
+          scheduler: { register: () => Effect.void },
+          decorateLaunch: (real) => ({
+            ...real,
+            launch: (input) =>
+              Effect.sync(() => {
+                launchedTitles.push(input.title);
+                return makeStubLaunchResult(ThreadId.make("thread:missed-live"), input);
+              }).pipe(Effect.tap(() => Deferred.succeed(launched, undefined))),
+          }),
+        });
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+        yield* Effect.gen(function* () {
+          yield* Deferred.await(launched);
+          const automation = yield* AutomationService.AutomationTriggerService;
+          const context = yield* automation.getLatestTriggerContext({ taskId });
+          expect(context?.source).toBe("scheduler.missed_run");
+          expect(context?.eventId).toBe(
+            AutomationEventId.make(`missed:${taskId}:2026-06-01T12:00:00.000Z`),
+          );
+        }).pipe(
+          Effect.provide(
+            MissedRunWorker.layer.pipe(
+              Layer.provide(Scheduler.layer),
+              Layer.provideMerge(automationLayer),
+              Layer.provide(scheduledLayer),
+            ),
+          ),
+        );
+
+        expect(launchedTitles).toEqual([`Task ${taskId}`]);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "MissedRunWorker bails without double-dispatch when a delayed task becomes stale while sleeping",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+
+        const spreadPolicy = {
+          graceMs: 600_000,
+          spreadMs: 30_000,
+          coalescePolicy: "latest",
+        } as const;
+        const spreadScheduleJson = JSON.stringify({
+          type: "interval",
+          everyMs: 60_000,
+          missedRunPolicy: spreadPolicy,
+        });
+
+        const advancedFutureTask = ScheduledTaskId.make("task:missed-stale-advanced-future");
+        const advancedPastTask = ScheduledTaskId.make("task:missed-stale-advanced-past");
+        const runningTask = ScheduledTaskId.make("task:missed-stale-running");
+        const disabledTask = ScheduledTaskId.make("task:missed-stale-disabled");
+        const policyRemovedTask = ScheduledTaskId.make("task:missed-stale-policy-removed");
+        const webhookMutatedTask = ScheduledTaskId.make("task:missed-stale-webhook");
+        const controlTask = ScheduledTaskId.make("task:missed-stale-control");
+
+        const allTasks = [
+          advancedFutureTask,
+          advancedPastTask,
+          runningTask,
+          disabledTask,
+          policyRemovedTask,
+          webhookMutatedTask,
+          controlTask,
+        ] as const;
+
+        for (const taskId of allTasks) {
+          yield* seedTask({
+            taskId,
+            enabled: true,
+            nextRunAt: "2026-06-01T11:55:00.000Z",
+            scheduleJson: spreadScheduleJson,
+          });
+        }
+
+        const enqueued: Array<IngestAutomationEventInput> = [];
+        const enqueuedQueue = yield* Queue.unbounded<IngestAutomationEventInput>();
+        const hooks = AutomationTestHooks.of({
+          onEnqueueSupervisedTask: (input) =>
+            Effect.sync(() => {
+              enqueued.push(input);
+            }).pipe(Effect.andThen(Queue.offer(enqueuedQueue, input)), Effect.asVoid),
+        });
+
+        let registeredSweep: Effect.Effect<void> | null = null;
+        const manualSchedulerLayer = Layer.succeed(
+          Scheduler.Scheduler,
+          Scheduler.Scheduler.of({
+            register: <E, R>(_name: string, runDueWork: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                registeredSweep = runDueWork.pipe(
+                  Effect.provideContext(context),
+                  Effect.ignoreCause,
+                );
+              }),
+          }),
+        );
+
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+          Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+        );
+        const workerLayer = MissedRunWorker.layer.pipe(
+          Layer.provideMerge(automationLayer),
+          Layer.provideMerge(manualSchedulerLayer),
+        );
+
+        yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+          for (const taskId of allTasks) {
+            const evaluation = yield* automation.evaluateMissedRuns({
+              taskId,
+              now: DateTime.formatIso(BASE_TIME),
+              scheduledSlots: ["2026-06-01T12:00:00.000Z"],
+              policy: spreadPolicy,
+            });
+            expect(evaluation.spreadDelayMs).toBeGreaterThan(0);
+          }
+
+          if (registeredSweep === null) {
+            throw new Error("Expected MissedRunWorker to register a sweep job");
+          }
+          yield* registeredSweep;
+          expect(enqueued).toEqual([]);
+
+          // Mutate tasks while their spreadDelayMs > 0 timers are sleeping.
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET next_run_at = '2026-06-01T12:05:00.000Z'
+            WHERE task_id = ${advancedFutureTask}
+          `;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET next_run_at = '2026-06-01T11:57:00.000Z'
+            WHERE task_id = ${advancedPastTask}
+          `;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET last_run_status = 'running'
+            WHERE task_id = ${runningTask}
+          `;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET enabled = 0
+            WHERE task_id = ${disabledTask}
+          `;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET schedule_json = '{"type":"interval","everyMs":60000}'
+            WHERE task_id = ${policyRemovedTask}
+          `;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET schedule_json = ${JSON.stringify({
+              type: "webhook",
+              signature: null,
+              missedRunPolicy: spreadPolicy,
+            })}
+            WHERE task_id = ${webhookMutatedTask}
+          `;
+
+          yield* TestClock.adjust(Duration.millis(35_000));
+          const controlEvent = yield* Queue.take(enqueuedQueue);
+          expect(controlEvent.taskId).toBe(controlTask);
+          expect(controlEvent.eventId).toBe(
+            AutomationEventId.make(`missed:${controlTask}:2026-06-01T12:00:00.000Z`),
+          );
+        }).pipe(Effect.provide(workerLayer));
+
+        expect(enqueued.map((event) => event.taskId)).toEqual([controlTask]);
+        const dedupeRows = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+          SELECT task_id FROM phase2_event_dedupe ORDER BY task_id ASC
+        `;
+        expect(dedupeRows).toEqual([{ task_id: controlTask }]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

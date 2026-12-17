@@ -91,6 +91,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
 import { expandHomeVariable } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProcessRunner from "../processRunner.ts";
+import { resolveRuntimeSandboxConfig } from "../process/agentScope.ts";
 import * as WindowsProcessTable from "../process/windowsProcessTable.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
@@ -3438,6 +3439,34 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       );
     }
 
+    const worktreePath = session.worktreePath;
+    const baseSandbox = resolveRuntimeSandboxConfig({
+      workspaceRoot: worktreePath ?? session.cwd,
+      env: baseEnv,
+    });
+    let sandbox = baseSandbox;
+    if (baseSandbox !== undefined && worktreePath !== null) {
+      const resolvedWorktree = yield* fileSystem
+        .realPath(worktreePath)
+        .pipe(Effect.orElseSucceed(() => path.resolve(worktreePath)));
+      const resolvedCwd = yield* fileSystem
+        .realPath(session.cwd)
+        .pipe(Effect.orElseSucceed(() => path.resolve(session.cwd)));
+      const relativeCwd = path.relative(resolvedWorktree, resolvedCwd);
+      if (
+        relativeCwd !== "" &&
+        relativeCwd !== ".." &&
+        !relativeCwd.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relativeCwd)
+      ) {
+        sandbox = resolveRuntimeSandboxConfig({
+          workspaceRoot: worktreePath,
+          env: baseEnv,
+          extraWritableDirs: [session.cwd],
+        });
+      }
+    }
+
     const launch = yield* agentScope
       .wrap({
         command: lookup.success,
@@ -3445,6 +3474,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         name: "terminal",
         env: spawnEnv,
         survivesRestart: true,
+        ...(sandbox === undefined ? {} : { sandbox }),
       })
       .pipe(withShellPreparationTimeout);
 

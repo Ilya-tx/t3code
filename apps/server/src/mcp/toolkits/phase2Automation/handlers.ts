@@ -137,9 +137,29 @@ const handlers = {
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const automation = yield* AutomationService.AutomationTriggerService;
-        return yield* automation
+        const memory = yield* automation
           .readJobMemory({ taskId: input.taskId })
           .pipe(Effect.mapError(toFailure));
+        const latestTriggerContext = yield* automation.getLatestTriggerContext({
+          taskId: input.taskId,
+        });
+        return latestTriggerContext === null
+          ? memory
+          : {
+              ...memory,
+              latestTriggerContext: {
+                eventId: latestTriggerContext.eventId,
+                source: latestTriggerContext.source,
+                occurredAt: latestTriggerContext.occurredAt,
+                ...(latestTriggerContext.coalesceKey === undefined
+                  ? {}
+                  : { coalesceKey: latestTriggerContext.coalesceKey }),
+                ...(latestTriggerContext.payloadSummary === undefined
+                  ? {}
+                  : { payloadSummary: latestTriggerContext.payloadSummary }),
+                recordedAt: latestTriggerContext.recordedAt,
+              },
+            };
       }),
     ),
     McpToolAccess.writes((input) =>

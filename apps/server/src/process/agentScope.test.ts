@@ -5,8 +5,15 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { ThreadId } from "@t3tools/contracts";
+import {
+  AgentScope,
+  type AgentScopeShape,
+  type AgentScopeWrapInput,
+} from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { PtyProcess } from "@t3tools/shared/PtyAdapter";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -16,8 +23,9 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as ServerConfig from "../config.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapter.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
-import { make, ownedAgentSlice } from "./agentScope.ts";
+import { make, ownedAgentSlice, resolveRuntimeSandboxConfig } from "./agentScope.ts";
 
 const GiB = 1024 ** 3;
 
@@ -453,6 +461,230 @@ describe("AgentScope service", () => {
         Effect.scoped,
         Effect.provide(
           ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-bwrap-path-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+  );
+
+  it("resolveRuntimeSandboxConfig defaults off and enables bwrap policy only when opted in", () => {
+    expect(resolveRuntimeSandboxConfig({ workspaceRoot: "/work/wt" })).toBeUndefined();
+    expect(resolveRuntimeSandboxConfig({ workspaceRoot: "/work/wt", env: {} })).toBeUndefined();
+    expect(
+      resolveRuntimeSandboxConfig({
+        workspaceRoot: "/work/wt",
+        env: { T3CODE_SANDBOX_ENABLED: "0" },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveRuntimeSandboxConfig({
+        workspaceRoot: "/work/wt",
+        env: { T3CODE_SANDBOX_ENABLED: "false" },
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveRuntimeSandboxConfig({
+        workspaceRoot: "/work/wt",
+        env: { T3CODE_SANDBOX_ENABLED: "1" },
+      }),
+    ).toEqual({
+      writableDirs: ["/work/wt"],
+      networkAccess: false,
+    });
+
+    expect(
+      resolveRuntimeSandboxConfig({
+        workspaceRoot: "/work/wt",
+        env: { T3CODE_SANDBOX_ENABLED: " TRUE ", T3CODE_SANDBOX_NETWORK: "1" },
+        extraWritableDirs: ["/work/wt", "/work/wt/subdir"],
+      }),
+    ).toEqual({
+      writableDirs: ["/work/wt", "/work/wt/subdir"],
+      networkAccess: true,
+    });
+  });
+
+  it.effect(
+    "TerminalManager passes sandbox into AgentScope.wrap only when T3CODE_SANDBOX_ENABLED is opted in",
+    () =>
+      Effect.gen(function* () {
+        const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-term-sandbox-"));
+        const worktreeDir = NodePath.join(tempRoot, "wt");
+        const cwdDir = NodePath.join(worktreeDir, "app");
+        const logsDir = NodePath.join(tempRoot, "logs");
+        const hostBin = NodePath.join(tempRoot, "bin");
+        const fakeShell = NodePath.join(hostBin, "sh");
+        const fakeBwrap = NodePath.join(hostBin, "bwrap");
+        NodeFS.mkdirSync(cwdDir, { recursive: true });
+        NodeFS.mkdirSync(logsDir, { recursive: true });
+        NodeFS.mkdirSync(hostBin, { recursive: true });
+        NodeFS.writeFileSync(fakeShell, "#!/bin/sh\n", { mode: 0o755 });
+        NodeFS.writeFileSync(fakeBwrap, "#!/bin/sh\n", { mode: 0o755 });
+
+        try {
+          const makeFakePty = (pid: number): PtyProcess => {
+            const exitListeners = new Set<
+              (event: { exitCode: number; signal: number | null }) => void
+            >();
+            let exited = false;
+            return {
+              pid,
+              write: () => {},
+              resize: () => {},
+              kill: () => {
+                if (exited) return;
+                exited = true;
+                for (const listener of exitListeners) {
+                  listener({ exitCode: 0, signal: null });
+                }
+              },
+              onData: () => () => {},
+              onExit: (callback) => {
+                exitListeners.add(callback);
+                return () => {
+                  exitListeners.delete(callback);
+                };
+              },
+            };
+          };
+
+          const openWithEnv = (
+            env: NodeJS.ProcessEnv,
+            scopeOverride: AgentScopeShape,
+            inputEnv?: Record<string, string>,
+          ) =>
+            Effect.gen(function* () {
+              const spawned: Array<{
+                readonly shell: string;
+                readonly args: ReadonlyArray<string>;
+              }> = [];
+              const manager = yield* TerminalManager.makeWithOptions({
+                logsDir,
+                env,
+                shellResolver: () => fakeShell,
+                processTable: Effect.succeed([]),
+                foregroundProcessGroup: (pid) => Effect.succeed(pid),
+                ptyAdapter: {
+                  spawn: (input) =>
+                    Effect.sync(() => {
+                      spawned.push({ shell: input.shell, args: input.args ?? [] });
+                      return makeFakePty(42_000 + spawned.length);
+                    }),
+                },
+              });
+              yield* manager.open({
+                threadId: ThreadId.make("thread:term-sandbox"),
+                terminalId: "default",
+                cwd: cwdDir,
+                worktreePath: worktreeDir,
+                ...(inputEnv === undefined ? {} : { env: inputEnv }),
+              });
+              return spawned;
+            }).pipe(
+              Effect.scoped,
+              Effect.provideService(AgentScope, scopeOverride),
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.provideService(SpawnExecutableResolution, async (command) => command),
+              Effect.provide(ProcessRunner.layer),
+            );
+
+          // 1) Default off: sandbox is undefined.
+          const defaultCalls: Array<AgentScopeWrapInput> = [];
+          yield* openWithEnv(
+            { PATH: hostBin },
+            {
+              ...AgentScope.defaultValue(),
+              wrap: (input) =>
+                Effect.sync(() => {
+                  defaultCalls.push(input);
+                  return { command: input.command, args: input.args };
+                }),
+            },
+          );
+          expect(defaultCalls).toHaveLength(1);
+          expect(defaultCalls[0]?.sandbox).toBeUndefined();
+
+          // 2) Opted in via host env (even if caller input env tries to disable it):
+          // real Linux AgentScope wraps shell inside bwrap with writable worktree + cwd and --unshare-net.
+          const fileSystem = yield* FileSystem.FileSystem;
+          const linuxScopeWithBwrap = yield* make.pipe(
+            Effect.provideService(ProviderProcesses.ProviderProcesses, {
+              hasOtherLiveOwner: false,
+            }),
+            Effect.provideService(ProcessRunner.ProcessRunner, {
+              run: () =>
+                Effect.succeed({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(1),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+            Effect.provideService(HostProcess.Platform, "linux"),
+            Effect.provideService(HostProcess.TotalMemoryBytes, () => 16 * GiB),
+            Effect.provideService(HostProcess.Environment, { PATH: hostBin }),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          );
+
+          const sandboxedSpawns = yield* openWithEnv(
+            { PATH: hostBin, T3CODE_SANDBOX_ENABLED: "1" },
+            linuxScopeWithBwrap,
+            { T3CODE_SANDBOX_ENABLED: "0" },
+          );
+          expect(sandboxedSpawns).toHaveLength(1);
+          const launchArgs = sandboxedSpawns[0]!.args;
+          expect(launchArgs).toContain(fakeBwrap);
+          expect(launchArgs).toContain("--ro-bind");
+          expect(launchArgs).toContain("--unshare-net");
+          expect(launchArgs).toContain("--die-with-parent");
+          expect(launchArgs).toContain(worktreeDir);
+          expect(launchArgs).toContain(cwdDir);
+          expect(launchArgs.at(-1)).toBe(fakeShell);
+
+          // 3) Opted in with missing host bwrap fails closed (does NOT spawn unsandboxed PTY).
+          const noBwrapBin = NodePath.join(tempRoot, "bin-no-bwrap");
+          NodeFS.mkdirSync(noBwrapBin, { recursive: true });
+          const noBwrapShell = NodePath.join(noBwrapBin, "sh");
+          NodeFS.writeFileSync(noBwrapShell, "#!/bin/sh\n", { mode: 0o755 });
+          const linuxScopeNoBwrap = yield* make.pipe(
+            Effect.provideService(ProviderProcesses.ProviderProcesses, {
+              hasOtherLiveOwner: false,
+            }),
+            Effect.provideService(ProcessRunner.ProcessRunner, {
+              run: () =>
+                Effect.succeed({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(1),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+            Effect.provideService(HostProcess.Platform, "linux"),
+            Effect.provideService(HostProcess.TotalMemoryBytes, () => 16 * GiB),
+            Effect.provideService(HostProcess.Environment, { PATH: noBwrapBin }),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          );
+
+          const missingBwrapExit = yield* Effect.exit(
+            openWithEnv({ PATH: noBwrapBin, T3CODE_SANDBOX_ENABLED: "1" }, linuxScopeNoBwrap),
+          );
+          expect(Exit.isFailure(missingBwrapExit)).toBe(true);
+        } finally {
+          NodeFS.rmSync(tempRoot, { recursive: true, force: true });
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-term-" }).pipe(
             Layer.provideMerge(NodeServices.layer),
           ),
         ),

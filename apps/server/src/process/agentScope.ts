@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import {
   type AgentControlGroups,
   type AgentProcess,
+  type AgentSandboxOptions,
   AgentScope,
   agentScopeCommand,
   type AgentScopeShape,
@@ -34,6 +35,33 @@ const AGENTS_PARENT_PROPERTIES = ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"]
 export function ownedAgentSlice(stateDir: string): string {
   const hash = NodeCrypto.createHash("sha256").update(stateDir).digest("hex").slice(0, 12);
   return `app-t3code-agents-${hash}.slice`;
+}
+
+const isTruthyEnvFlag = (value: string | undefined): boolean => {
+  if (value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+};
+
+export function resolveRuntimeSandboxConfig(input: {
+  readonly workspaceRoot: string;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly extraWritableDirs?: ReadonlyArray<string> | undefined;
+}): AgentSandboxOptions | undefined {
+  if (!isTruthyEnvFlag(input.env?.T3CODE_SANDBOX_ENABLED)) {
+    return undefined;
+  }
+  const writableDirs: Array<string> = [];
+  const seen = new Set<string>();
+  for (const dir of [input.workspaceRoot, ...(input.extraWritableDirs ?? [])]) {
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    writableDirs.push(dir);
+  }
+  return {
+    writableDirs,
+    networkAccess: isTruthyEnvFlag(input.env?.T3CODE_SANDBOX_NETWORK),
+  };
 }
 
 const GiB = 1024 ** 3;

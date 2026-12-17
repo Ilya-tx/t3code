@@ -13,6 +13,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -113,10 +114,15 @@ const makeToolkitHarness = (
       getThreadShell: () => Effect.succeed(liveThreadShell(CALLER_THREAD_ID, options.callerModes)),
     } as unknown as ThreadManagement.ThreadManagementService["Service"]);
 
-    const serviceLayer = AutomationService.layer.pipe(
-      Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
-      Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+    const existingAutomation = yield* Effect.serviceOption(
+      AutomationService.AutomationTriggerService,
     );
+    const serviceLayer = Option.isSome(existingAutomation)
+      ? Layer.succeed(AutomationService.AutomationTriggerService, existingAutomation.value)
+      : AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+          Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+        );
 
     const toolkitLayer = McpToolAccess.HandlersLayer.layer(Phase2AutomationHandlers.layer).pipe(
       Layer.provideMerge(Layer.mergeAll(contextLayer, threadLayer, serviceLayer)),
@@ -439,5 +445,61 @@ describe("phase2Automation MCP toolkit", () => {
         ).toMatchObject({ outcome: "ENQUEUED_SUPERVISED_TASK" });
         expect(fullAccess.enqueued).toHaveLength(1);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "preserves source and payloadSummary on ingest and exposes latestTriggerContext via t3_automation_memory read without mutating job memory",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const taskId = ScheduledTaskId.make("task:mcp-trigger-context");
+        yield* seedTask(taskId, true);
+
+        const { callTrigger, callMemory } = yield* makeToolkitHarness();
+
+        const beforeMemory = yield* callMemory({ taskId, action: "read" });
+        expect(beforeMemory).toEqual({
+          taskId,
+          contentMd: "",
+          byteLen: 0,
+          maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+          updatedAt: DateTime.formatIso(BASE_TIME),
+        });
+
+        const ingested = yield* callTrigger({
+          action: "ingest",
+          taskId,
+          eventId: AutomationEventId.make("evt:ctx-1"),
+          source: "github.pr",
+          coalesceKey: "repo:pr:42",
+          occurredAt: DateTime.formatIso(BASE_TIME),
+          payloadSummary: "PR #42 opened: fix scheduler race",
+        });
+        expect(ingested).toEqual({
+          taskId,
+          eventId: AutomationEventId.make("evt:ctx-1"),
+          outcome: "ENQUEUED_SUPERVISED_TASK",
+        });
+
+        const afterMemory = yield* callMemory({ taskId, action: "read" });
+        expect(afterMemory).toMatchObject({
+          taskId,
+          contentMd: "",
+          byteLen: 0,
+          maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+          latestTriggerContext: {
+            eventId: AutomationEventId.make("evt:ctx-1"),
+            source: "github.pr",
+            coalesceKey: "repo:pr:42",
+            occurredAt: DateTime.formatIso(BASE_TIME),
+            payloadSummary: "PR #42 opened: fix scheduler race",
+            recordedAt: DateTime.formatIso(BASE_TIME),
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          AutomationService.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
   );
 });
