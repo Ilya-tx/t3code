@@ -35,7 +35,7 @@ const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
   "external_send",
   "destructive_host_db",
   "secrets_access",
-  "unauthorized_gpt_astra_spawn",
+  "disallowed_model_spawn",
 ];
 
 const encodeAuthority = Schema.encodeSync(Schema.fromJsonString(EffectiveAuthority));
@@ -87,6 +87,29 @@ interface OperationReceiptRow {
 
 const makeControlLayer = () =>
   ControlService.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+
+const makeTestSecretMcpExecutorLayer = () =>
+  Layer.succeed(
+    ControlService.SecretMcpExecutor,
+    ControlService.SecretMcpExecutor.of({
+      execute: (input) =>
+        Effect.succeed({
+          output: JSON.stringify({
+            serverName: input.serverName,
+            toolName: input.toolName,
+            effectClass: input.effectClass,
+            status: "ok",
+          }),
+          provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
+        }),
+    }),
+  );
+
+const makeControlLayerWithSecretExecutor = () =>
+  ControlService.layer.pipe(
+    Layer.provideMerge(makeTestSecretMcpExecutorLayer()),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+  );
 
 const makeAuthority = (overrides?: {
   readonly explicitWorkspaceGrants?: ReadonlyArray<string>;
@@ -175,13 +198,16 @@ const countReceipts = Effect.fnUntraced(function* (operationId: OperationId) {
 /** Builds a fresh TaskControlService over the shared SqlClient to simulate a process restart. */
 const withFreshControlService = <A, E>(
   effect: Effect.Effect<A, E, ControlService.TaskControlService | SqlClient.SqlClient>,
+  options?: { readonly withSecretExecutor?: boolean },
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const sharedSqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
-    return yield* effect.pipe(
-      Effect.provide(ControlService.layer.pipe(Layer.provideMerge(sharedSqlLayer))),
-    );
+    const deps =
+      options?.withSecretExecutor === true
+        ? Layer.mergeAll(sharedSqlLayer, makeTestSecretMcpExecutorLayer())
+        : sharedSqlLayer;
+    return yield* effect.pipe(Effect.provide(ControlService.layer.pipe(Layer.provideMerge(deps))));
   });
 
 const isTransactionControlSql = (query: string) =>
@@ -1337,6 +1363,40 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
             assert.strictEqual(ownerToolErr._tag, "AuthorityDeniedError", ownerTool);
             assert.strictEqual(yield* countReceipts(ownerToolOp), 0);
           }
+        }).pipe(Effect.provide(makeControlLayerWithSecretExecutor())),
+    );
+
+    it.effect(
+      "fails closed with AuthorityDeniedError and zero receipts when no SecretMcpExecutor is configured",
+      () =>
+        Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const parentId = ThreadId.make("thread-parent-mcp-no-exec");
+          const childId = ThreadId.make("thread-child-mcp-no-exec");
+          const opId = OperationId.make("op-mcp-no-executor");
+
+          yield* seedParentEdge({
+            edgeId: ParentEdgeId.make("edge-mcp-no-exec"),
+            parentThreadId: parentId,
+            childThreadId: childId,
+            leaseGeneration: 1,
+            state: "ACTIVE",
+          });
+
+          const denied = expectAuthorityDenied(
+            yield* control
+              .execSecretMcp({
+                threadId: childId,
+                serverName: "ci-tools-mcp",
+                toolName: "read_build_status",
+                secretRefs: [SecretRef.make("secret-ref:0123456789abcdef0123456789abcdef")],
+                operationId: opId,
+                effectClass: "READ_ONLY",
+              })
+              .pipe(Effect.flip),
+          );
+          assert.strictEqual(denied.action, "secrets_access");
+          assert.strictEqual(yield* countReceipts(opId), 0);
         }).pipe(Effect.provide(makeControlLayer())),
     );
 
@@ -1407,12 +1467,13 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
                   effectClass: "READ_ONLY",
                 });
               }),
+              { withSecretExecutor: true },
             );
             assert.deepStrictEqual(replayed.receipt, first.receipt);
             assert.strictEqual(yield* countReceipts(operationId), 1);
 
             return first.receipt;
-          }).pipe(Effect.provide(makeControlLayer()));
+          }).pipe(Effect.provide(makeControlLayerWithSecretExecutor()));
 
           const receiptRun1 = yield* runIsolatedExec;
           const receiptRun2 = yield* runIsolatedExec;

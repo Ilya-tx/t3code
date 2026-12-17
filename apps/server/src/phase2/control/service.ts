@@ -1,4 +1,4 @@
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous sha256 digest inside SQLite transaction avoids async Effect.promise.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous sha256 digest of real tool execution output avoids async overhead.
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -8,6 +8,7 @@ import {
   type ApprovalResponseInput,
   type ApprovalResponseResult,
   AuthorityDeniedError,
+  CommandId,
   EffectiveAuthority,
   EffectClass,
   type ExecSecretMcpInput,
@@ -16,39 +17,82 @@ import {
   NeedsHumanReconcileError,
   OperationId,
   type OperationReceipt,
+  type ParentEdge,
   ParentEdgeId,
   ParentEdgeState,
+  ProjectId,
+  type ProviderApprovalDecision,
   type ReconcileEdgeInput,
   type ReconcileEdgeResult,
   type RecordOperationReceiptInput,
   type RecordOperationReceiptResult,
+  type RuntimeRequestId,
+  SecretProviderId,
+  type SecretRef,
+  SecretReferencePath,
   StaleLeaseError,
   TaskControlError,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
+import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import {
   areSecretRefsValid,
   assertCanExerciseAuthority,
   computeEffectiveAuthority,
   findOwnerOnlyAction,
   hasPathTraversalSegment,
+  intersectAuthorityWithParent,
+  intersectScopeLists,
   isScopeWithin,
   normalizeScopePath,
 } from "./authority.ts";
 
+export class SecretMcpExecutor extends Context.Service<
+  SecretMcpExecutor,
+  {
+    readonly execute: (input: {
+      readonly threadId: ThreadId;
+      readonly serverName: string;
+      readonly toolName: string;
+      readonly operationId: OperationId;
+      readonly effectClass: EffectClass;
+      readonly secretRefs: ReadonlyArray<SecretRef>;
+      readonly resolvedSecrets: ReadonlyMap<SecretRef, string>;
+    }) => Effect.Effect<
+      {
+        readonly output: string;
+        readonly provenance?: string;
+      },
+      AuthorityDeniedError
+    >;
+  }
+>()("t3/phase2/control/service/SecretMcpExecutor") {}
+
 export class TaskControlService extends Context.Service<
   TaskControlService,
   {
+    readonly registerParentEdge: (input: {
+      readonly edgeId?: ParentEdgeId;
+      readonly parentThreadId: ThreadId;
+      readonly childThreadId: ThreadId;
+      readonly explicitWorkspaceGrants: ReadonlyArray<string>;
+      readonly worktreeLease: string | null;
+      readonly childCeiling: string;
+      readonly activeGuardPolicy?: "allow" | "ask" | "deny";
+    }) => Effect.Effect<ParentEdge, TaskControlError>;
     readonly recordReceipt: (
       input: RecordOperationReceiptInput,
     ) => Effect.Effect<RecordOperationReceiptResult, TaskControlError>;
@@ -96,20 +140,132 @@ const decodeProvenanceJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(TrimmedNonEmptyString),
 );
 const encodeProvenanceJson = Schema.encodeSync(Schema.fromJsonString(TrimmedNonEmptyString));
-const encodeOutcomeDigestInput = Schema.encodeSync(
+const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
-      operationId: Schema.String,
-      threadId: Schema.String,
-      leaseGeneration: Schema.Number,
-      effectClass: EffectClass,
-      serverName: Schema.String,
-      toolName: Schema.String,
-      secretRefCount: Schema.Number,
-      secretRefsDigest: Schema.String,
+      responseCapability: Schema.optionalKey(
+        Schema.Struct({
+          type: Schema.String,
+          supportsFeedback: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
     }),
   ),
 );
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const collectJsonStrings = (root: unknown): ReadonlyArray<string> => {
+  const strings: Array<string> = [];
+  const stack: Array<unknown> = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === "string") {
+      strings.push(current);
+      continue;
+    }
+    if (Array.isArray(current)) {
+      for (const item of current) {
+        stack.push(item);
+      }
+      continue;
+    }
+    if (isPlainRecord(current)) {
+      for (const value of Object.values(current)) {
+        stack.push(value);
+      }
+    }
+  }
+  return strings;
+};
+
+const inspectApprovalPayload = (
+  payloadJson: string,
+  options: {
+    readonly requestId: RuntimeRequestId;
+    readonly decision: ApprovalResponseInput["decision"];
+    readonly parentThreadId: ThreadId;
+    readonly requireValidJson: boolean;
+  },
+): AuthorityDeniedError | undefined => {
+  const decoded = decodeUnknownJson(payloadJson);
+  if (Option.isNone(decoded)) {
+    const rawMatch = findOwnerOnlyAction([payloadJson]);
+    if (rawMatch !== undefined) {
+      return new AuthorityDeniedError({
+        action: rawMatch,
+        reason: `Owner-only action ${rawMatch} in pending request ${options.requestId} cannot be approved or narrowed by an agent.`,
+        threadId: options.parentThreadId,
+      });
+    }
+    if (options.requireValidJson) {
+      return new AuthorityDeniedError({
+        action: options.decision,
+        reason: `Approval request ${options.requestId} payload is malformed and cannot be verified.`,
+        threadId: options.parentThreadId,
+      });
+    }
+    return undefined;
+  }
+
+  if (isPlainRecord(decoded.value)) {
+    if (decoded.value["pushHooks"]) {
+      return new AuthorityDeniedError({
+        action: "git_push_pr",
+        reason: `Approval request ${options.requestId} carries pushHooks and requires human owner approval.`,
+        threadId: options.parentThreadId,
+      });
+    }
+    if (decoded.value["fullAccessOverride"]) {
+      return new AuthorityDeniedError({
+        action: options.decision,
+        reason: `Approval request ${options.requestId} carries fullAccessOverride and requires human owner approval.`,
+        threadId: options.parentThreadId,
+      });
+    }
+  }
+
+  const ownerOnlyMatch = findOwnerOnlyAction([...collectJsonStrings(decoded.value), payloadJson]);
+  if (ownerOnlyMatch !== undefined) {
+    return new AuthorityDeniedError({
+      action: ownerOnlyMatch,
+      reason: `Owner-only action ${ownerOnlyMatch} in pending request ${options.requestId} cannot be approved or narrowed by an agent.`,
+      threadId: options.parentThreadId,
+    });
+  }
+  return undefined;
+};
+
+const supportsLiveDeclineFeedback = (payloadJson: string, kind: string): boolean => {
+  if (kind === "user_input") return false;
+  const decoded = decodeRuntimeRequestCapability(payloadJson);
+  if (Option.isNone(decoded)) return false;
+  const capability = decoded.value.responseCapability;
+  return capability?.type === "live" && capability.supportsFeedback === true;
+};
+
+const SECRET_REF_PREFIX = "secret-ref:";
+
+const containsSensitiveMaterial = (
+  text: string,
+  secretRefs: ReadonlyArray<SecretRef>,
+  resolvedSecrets: ReadonlyMap<SecretRef, string>,
+): boolean => {
+  for (const ref of secretRefs) {
+    const token = ref.slice(SECRET_REF_PREFIX.length);
+    if (text.includes(ref) || (token.length > 0 && text.includes(token))) {
+      return true;
+    }
+  }
+  for (const value of resolvedSecrets.values()) {
+    if (value.length > 0 && text.includes(value)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationReceipt> => {
   const effectClass = decodeEffectClass(row.effect_class);
@@ -136,6 +292,38 @@ const TERMINAL_RECONCILE_STATES = new Set<string>(["COMPLETED", "CANCELLED"]);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const makeOrchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
+  const makeSecretMcpExecutor = yield* Effect.serviceOption(SecretMcpExecutor);
+  const makeSecretRequests = yield* Effect.serviceOption(SecretRequests.SecretRequests);
+  const makeSecretResolver = yield* Effect.serviceOption(SecretResolverCore.SecretResolver);
+  const operationLocks = new Map<
+    string,
+    { readonly semaphore: Semaphore.Semaphore; waiters: number }
+  >();
+
+  const withOperationLock = <A, E, R>(
+    operationId: OperationId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        let entry = operationLocks.get(operationId);
+        if (entry === undefined) {
+          entry = { semaphore: Semaphore.makeUnsafe(1), waiters: 0 };
+          operationLocks.set(operationId, entry);
+        }
+        entry.waiters += 1;
+        return entry;
+      }),
+      (entry) => entry.semaphore.withPermits(1)(effect),
+      (entry) =>
+        Effect.sync(() => {
+          entry.waiters -= 1;
+          if (entry.waiters === 0 && operationLocks.get(operationId) === entry) {
+            operationLocks.delete(operationId);
+          }
+        }),
+    );
 
   const withControlTransaction = <A, R>(
     effect: Effect.Effect<A, TaskControlError | SqlError.SqlError, R>,
@@ -157,6 +345,106 @@ const make = Effect.gen(function* () {
       WHERE edge_id = ${edgeId}
     `;
     return rows[0];
+  });
+
+  const findParentEdgeForChild = Effect.fnUntraced(function* (childThreadId: ThreadId) {
+    const rows = yield* sql<ParentEdgeRow>`
+      SELECT edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
+      FROM phase2_parent_edges
+      WHERE child_thread_id = ${childThreadId}
+      ORDER BY lease_generation DESC, updated_at DESC
+      LIMIT 1
+    `;
+    return rows[0];
+  });
+
+  const readLiveThreadWorktreePath = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const rows = yield* sql<{ readonly worktree_path: string | null }>`
+      SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS worktree_path
+      FROM orchestration_v2_projection_threads
+      WHERE thread_id = ${threadId}
+      LIMIT 1
+    `;
+    const raw = rows[0]?.worktree_path;
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      hasPathTraversalSegment(trimmed) ||
+      findOwnerOnlyAction([trimmed]) !== undefined
+    ) {
+      return null;
+    }
+    const normalized = normalizeScopePath(trimmed);
+    return normalized.length > 0 ? TrimmedNonEmptyString.make(normalized) : null;
+  });
+
+  const resolveEffectiveEdgeAuthority = Effect.fnUntraced(function* (
+    row: ParentEdgeRow,
+    visited: ReadonlySet<string> = new Set(),
+  ): Effect.fn.Return<Option.Option<EffectiveAuthority>, SqlError.SqlError> {
+    if (visited.has(row.child_thread_id)) {
+      return Option.none();
+    }
+    const stored = decodeAuthorityJson(row.authority_json);
+    if (Option.isNone(stored)) {
+      return Option.none();
+    }
+    let effective = computeEffectiveAuthority(stored.value, row.lease_generation);
+    if (effective.worktreeLease === null) {
+      const liveWorktreePath = yield* readLiveThreadWorktreePath(
+        ThreadId.make(row.child_thread_id),
+      );
+      if (liveWorktreePath !== null) {
+        const grants =
+          stored.value.explicitWorkspaceGrants.length === 0
+            ? [liveWorktreePath]
+            : stored.value.explicitWorkspaceGrants;
+        effective = computeEffectiveAuthority(
+          {
+            ...stored.value,
+            explicitWorkspaceGrants: grants,
+            worktreeLease: liveWorktreePath,
+          },
+          row.lease_generation,
+        );
+        const nextVisited = new Set(visited);
+        nextVisited.add(row.child_thread_id);
+        const grandparentRow = yield* findParentEdgeForChild(ThreadId.make(row.parent_thread_id));
+        if (grandparentRow !== undefined) {
+          const grandparentAuthority = yield* resolveEffectiveEdgeAuthority(
+            grandparentRow,
+            nextVisited,
+          );
+          if (Option.isNone(grandparentAuthority)) {
+            return Option.none();
+          }
+          effective = intersectAuthorityWithParent(effective, grandparentAuthority.value);
+        }
+      }
+    }
+    return Option.some(effective);
+  });
+
+  const failApprovalCas = Effect.fnUntraced(function* (params: {
+    readonly edgeId: ParentEdgeId;
+    readonly expectedLeaseGeneration: LeaseGeneration;
+    readonly action: ApprovalResponseInput["decision"];
+    readonly parentThreadId: ThreadId;
+  }) {
+    const refreshed = yield* findEdgeById(params.edgeId);
+    if (refreshed !== undefined && refreshed.lease_generation !== params.expectedLeaseGeneration) {
+      return yield* new StaleLeaseError({
+        edgeId: params.edgeId,
+        expectedGeneration: params.expectedLeaseGeneration,
+        actualGeneration: LeaseGeneration.make(refreshed.lease_generation),
+      });
+    }
+    return yield* new AuthorityDeniedError({
+      action: params.action,
+      reason: "Parent edge is no longer active for scoped approval.",
+      threadId: params.parentThreadId,
+    });
   });
 
   const failWithStaleLease = Effect.fnUntraced(function* (
@@ -247,6 +535,152 @@ const make = Effect.gen(function* () {
       });
     }
     return { recorded: false, receipt: decoded.value };
+  });
+
+  const registerParentEdge = Effect.fn("Phase2Control.registerParentEdge")(function* (input: {
+    readonly edgeId?: ParentEdgeId;
+    readonly parentThreadId: ThreadId;
+    readonly childThreadId: ThreadId;
+    readonly explicitWorkspaceGrants: ReadonlyArray<string>;
+    readonly worktreeLease: string | null;
+    readonly childCeiling: string;
+    readonly activeGuardPolicy?: "allow" | "ask" | "deny";
+  }) {
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const edgeId =
+      input.edgeId ?? ParentEdgeId.make(`edge:${input.parentThreadId}:${input.childThreadId}`);
+    const initialGeneration = LeaseGeneration.make(1);
+    const activeGuardPolicy =
+      input.activeGuardPolicy ?? (input.childCeiling === "approval-required" ? "ask" : "allow");
+    const rawGrants = input.explicitWorkspaceGrants
+      .map((grant) => grant.trim())
+      .filter((grant) => grant.length > 0 && !hasPathTraversalSegment(grant))
+      .map((grant) => TrimmedNonEmptyString.make(grant));
+    const rawLease =
+      input.worktreeLease !== null &&
+      input.worktreeLease.trim().length > 0 &&
+      !hasPathTraversalSegment(input.worktreeLease)
+        ? TrimmedNonEmptyString.make(input.worktreeLease.trim())
+        : null;
+    const derivedAuthority = computeEffectiveAuthority(
+      {
+        explicitWorkspaceGrants: rawGrants,
+        activeGuardPolicy,
+        childCeiling: TrimmedNonEmptyString.make(input.childCeiling.trim() || "approval-required"),
+        worktreeLease: rawLease,
+        leaseGeneration: initialGeneration,
+        fullAccessNeverGrantsApproval: true,
+        deniedOwnerOnlyActions: [],
+      },
+      initialGeneration,
+    );
+
+    const decodeEdgeRow = (row: ParentEdgeRow) => {
+      const state = decodeEdgeState(row.state);
+      const storedAuthority = decodeAuthorityJson(row.authority_json);
+      if (Option.isNone(state) || Option.isNone(storedAuthority)) {
+        return Option.none<ParentEdge>();
+      }
+      return Option.some<ParentEdge>({
+        edgeId: ParentEdgeId.make(row.edge_id),
+        parentThreadId: ThreadId.make(row.parent_thread_id),
+        childThreadId: ThreadId.make(row.child_thread_id),
+        leaseGeneration: LeaseGeneration.make(row.lease_generation),
+        state: state.value,
+        authority: computeEffectiveAuthority(storedAuthority.value, row.lease_generation),
+        updatedAt: row.updated_at,
+      });
+    };
+
+    return yield* withControlTransaction(
+      Effect.gen(function* () {
+        const existingPair = yield* sql<ParentEdgeRow>`
+          SELECT edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
+          FROM phase2_parent_edges
+          WHERE parent_thread_id = ${input.parentThreadId}
+            AND child_thread_id = ${input.childThreadId}
+          LIMIT 1
+        `;
+        const pairRow = existingPair[0];
+        if (pairRow !== undefined) {
+          const decoded = decodeEdgeRow(pairRow);
+          if (Option.isNone(decoded)) {
+            return yield* new AuthorityDeniedError({
+              action: "registerParentEdge",
+              reason: "Existing parent edge state or authority is malformed.",
+              threadId: input.parentThreadId,
+            });
+          }
+          return decoded.value;
+        }
+
+        const callerParentEdge = yield* findParentEdgeForChild(input.parentThreadId);
+        let authorityToPersist = derivedAuthority;
+        if (callerParentEdge !== undefined) {
+          const callerParentAuthority = yield* resolveEffectiveEdgeAuthority(callerParentEdge);
+          if (Option.isNone(callerParentAuthority)) {
+            return yield* new AuthorityDeniedError({
+              action: "registerParentEdge",
+              reason: "Caller parent edge authority is malformed.",
+              threadId: input.parentThreadId,
+            });
+          }
+          authorityToPersist = intersectAuthorityWithParent(
+            derivedAuthority,
+            callerParentAuthority.value,
+          );
+        }
+
+        yield* sql`
+          INSERT INTO phase2_parent_edges (
+            edge_id,
+            parent_thread_id,
+            child_thread_id,
+            lease_generation,
+            state,
+            authority_json,
+            updated_at
+          ) VALUES (
+            ${edgeId},
+            ${input.parentThreadId},
+            ${input.childThreadId},
+            ${initialGeneration},
+            'ACTIVE',
+            ${encodeAuthorityJson(authorityToPersist)},
+            ${nowIso}
+          )
+          ON CONFLICT(edge_id) DO NOTHING
+        `;
+
+        const row = yield* findEdgeById(edgeId);
+        if (row === undefined) {
+          return yield* new AuthorityDeniedError({
+            action: "registerParentEdge",
+            reason: "Parent edge could not be loaded after registration.",
+            threadId: input.parentThreadId,
+          });
+        }
+        if (
+          row.parent_thread_id !== input.parentThreadId ||
+          row.child_thread_id !== input.childThreadId
+        ) {
+          return yield* new AuthorityDeniedError({
+            action: "registerParentEdge",
+            reason: "Parent edge id is already bound to a different thread pair.",
+            threadId: input.parentThreadId,
+          });
+        }
+        const decoded = decodeEdgeRow(row);
+        if (Option.isNone(decoded)) {
+          return yield* new AuthorityDeniedError({
+            action: "registerParentEdge",
+            reason: "Stored parent edge state or authority is malformed.",
+            threadId: input.parentThreadId,
+          });
+        }
+        return decoded.value;
+      }),
+    );
   });
 
   const recordReceipt = Effect.fn("Phase2Control.recordReceipt")(function* (
@@ -458,7 +892,12 @@ const make = Effect.gen(function* () {
       });
     }
 
-    return yield* withControlTransaction(
+    const orchestrator = Option.orElse(
+      yield* Effect.serviceOption(Orchestrator.OrchestratorV2),
+      () => makeOrchestrator,
+    );
+
+    const prepared = yield* withControlTransaction(
       Effect.gen(function* () {
         const rows = yield* sql<ParentEdgeRow>`
           SELECT edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
@@ -476,8 +915,8 @@ const make = Effect.gen(function* () {
           });
         }
         const edgeState = decodeEdgeState(row.state);
-        const storedAuthority = decodeAuthorityJson(row.authority_json);
-        if (Option.isNone(edgeState) || Option.isNone(storedAuthority)) {
+        const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(row);
+        if (Option.isNone(edgeState) || Option.isNone(resolvedAuthority)) {
           return yield* new AuthorityDeniedError({
             action: input.decision,
             reason: "Stored parent edge state or authority is malformed.",
@@ -485,17 +924,17 @@ const make = Effect.gen(function* () {
           });
         }
 
-        let effectiveAuthority = computeEffectiveAuthority(
-          storedAuthority.value,
-          row.lease_generation,
-        );
+        let effectiveAuthority = resolvedAuthority.value;
+        const expectedLeaseGeneration = LeaseGeneration.make(row.lease_generation);
 
         const runtimeRequestRows = yield* sql<{
           readonly thread_id: string;
+          readonly node_id: string;
           readonly kind: string;
+          readonly status: string;
           readonly payload_json: string;
         }>`
-          SELECT thread_id, kind, payload_json
+          SELECT thread_id, node_id, kind, status, payload_json
           FROM orchestration_v2_projection_runtime_requests
           WHERE runtime_request_id = ${input.requestId}
           LIMIT 1
@@ -509,33 +948,100 @@ const make = Effect.gen(function* () {
               threadId: input.parentThreadId,
             });
           }
+          if (pendingRequest.status !== "pending") {
+            return yield* new AuthorityDeniedError({
+              action: input.decision,
+              reason: `Runtime request ${input.requestId} is already ${pendingRequest.status} and cannot be decided again.`,
+              threadId: input.parentThreadId,
+            });
+          }
+          if (pendingRequest.kind === "user_input" && input.decision !== "escalate_to_owner") {
+            return yield* new AuthorityDeniedError({
+              action: input.decision,
+              reason: `Runtime request ${input.requestId} is a user_input question and cannot be approved via approval control.`,
+              threadId: input.parentThreadId,
+            });
+          }
           if (input.decision === "approve_scoped" || input.decision === "narrow") {
-            const payloadOwnerOnlyMatch = findOwnerOnlyAction([
-              pendingRequest.kind,
-              pendingRequest.payload_json,
-            ]);
-            if (payloadOwnerOnlyMatch !== undefined) {
+            const kindOwnerOnlyMatch = findOwnerOnlyAction([pendingRequest.kind]);
+            if (kindOwnerOnlyMatch !== undefined) {
               return yield* new AuthorityDeniedError({
-                action: payloadOwnerOnlyMatch,
-                reason: `Owner-only action ${payloadOwnerOnlyMatch} in pending request ${input.requestId} cannot be approved or narrowed by an agent.`,
+                action: kindOwnerOnlyMatch,
+                reason: `Owner-only action ${kindOwnerOnlyMatch} in pending request ${input.requestId} cannot be approved or narrowed by an agent.`,
                 threadId: input.parentThreadId,
               });
+            }
+            const requestPayloadError = inspectApprovalPayload(pendingRequest.payload_json, {
+              requestId: input.requestId,
+              decision: input.decision,
+              parentThreadId: input.parentThreadId,
+              requireValidJson: false,
+            });
+            if (requestPayloadError !== undefined) {
+              return yield* requestPayloadError;
             }
           }
         }
 
+        if (input.decision === "approve_scoped" || input.decision === "narrow") {
+          const pendingNodeId = pendingRequest?.node_id ?? null;
+          const approvalItemRows = yield* sql<{ readonly payload_json: string }>`
+            SELECT payload_json
+            FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${input.childThreadId}
+              AND type = 'approval_request'
+              AND (
+                (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.requestId') END = ${input.requestId})
+                OR (${pendingNodeId} IS NOT NULL AND node_id = ${pendingNodeId} AND NOT json_valid(payload_json))
+              )
+            ORDER BY ordinal ASC
+          `;
+          for (const approvalItem of approvalItemRows) {
+            const itemError = inspectApprovalPayload(approvalItem.payload_json, {
+              requestId: input.requestId,
+              decision: input.decision,
+              parentThreadId: input.parentThreadId,
+              requireValidJson: true,
+            });
+            if (itemError !== undefined) {
+              return yield* itemError;
+            }
+          }
+        }
+
+        const shouldDispatchLive =
+          Option.isSome(orchestrator) &&
+          pendingRequest !== undefined &&
+          input.decision !== "escalate_to_owner";
+        const edgeId = ParentEdgeId.make(row.edge_id);
+
         if (input.decision === "decline" || input.decision === "escalate_to_owner") {
           const state: ApprovalDecisionState =
             input.decision === "decline" ? "DECLINED" : "ESCALATED_TO_OWNER";
-          yield* sql`
-            UPDATE phase2_parent_edges
-            SET updated_at = ${nowIso}
-            WHERE edge_id = ${ParentEdgeId.make(row.edge_id)}
-          `;
+          if (!shouldDispatchLive) {
+            yield* sql`
+              UPDATE phase2_parent_edges
+              SET updated_at = ${nowIso}
+              WHERE edge_id = ${edgeId}
+            `;
+          }
           return {
-            requestId: input.requestId,
+            edgeId,
+            expectedLeaseGeneration,
             state,
             effectiveAuthority,
+            normalizedNarrowScope: undefined,
+            liveDispatch: shouldDispatchLive
+              ? {
+                  decision: "decline" as ProviderApprovalDecision,
+                  feedback:
+                    input.reason !== undefined &&
+                    input.reason.trim().length > 0 &&
+                    supportsLiveDeclineFeedback(pendingRequest.payload_json, pendingRequest.kind)
+                      ? input.reason.trim()
+                      : undefined,
+                }
+              : undefined,
           };
         }
 
@@ -550,6 +1056,7 @@ const make = Effect.gen(function* () {
         }
 
         let decisionState: ApprovalDecisionState = "APPROVED_SCOPED";
+        let normalizedNarrowScope: string | undefined;
         if (input.decision === "narrow") {
           if (input.narrowedScope === undefined || hasPathTraversalSegment(input.narrowedScope)) {
             return yield* new AuthorityDeniedError({
@@ -558,10 +1065,10 @@ const make = Effect.gen(function* () {
               threadId: input.parentThreadId,
             });
           }
-          const normalizedNarrowScope = normalizeScopePath(input.narrowedScope);
+          normalizedNarrowScope = normalizeScopePath(input.narrowedScope);
           const lease = effectiveAuthority.worktreeLease;
           const withinGrants = effectiveAuthority.explicitWorkspaceGrants.some((grant) =>
-            isScopeWithin(normalizedNarrowScope, grant),
+            isScopeWithin(normalizedNarrowScope!, grant),
           );
           const withinLease = lease !== null && isScopeWithin(normalizedNarrowScope, lease);
           if (!withinGrants || !withinLease) {
@@ -571,27 +1078,225 @@ const make = Effect.gen(function* () {
               threadId: input.parentThreadId,
             });
           }
-          effectiveAuthority = {
-            ...effectiveAuthority,
-            explicitWorkspaceGrants: [TrimmedNonEmptyString.make(normalizedNarrowScope)],
-          };
+          const intersectedGrants = intersectScopeLists(
+            effectiveAuthority.explicitWorkspaceGrants,
+            [normalizedNarrowScope],
+          );
+          if (intersectedGrants.length === 0) {
+            return yield* new AuthorityDeniedError({
+              action: "narrow",
+              reason: "narrowedScope must stay within effective workspace grants and lease.",
+              threadId: input.parentThreadId,
+            });
+          }
+          effectiveAuthority = computeEffectiveAuthority(
+            {
+              ...effectiveAuthority,
+              explicitWorkspaceGrants: intersectedGrants,
+            },
+            row.lease_generation,
+          );
           decisionState = "NARROWED";
         }
 
-        yield* sql`
-          UPDATE phase2_parent_edges
-          SET authority_json = ${encodeAuthorityJson(effectiveAuthority)},
-              updated_at = ${nowIso}
-          WHERE edge_id = ${ParentEdgeId.make(row.edge_id)}
-        `;
+        if (!shouldDispatchLive) {
+          const updated =
+            normalizedNarrowScope !== undefined
+              ? yield* sql<{ readonly lease_generation: number }>`
+                  UPDATE phase2_parent_edges
+                  SET authority_json = ${encodeAuthorityJson(effectiveAuthority)},
+                      updated_at = ${nowIso}
+                  WHERE edge_id = ${edgeId}
+                    AND lease_generation = ${expectedLeaseGeneration}
+                    AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+                  RETURNING lease_generation
+                `
+              : yield* sql<{ readonly lease_generation: number }>`
+                  UPDATE phase2_parent_edges
+                  SET updated_at = ${nowIso}
+                  WHERE edge_id = ${edgeId}
+                    AND lease_generation = ${expectedLeaseGeneration}
+                    AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+                  RETURNING lease_generation
+                `;
+          if (updated.length === 0) {
+            return yield* failApprovalCas({
+              edgeId,
+              expectedLeaseGeneration,
+              action: input.decision,
+              parentThreadId: input.parentThreadId,
+            });
+          }
+        }
 
         return {
-          requestId: input.requestId,
+          edgeId,
+          expectedLeaseGeneration,
           state: decisionState,
           effectiveAuthority,
+          normalizedNarrowScope,
+          liveDispatch: shouldDispatchLive
+            ? {
+                decision: "accept" as ProviderApprovalDecision,
+                feedback: undefined,
+              }
+            : undefined,
         };
       }),
     );
+
+    let finalAuthority = prepared.effectiveAuthority;
+    if (prepared.liveDispatch !== undefined && Option.isSome(orchestrator)) {
+      const liveDispatch = prepared.liveDispatch;
+      // Dispatch outside SQLite transaction so OrchestratorV2 acquires its own thread lock cleanly.
+      yield* orchestrator.value
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make(
+            `phase2-approval:${input.childThreadId}:${input.requestId}:${input.decision}`,
+          ),
+          threadId: input.childThreadId,
+          requestId: input.requestId,
+          decision: liveDispatch.decision,
+          ...(liveDispatch.feedback === undefined ? {} : { feedback: liveDispatch.feedback }),
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("Failed to dispatch live runtime request response", {
+              threadId: input.childThreadId,
+              requestId: input.requestId,
+              decision: input.decision,
+              errorTag: cause._tag,
+            }),
+          ),
+          Effect.mapError(
+            () =>
+              new AuthorityDeniedError({
+                action: input.decision,
+                reason: `Live runtime request ${input.requestId} could not be resolved through orchestration.`,
+                threadId: input.parentThreadId,
+              }),
+          ),
+        );
+
+      finalAuthority = yield* withControlTransaction(
+        Effect.gen(function* () {
+          if (input.decision === "decline") {
+            yield* sql`
+              UPDATE phase2_parent_edges
+              SET updated_at = ${nowIso}
+              WHERE edge_id = ${prepared.edgeId}
+            `;
+            return prepared.effectiveAuthority;
+          }
+
+          if (prepared.normalizedNarrowScope === undefined) {
+            const updatedRows = yield* sql<ParentEdgeRow>`
+              UPDATE phase2_parent_edges
+              SET updated_at = ${nowIso}
+              WHERE edge_id = ${prepared.edgeId}
+                AND lease_generation = ${prepared.expectedLeaseGeneration}
+                AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+              RETURNING edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
+            `;
+            const updatedRow = updatedRows[0];
+            if (updatedRow === undefined) {
+              return yield* failApprovalCas({
+                edgeId: prepared.edgeId,
+                expectedLeaseGeneration: prepared.expectedLeaseGeneration,
+                action: input.decision,
+                parentThreadId: input.parentThreadId,
+              });
+            }
+            const refreshedAuthority = yield* resolveEffectiveEdgeAuthority(updatedRow);
+            return Option.getOrElse(refreshedAuthority, () => prepared.effectiveAuthority);
+          }
+
+          const currentRow = yield* findEdgeById(prepared.edgeId);
+          if (currentRow === undefined) {
+            return yield* failApprovalCas({
+              edgeId: prepared.edgeId,
+              expectedLeaseGeneration: prepared.expectedLeaseGeneration,
+              action: input.decision,
+              parentThreadId: input.parentThreadId,
+            });
+          }
+          if (currentRow.lease_generation !== prepared.expectedLeaseGeneration) {
+            return yield* new StaleLeaseError({
+              edgeId: prepared.edgeId,
+              expectedGeneration: prepared.expectedLeaseGeneration,
+              actualGeneration: LeaseGeneration.make(currentRow.lease_generation),
+            });
+          }
+          const currentState = decodeEdgeState(currentRow.state);
+          const currentAuthority = yield* resolveEffectiveEdgeAuthority(currentRow);
+          if (Option.isNone(currentState) || Option.isNone(currentAuthority)) {
+            return yield* new AuthorityDeniedError({
+              action: input.decision,
+              reason: "Stored parent edge state or authority is malformed.",
+              threadId: input.parentThreadId,
+            });
+          }
+          const currentAuthorityError = assertCanExerciseAuthority({
+            action: input.decision,
+            threadId: input.parentThreadId,
+            edgeState: currentState.value,
+            authority: currentAuthority.value,
+          });
+          if (currentAuthorityError !== undefined) {
+            return yield* currentAuthorityError;
+          }
+
+          const withinCurrentLease =
+            currentAuthority.value.worktreeLease !== null &&
+            isScopeWithin(prepared.normalizedNarrowScope, currentAuthority.value.worktreeLease);
+          const monotonicGrants = intersectScopeLists(
+            currentAuthority.value.explicitWorkspaceGrants,
+            [prepared.normalizedNarrowScope],
+          );
+          if (!withinCurrentLease || monotonicGrants.length === 0) {
+            return yield* new AuthorityDeniedError({
+              action: "narrow",
+              reason: "narrowedScope no longer stays within current effective workspace grants.",
+              threadId: input.parentThreadId,
+            });
+          }
+          const monotonicAuthority = computeEffectiveAuthority(
+            {
+              ...currentAuthority.value,
+              explicitWorkspaceGrants: monotonicGrants,
+            },
+            currentRow.lease_generation,
+          );
+          const updated = yield* sql<{ readonly lease_generation: number }>`
+            UPDATE phase2_parent_edges
+            SET authority_json = ${encodeAuthorityJson(monotonicAuthority)},
+                updated_at = ${nowIso}
+            WHERE edge_id = ${prepared.edgeId}
+              AND lease_generation = ${prepared.expectedLeaseGeneration}
+              AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+            RETURNING lease_generation
+          `;
+          if (updated.length === 0) {
+            return yield* failApprovalCas({
+              edgeId: prepared.edgeId,
+              expectedLeaseGeneration: prepared.expectedLeaseGeneration,
+              action: input.decision,
+              parentThreadId: input.parentThreadId,
+            });
+          }
+          return monotonicAuthority;
+        }),
+      );
+    }
+
+    return {
+      requestId: input.requestId,
+      state: prepared.state,
+      effectiveAuthority: finalAuthority,
+    };
   });
 
   const execSecretMcp = Effect.fn("Phase2Control.execSecretMcp")(function* (
@@ -614,76 +1319,213 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const secretRefsDigest = sha256HexSync(input.secretRefs.join(","));
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    const executorOption = Option.orElse(
+      yield* Effect.serviceOption(SecretMcpExecutor),
+      () => makeSecretMcpExecutor,
+    );
+    const secretRequestsOption = Option.orElse(
+      yield* Effect.serviceOption(SecretRequests.SecretRequests),
+      () => makeSecretRequests,
+    );
+    const secretResolverOption = Option.orElse(
+      yield* Effect.serviceOption(SecretResolverCore.SecretResolver),
+      () => makeSecretResolver,
+    );
 
-    return yield* withControlTransaction(
+    return yield* withOperationLock(
+      input.operationId,
       Effect.gen(function* () {
-        const edgeRows = yield* sql<ParentEdgeRow>`
-          SELECT edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
-          FROM phase2_parent_edges
-          WHERE child_thread_id = ${input.threadId}
-          ORDER BY lease_generation DESC
-          LIMIT 1
-        `;
-        const edgeRow = edgeRows[0];
-        if (edgeRow === undefined) {
-          return yield* new AuthorityDeniedError({
-            action: "execSecretMcp",
-            reason: "No parent edge authorizes this thread for secret MCP execution.",
-            threadId: input.threadId,
-          });
-        }
-        const edgeState = decodeEdgeState(edgeRow.state);
-        const storedAuthority = decodeAuthorityJson(edgeRow.authority_json);
-        if (Option.isNone(edgeState) || Option.isNone(storedAuthority)) {
-          return yield* new AuthorityDeniedError({
-            action: "execSecretMcp",
-            reason: "Parent edge authority could not be verified.",
-            threadId: input.threadId,
-          });
-        }
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const precheck = yield* withControlTransaction(
+          Effect.gen(function* () {
+            const edgeRow = yield* findParentEdgeForChild(input.threadId);
+            if (edgeRow === undefined) {
+              return yield* new AuthorityDeniedError({
+                action: "execSecretMcp",
+                reason: "No parent edge authorizes this thread for secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            const edgeState = decodeEdgeState(edgeRow.state);
+            const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(edgeRow);
+            if (Option.isNone(edgeState) || Option.isNone(resolvedAuthority)) {
+              return yield* new AuthorityDeniedError({
+                action: "execSecretMcp",
+                reason: "Parent edge authority could not be verified.",
+                threadId: input.threadId,
+              });
+            }
 
-        const effectiveAuthority = computeEffectiveAuthority(
-          storedAuthority.value,
-          edgeRow.lease_generation,
-        );
-        const authorityError = assertCanExerciseAuthority({
-          action: "execSecretMcp",
-          threadId: input.threadId,
-          edgeState: edgeState.value,
-          authority: effectiveAuthority,
-        });
-        if (authorityError !== undefined) {
-          return yield* authorityError;
-        }
+            const authorityError = assertCanExerciseAuthority({
+              action: "execSecretMcp",
+              threadId: input.threadId,
+              edgeState: edgeState.value,
+              authority: resolvedAuthority.value,
+            });
+            if (authorityError !== undefined) {
+              return yield* authorityError;
+            }
 
-        const outcomeDigest = sha256HexSync(
-          encodeOutcomeDigestInput({
-            operationId: input.operationId,
-            threadId: input.threadId,
-            leaseGeneration: edgeRow.lease_generation,
-            effectClass: input.effectClass,
-            serverName: input.serverName,
-            toolName: input.toolName,
-            secretRefCount: input.secretRefs.length,
-            secretRefsDigest,
+            if (Option.isNone(executorOption)) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason:
+                  "No host stdio secret MCP executor is configured; refusing synthetic secret execution.",
+                threadId: input.threadId,
+              });
+            }
+
+            const existingRow = yield* findReceiptByOperationId(input.operationId);
+            if (existingRow !== undefined) {
+              if (existingRow.thread_id !== input.threadId) {
+                return yield* new AuthorityDeniedError({
+                  action: "execSecretMcp",
+                  reason: "Operation receipt id is already bound to a different thread.",
+                  threadId: input.threadId,
+                });
+              }
+              const decoded = decodeReceiptRow(existingRow);
+              if (Option.isNone(decoded)) {
+                return yield* new AuthorityDeniedError({
+                  action: "execSecretMcp",
+                  reason: "Existing operation receipt could not be decoded.",
+                  threadId: input.threadId,
+                });
+              }
+              return {
+                leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
+                existingReceipt: decoded.value,
+                executor: executorOption.value,
+                projectId: undefined as ProjectId | undefined,
+              };
+            }
+
+            let projectId: ProjectId | undefined;
+            if (Option.isSome(secretRequestsOption)) {
+              const threadRows = yield* sql<{ readonly project_id: string }>`
+                SELECT project_id
+                FROM orchestration_v2_projection_threads
+                WHERE thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              const rawProjectId = threadRows[0]?.project_id;
+              if (typeof rawProjectId === "string" && rawProjectId.trim().length > 0) {
+                projectId = ProjectId.make(rawProjectId);
+              }
+            }
+
+            return {
+              leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
+              existingReceipt: undefined,
+              executor: executorOption.value,
+              projectId,
+            };
           }),
         );
+
+        if (precheck.existingReceipt !== undefined) {
+          return {
+            operationId: input.operationId,
+            receipt: precheck.existingReceipt,
+          };
+        }
+
+        const resolvedSecrets = new Map<SecretRef, string>();
+        const uniqueSecretRefs = Array.from(new Set(input.secretRefs));
+        if (Option.isSome(secretRequestsOption) || Option.isSome(secretResolverOption)) {
+          const unresolvedRefs: Array<SecretRef> = [];
+          if (Option.isSome(secretRequestsOption) && precheck.projectId !== undefined) {
+            for (const ref of uniqueSecretRefs) {
+              const consumed = yield* secretRequestsOption.value
+                .consume({ ref, projectId: precheck.projectId })
+                .pipe(Effect.catchTags({ SecretRequestError: () => Effect.undefined }));
+              if (typeof consumed === "string" && consumed.length > 0) {
+                resolvedSecrets.set(ref, consumed);
+              } else if (Option.isNone(secretResolverOption)) {
+                return yield* new AuthorityDeniedError({
+                  action: "secrets_access",
+                  reason: "Requested secret reference could not be resolved; refusing execution.",
+                  threadId: input.threadId,
+                });
+              } else {
+                unresolvedRefs.push(ref);
+              }
+            }
+          } else {
+            unresolvedRefs.push(...uniqueSecretRefs);
+          }
+
+          if (Option.isSome(secretResolverOption) && unresolvedRefs.length > 0) {
+            const references = unresolvedRefs.map((ref) => ({
+              provider: SecretProviderId.make("secret-ref"),
+              reference: SecretReferencePath.make(ref),
+            }));
+            const values = yield* secretResolverOption.value.read(references);
+            unresolvedRefs.forEach((ref, index) => {
+              const value = values[index];
+              if (typeof value === "string" && value.length > 0) {
+                resolvedSecrets.set(ref, value);
+              }
+            });
+          }
+
+          if (uniqueSecretRefs.some((ref) => !resolvedSecrets.has(ref))) {
+            return yield* new AuthorityDeniedError({
+              action: "secrets_access",
+              reason: "Requested secret reference could not be resolved; refusing execution.",
+              threadId: input.threadId,
+            });
+          }
+        }
+
+        const execution = yield* precheck.executor
+          .execute({
+            threadId: input.threadId,
+            serverName: input.serverName,
+            toolName: input.toolName,
+            operationId: input.operationId,
+            effectClass: input.effectClass,
+            secretRefs: input.secretRefs,
+            resolvedSecrets,
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              containsSensitiveMaterial(error.reason, input.secretRefs, resolvedSecrets) ||
+              containsSensitiveMaterial(error.action, input.secretRefs, resolvedSecrets)
+                ? new AuthorityDeniedError({
+                    action: "secrets_access",
+                    reason: "Host stdio secret MCP execution failed.",
+                    threadId: input.threadId,
+                  })
+                : error,
+            ),
+          );
+
+        const outcomeDigest = sha256HexSync(execution.output);
+        const defaultProvenance = `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`;
+        const candidateProvenance =
+          execution.provenance !== undefined && execution.provenance.trim().length > 0
+            ? execution.provenance.trim()
+            : defaultProvenance;
+        const safeProvenance = containsSensitiveMaterial(
+          candidateProvenance,
+          input.secretRefs,
+          resolvedSecrets,
+        )
+          ? defaultProvenance
+          : candidateProvenance;
 
         const candidateReceipt: OperationReceipt = {
           operationId: input.operationId,
           threadId: input.threadId,
-          leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
+          leaseGeneration: precheck.leaseGeneration,
           effectClass: input.effectClass,
           outcomeHash: TrimmedNonEmptyString.make(`sha256:${outcomeDigest}`),
-          receiptProvenance: TrimmedNonEmptyString.make(
-            `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
-          ),
+          receiptProvenance: TrimmedNonEmptyString.make(safeProvenance),
           committedAt: nowIso,
         };
 
-        const recorded = yield* insertOrLoadReceipt(candidateReceipt);
+        const recorded = yield* withControlTransaction(insertOrLoadReceipt(candidateReceipt));
         return {
           operationId: input.operationId,
           receipt: recorded.receipt,
@@ -693,6 +1535,7 @@ const make = Effect.gen(function* () {
   });
 
   return TaskControlService.of({
+    registerParentEdge,
     recordReceipt,
     reconcileEdge,
     advanceLease,

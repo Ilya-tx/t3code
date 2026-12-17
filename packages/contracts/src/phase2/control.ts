@@ -60,7 +60,7 @@ export const OwnerOnlyAction = Schema.Literals([
   "external_send",
   "destructive_host_db",
   "secrets_access",
-  "unauthorized_gpt_astra_spawn",
+  "disallowed_model_spawn",
 ]);
 export type OwnerOnlyAction = typeof OwnerOnlyAction.Type;
 

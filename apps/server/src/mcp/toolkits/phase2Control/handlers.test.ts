@@ -34,7 +34,7 @@ const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
   "external_send",
   "destructive_host_db",
   "secrets_access",
-  "unauthorized_gpt_astra_spawn",
+  "disallowed_model_spawn",
 ];
 
 const encodeAuthority = Schema.encodeSync(Schema.fromJsonString(EffectiveAuthority));
@@ -48,6 +48,7 @@ const makeTestLayer = (options?: {
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly client?: McpInvocationContext.McpClientCaller;
   readonly activeRunId?: RunId | null;
+  readonly withSecretExecutor?: boolean;
 }) => {
   const invocationLayer = Layer.succeed(McpInvocationContext.McpInvocationContext, {
     environmentId: EnvironmentId.make("env-phase2-control"),
@@ -81,7 +82,28 @@ const makeTestLayer = (options?: {
           ),
         ).pipe(Layer.provide(McpToolAccessTestkit.liveThreadsLayer));
 
-  const controlLayer = ControlService.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+  const secretExecutorLayer =
+    options?.withSecretExecutor === false
+      ? Layer.empty
+      : Layer.succeed(
+          ControlService.SecretMcpExecutor,
+          ControlService.SecretMcpExecutor.of({
+            execute: (input) =>
+              Effect.succeed({
+                output: JSON.stringify({
+                  serverName: input.serverName,
+                  toolName: input.toolName,
+                  status: "ok",
+                }),
+                provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
+              }),
+          }),
+        );
+
+  const controlLayer = ControlService.layer.pipe(
+    Layer.provideMerge(secretExecutorLayer),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+  );
 
   const handlerLayer = McpToolAccess.HandlersLayer.layer(Phase2ControlHandlers.layer).pipe(
     Layer.provideMerge(Layer.mergeAll(invocationLayer, threadLayer, controlLayer)),
@@ -291,6 +313,41 @@ describe("Phase2ControlToolkit handlers", () => {
         );
         assert.notInclude(JSON.stringify(rejected.result), rawSecret);
       }).pipe(Effect.provide(makeTestLayer({ callerThreadId: childThreadId }))),
+  );
+
+  it.effect(
+    "t3_mcp_exec fails closed with zero receipts when no SecretMcpExecutor is configured",
+    () =>
+      Effect.gen(function* () {
+        yield* seedEdge({ leaseGeneration: 1 });
+        const sql = yield* SqlClient.SqlClient;
+        const opNoExec = OperationId.make("op-mcp-no-executor");
+
+        const denied = yield* callTool("t3_mcp_exec", {
+          threadId: childThreadId,
+          serverName: "ci-tools-mcp",
+          toolName: "read_build_status",
+          secretRefs: [SecretRef.make("secret-ref:fedcba9876543210fedcba9876543210")],
+          operationId: opNoExec,
+          effectClass: "READ_ONLY",
+        });
+        assert.isDefined(denied);
+        assert.isTrue(denied.isFailure);
+        assert.strictEqual(
+          (denied.result as { readonly _tag: string })._tag,
+          "AuthorityDeniedError",
+        );
+        assert.strictEqual((denied.result as { readonly action: string }).action, "secrets_access");
+
+        const rows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count
+          FROM phase2_operation_receipts
+          WHERE operation_id = ${opNoExec}
+        `;
+        assert.strictEqual(rows[0]?.count ?? 0, 0);
+      }).pipe(
+        Effect.provide(makeTestLayer({ callerThreadId: childThreadId, withSecretExecutor: false })),
+      ),
   );
 
   it.effect("t3_mcp_exec rejects cross-thread spoofing when caller is not input.threadId", () =>

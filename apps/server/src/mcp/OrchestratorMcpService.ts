@@ -168,6 +168,7 @@ import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlTo
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as ControlService from "../phase2/control/service.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -1580,6 +1581,7 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const makeTaskControl = yield* Effect.serviceOption(ControlService.TaskControlService);
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -3360,11 +3362,12 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const parentCwd = yield* parentWorkspaceCwd(parent);
       const target = yield* resolveTargetRechecking({
         parent,
         target: input.target,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd: parentCwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
@@ -3543,6 +3546,48 @@ const make = Effect.gen(function* () {
               threadId: childThreadId,
               runId: childRunEvent.event.payload.id,
             });
+          }
+          if (childThreadId !== null) {
+            const taskControl = Option.orElse(
+              yield* Effect.serviceOption(ControlService.TaskControlService),
+              () => makeTaskControl,
+            );
+            if (Option.isSome(taskControl)) {
+              const childShell = yield* threadManagement
+                .getThreadShell(childThreadId)
+                .pipe(Effect.orElseSucceed(() => null));
+              const childWorktreePath =
+                childShell?.worktreePath !== null &&
+                childShell?.worktreePath !== undefined &&
+                childShell.worktreePath.trim().length > 0
+                  ? childShell.worktreePath.trim()
+                  : null;
+              const isWorktreeIsolation = input.isolation === "worktree";
+              const childLease = isWorktreeIsolation
+                ? childWorktreePath
+                : (childWorktreePath ?? parent.thread.worktreePath ?? parentCwd ?? null);
+              const explicitWorkspaceGrants = isWorktreeIsolation
+                ? childWorktreePath !== null
+                  ? [childWorktreePath]
+                  : []
+                : Array.from(
+                    new Set(
+                      [childLease, parentCwd].filter(
+                        (entry): entry is string =>
+                          entry !== null && entry !== undefined && entry.trim().length > 0,
+                      ),
+                    ),
+                  );
+              yield* taskControl.value
+                .registerParentEdge({
+                  parentThreadId: scope.thread.threadId,
+                  childThreadId,
+                  explicitWorkspaceGrants,
+                  worktreeLease: childLease,
+                  childCeiling: runtimeMode,
+                })
+                .pipe(Effect.ignore);
+            }
           }
           return yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)

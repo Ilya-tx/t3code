@@ -14,7 +14,7 @@ const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
   "external_send",
   "destructive_host_db",
   "secrets_access",
-  "unauthorized_gpt_astra_spawn",
+  "disallowed_model_spawn",
 ];
 
 const ACTIVE_APPROVAL_EDGE_STATES = new Set<ParentEdgeState>(["ACTIVE", "ADOPTED", "RETRY_FENCED"]);
@@ -33,12 +33,12 @@ const OWNER_ONLY_PATTERNS: ReadonlyArray<readonly [OwnerOnlyAction, RegExp]> = [
   ["external_send", /(?:^|[^a-z0-9])external_send(?:$|[^a-z0-9])/i],
   [
     "destructive_host_db",
-    /(?:^|[^a-z0-9])destructive_host_db(?:$|[^a-z0-9])|\.t3[\\/]userdata\b|\bpacman\b|\bluks(?:open|format|close|dump|header)?\b|\bcryptsetup\b/i,
+    /(?:^|[^a-z0-9])destructive_host_db(?:$|[^a-z0-9])|\.t3[\\/]userdata\b|(?:^|[^a-z0-9])host_system_mutation(?:$|[^a-z0-9])|(?:^|[^a-z0-9])bootloader_or_disk_mutation(?:$|[^a-z0-9])|\/etc\/fstab\b|\bmkfs(?:\.[a-z0-9_-]+)?\b|\bdd\s+if=/i,
   ],
   ["secrets_access", /(?:^|[^a-z0-9])secrets_access(?:$|[^a-z0-9])/i],
   [
-    "unauthorized_gpt_astra_spawn",
-    /(?:^|[^a-z0-9])unauthorized_gpt_astra_spawn(?:$|[^a-z0-9])|(?:^|[^a-z0-9])gpt-|(?:^|[^a-z0-9])astra(?:$|[^a-z0-9])/i,
+    "disallowed_model_spawn",
+    /(?:^|[^a-z0-9])disallowed_model_spawn(?:$|[^a-z0-9])|(?:^|[^a-z0-9])disallowed_provider_spawn(?:$|[^a-z0-9])|(?:^|[^a-z0-9])unapproved_model_spawn(?:$|[^a-z0-9])/i,
   ],
 ];
 
@@ -47,6 +47,31 @@ const UNATTENDED_ALLOWED_CHILD_CEILINGS = new Set<string>([
   "auto",
   "full-access",
 ]);
+
+const CHILD_CEILING_RANK: Readonly<Record<string, number>> = {
+  "approval-required": 0,
+  "auto-accept-edits": 1,
+  auto: 2,
+  "full-access": 3,
+};
+
+const GUARD_POLICY_RANK: Readonly<Record<EffectiveAuthority["activeGuardPolicy"], number>> = {
+  deny: 0,
+  ask: 1,
+  allow: 2,
+};
+
+const ceilingRank = (ceiling: string): number =>
+  Object.hasOwn(CHILD_CEILING_RANK, ceiling) ? CHILD_CEILING_RANK[ceiling]! : -1;
+
+const narrowChildCeiling = (requested: string, parentCeiling: string): string =>
+  ceilingRank(requested) <= ceilingRank(parentCeiling) ? requested : parentCeiling;
+
+const narrowGuardPolicy = (
+  requested: EffectiveAuthority["activeGuardPolicy"],
+  parentPolicy: EffectiveAuthority["activeGuardPolicy"],
+): EffectiveAuthority["activeGuardPolicy"] =>
+  GUARD_POLICY_RANK[requested] <= GUARD_POLICY_RANK[parentPolicy] ? requested : parentPolicy;
 
 export const hasPathTraversalSegment = (rawPath: string): boolean =>
   rawPath.split(/[\\/]/).some((segment) => segment === "..");
@@ -93,31 +118,66 @@ export const findOwnerOnlyAction = (
 export const areSecretRefsValid = (secretRefs: ReadonlyArray<SecretRef>): boolean =>
   secretRefs.length > 0 && secretRefs.every((ref) => SECRET_REF_PATTERN.test(ref));
 
+const intersectScopePair = (a: string, b: string): string | undefined => {
+  if (findOwnerOnlyAction([a, b]) !== undefined) return undefined;
+  const normalizedA = normalizeScopePath(a);
+  const normalizedB = normalizeScopePath(b);
+  if (normalizedA.length === 0 || normalizedB.length === 0) return undefined;
+  if (isScopeWithin(normalizedA, normalizedB)) return normalizedA;
+  if (isScopeWithin(normalizedB, normalizedA)) return normalizedB;
+  return undefined;
+};
+
+export const intersectScopeLists = (
+  grants: ReadonlyArray<string>,
+  bounds: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
+  const result: Array<string> = [];
+  const seen = new Set<string>();
+  for (const grant of grants) {
+    for (const bound of bounds) {
+      const intersected = intersectScopePair(grant, bound);
+      if (intersected !== undefined && !seen.has(intersected)) {
+        seen.add(intersected);
+        result.push(intersected);
+      }
+    }
+  }
+  return result;
+};
+
 const intersectGrantsWithLease = (
   grants: ReadonlyArray<string>,
   worktreeLease: string | null,
 ): ReadonlyArray<string> => {
   if (worktreeLease === null) return [];
-  const normalizedLease = normalizeScopePath(worktreeLease);
-  if (normalizedLease.length === 0) return [];
-  const result: Array<string> = [];
-  const seen = new Set<string>();
-  for (const grant of grants) {
-    if (findOwnerOnlyAction([grant]) !== undefined) continue;
-    const normalizedGrant = normalizeScopePath(grant);
-    if (normalizedGrant.length === 0) continue;
-    let intersected: string | undefined;
-    if (isScopeWithin(normalizedGrant, normalizedLease)) {
-      intersected = normalizedGrant;
-    } else if (isScopeWithin(normalizedLease, normalizedGrant)) {
-      intersected = normalizedLease;
-    }
-    if (intersected !== undefined && !seen.has(intersected)) {
-      seen.add(intersected);
-      result.push(intersected);
-    }
-  }
-  return result;
+  return intersectScopeLists(grants, [worktreeLease]);
+};
+
+export const intersectAuthorityWithParent = (
+  child: EffectiveAuthority,
+  parent: EffectiveAuthority,
+): EffectiveAuthority => {
+  const narrowedLease =
+    child.worktreeLease === null || parent.worktreeLease === null
+      ? null
+      : (intersectScopePair(child.worktreeLease, parent.worktreeLease) ?? null);
+  const narrowedGrants = intersectScopeLists(
+    child.explicitWorkspaceGrants,
+    parent.explicitWorkspaceGrants,
+  );
+  const narrowedCeiling = narrowChildCeiling(child.childCeiling, parent.childCeiling);
+  const narrowedGuardPolicy = narrowGuardPolicy(child.activeGuardPolicy, parent.activeGuardPolicy);
+  return computeEffectiveAuthority(
+    {
+      ...child,
+      explicitWorkspaceGrants: narrowedGrants,
+      activeGuardPolicy: narrowedGuardPolicy,
+      childCeiling: narrowedCeiling,
+      worktreeLease: narrowedLease,
+    },
+    child.leaseGeneration,
+  );
 };
 
 export const computeEffectiveAuthority = (

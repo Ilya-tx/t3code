@@ -87,7 +87,7 @@ const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
   "external_send",
   "destructive_host_db",
   "secrets_access",
-  "unauthorized_gpt_astra_spawn",
+  "disallowed_model_spawn",
 ];
 
 const ALL_FENCE_BOUNDARIES: ReadonlyArray<AdapterFenceBoundary> = [
@@ -421,6 +421,20 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
               Layer.mergeAll(
                 Layer.succeed(SqlClient.SqlClient, sql),
                 Layer.succeed(ServerConfig.ServerConfig, serverConfig),
+                Layer.succeed(
+                  ControlService.SecretMcpExecutor,
+                  ControlService.SecretMcpExecutor.of({
+                    execute: (input) =>
+                      Effect.succeed({
+                        output: JSON.stringify({
+                          serverName: input.serverName,
+                          toolName: input.toolName,
+                          status: "ok",
+                        }),
+                        provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
+                      }),
+                  }),
+                ),
                 Layer.succeed(
                   FailoverTestHooks.AccountFailoverTestHooks,
                   FailoverTestHooks.AccountFailoverTestHooks.of({
