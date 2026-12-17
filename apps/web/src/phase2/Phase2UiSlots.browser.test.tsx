@@ -812,7 +812,9 @@ describe("phase 2 inline slots", () => {
       );
 
       await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
-      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId } }]);
+      expect(readJobMemory.calls).toEqual([
+        { environmentId, input: { taskId, metadataOnly: true } },
+      ]);
       expect(screen.getByRole("switch").elements()).toHaveLength(0);
     });
 
@@ -1209,7 +1211,9 @@ describe("phase 2 inline slots", () => {
 
       await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
       expect(screen.getByText(/^Memory /).elements()).toHaveLength(1);
-      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId: webhookTaskId } }]);
+      expect(readJobMemory.calls).toEqual([
+        { environmentId, input: { taskId: webhookTaskId, metadataOnly: true } },
+      ]);
       expect(appAtomRegistry.get(phase2AutomationEventsAtom)).toEqual([]);
       expect(screen.getByText(/^On /).elements()).toHaveLength(0);
     });
