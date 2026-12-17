@@ -217,7 +217,15 @@ export const make = Effect.gen(function* () {
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
-    if (stat.value.type === "Directory") return { kind: "directory" } as const;
+    if (stat.value.type === "Directory") {
+      const dotGitStat = yield* fileSystem
+        .stat(path.join(expandedPath, ".git"))
+        .pipe(Effect.option);
+      const isGitRepository =
+        dotGitStat._tag === "Some" &&
+        (dotGitStat.value.type === "Directory" || dotGitStat.value.type === "File");
+      return { kind: "directory", isGitRepository } satisfies FilesystemEntryMetadata;
+    }
     if (stat.value.type !== "File") return { kind: "other" } as const;
     let mimeType: string | undefined;
     if (path.extname(expandedPath) === "" && stat.value.size > 0) {

@@ -1,5 +1,6 @@
 import { FetchHttpClient } from "effect/http";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -34,6 +35,7 @@ import {
   ComposerContextId,
   EnvironmentId,
   EventId,
+  IssueTrackerKind,
   MessageId,
   NodeId,
   RuntimeRequestId,
@@ -520,6 +522,7 @@ const layerScheduledTasksForCleanup = RuntimeLayer.layerScheduledTask.pipe(
 const layerProjectDeletionTest = Layer.mergeAll(
   layerBaseRuntime,
   layerScheduledTasksForCleanup,
+  layerProjectionReplayTest,
 ).pipe(
   Layer.provideMerge(
     ResourceCleanupService.layer.pipe(
@@ -4999,6 +5002,371 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
     }).pipe(Effect.scoped),
   );
 
+  // Root reads mode-000 directories, so permission checks only fail for non-root users.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "moveWorkspace rejects an inaccessible destination directory before mutating thread state",
+    () =>
+      Effect.gen(function* () {
+        const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const sourceDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-source-",
+        });
+        const lockedDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-locked-",
+        });
+        const lockedProjectDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-locked-project-",
+        });
+        const sourceProjectId = ProjectId.make("move-inaccessible-source");
+        const lockedProjectId = ProjectId.make("move-inaccessible-project");
+        const threadId = ThreadId.make("move-inaccessible-thread");
+        yield* projects.create({
+          commandId: CommandId.make("move-inaccessible-source-create"),
+          projectId: sourceProjectId,
+          title: "Source",
+          workspaceRoot: sourceDir,
+        });
+        yield* projects.create({
+          commandId: CommandId.make("move-inaccessible-project-create"),
+          projectId: lockedProjectId,
+          title: "Locked destination",
+          workspaceRoot: lockedProjectDir,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-inaccessible-thread-create"),
+          threadId,
+          projectId: sourceProjectId,
+          title: "Inaccessible move",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* Effect.acquireRelease(
+          Effect.all([
+            fileSystem.chmod(lockedDir, 0o000),
+            fileSystem.chmod(lockedProjectDir, 0o000),
+          ]),
+          () =>
+            Effect.all([
+              fileSystem.chmod(lockedDir, 0o700),
+              fileSystem.chmod(lockedProjectDir, 0o700),
+            ]).pipe(Effect.ignore),
+        );
+
+        const directoryError = yield* workspace
+          .moveWorkspace({ threadId, target: { type: "directory", path: lockedDir } })
+          .pipe(Effect.flip);
+        assert.instanceOf(directoryError, ThreadWorkspaceService.ThreadWorkspaceError);
+        assert.isAbove(directoryError.message.trim().length, 0);
+        const afterDirectoryFailure = yield* shellOf(threadId);
+        assert.equal(afterDirectoryFailure?.projectId, sourceProjectId);
+        assert.isNull(afterDirectoryFailure?.worktreePath);
+
+        const projectError = yield* workspace
+          .moveWorkspace({ threadId, target: { type: "project", projectId: lockedProjectId } })
+          .pipe(Effect.flip);
+        assert.instanceOf(projectError, ThreadWorkspaceService.ThreadWorkspaceError);
+        assert.isAbove(projectError.message.trim().length, 0);
+        const afterProjectFailure = yield* shellOf(threadId);
+        assert.equal(afterProjectFailure?.projectId, sourceProjectId);
+        assert.isNull(afterProjectFailure?.worktreePath);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "moveWorkspace rejects a directory destination equal to the scratch workspace root",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const scratchRoot = yield* fileSystem.realPath(
+          yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-thread-move-scratch-root-" }),
+        );
+        const sourceDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-scratch-source-",
+        });
+        const sourceProjectId = ProjectId.make("move-scratch-root-source");
+        const threadId = ThreadId.make("move-scratch-root-thread");
+        yield* projects.create({
+          commandId: CommandId.make("move-scratch-root-source-create"),
+          projectId: sourceProjectId,
+          title: "Scratch guard source",
+          workspaceRoot: sourceDir,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-scratch-root-thread-create"),
+          threadId,
+          projectId: sourceProjectId,
+          title: "Scratch root target",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+
+        const error = yield* Effect.gen(function* () {
+          const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
+          return yield* workspace
+            .moveWorkspace({ threadId, target: { type: "directory", path: scratchRoot } })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            Layer.fresh(ThreadWorkspaceService.layer).pipe(
+              Layer.provide(
+                Layer.succeed(ManagedProjectFolders.ManagedProjectFolders, {
+                  scratchRoot: Effect.succeedSome(scratchRoot),
+                  settledScratchRoot: Effect.succeedSome(scratchRoot),
+                  ensureScratchProject: Effect.succeed({ projectId: SCRATCH_PROJECT_ID }),
+                  isScratchProject: (projectId) => Effect.succeed(projectId === SCRATCH_PROJECT_ID),
+                  folderForThread: () => Effect.succeedNone,
+                  namedProjectsRoot: "/projects",
+                  createNamedProject: () => Effect.die("unused createNamedProject"),
+                }),
+              ),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+
+        assert.instanceOf(error, ThreadWorkspaceService.ThreadWorkspaceError);
+        assert.isAbove(error.message.trim().length, 0);
+        const shell = yield* shellOf(threadId);
+        assert.equal(shell?.projectId, sourceProjectId);
+        assert.isNull(shell?.worktreePath);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "moveWorkspace preserves metadata, history, and attachments across replay while refusing active runs and subagents",
+    () =>
+      Effect.gen(function* () {
+        const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const maintenance = yield* ProjectionReplay.ProjectionReplay;
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const now = yield* DateTime.now;
+
+        const sourceDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-preserve-source-",
+        });
+        const destinationDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-thread-move-preserve-dest-",
+        });
+        yield* fileSystem.writeFileString(path.join(sourceDir, "keep.txt"), "source-root-file\n");
+        yield* fileSystem.makeDirectory(path.join(sourceDir, "nested"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(sourceDir, "nested", "data.txt"),
+          "nested-source-file\n",
+        );
+
+        const sourceProjectId = ProjectId.make("move-preserve-source");
+        const destinationProjectId = ProjectId.make("move-preserve-destination");
+        const threadId = ThreadId.make("move-preserve-thread");
+        yield* projects.create({
+          commandId: CommandId.make("move-preserve-source-create"),
+          projectId: sourceProjectId,
+          title: "Preserve source",
+          workspaceRoot: sourceDir,
+        });
+        yield* projects.create({
+          commandId: CommandId.make("move-preserve-dest-create"),
+          projectId: destinationProjectId,
+          title: "Preserve destination",
+          workspaceRoot: destinationDir,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("move-preserve-thread-create"),
+          threadId,
+          projectId: sourceProjectId,
+          title: "Preserve state",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("move-preserve-pin"),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.link",
+          commandId: CommandId.make("move-preserve-pr"),
+          threadId,
+          host: "github.com",
+          repository: "acme/app",
+          number: 42,
+          url: "https://github.com/acme/app/pull/42",
+          source: "manual",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.issue.link",
+          commandId: CommandId.make("move-preserve-issue"),
+          threadId,
+          tracker: IssueTrackerKind.make("github"),
+          host: "github.com",
+          scope: "acme/app",
+          key: "99",
+          projectId: sourceProjectId,
+          url: "https://github.com/acme/app/issues/99",
+          displayKey: "#99",
+          title: "Preserve across workspace move",
+          source: "manual",
+        });
+
+        const attachment = {
+          type: "image",
+          id: createAttachmentId(threadId)!,
+          name: "evidence.png",
+          mimeType: "image/png",
+          sizeBytes: 5,
+        } as const;
+        const attachmentPath = path.join(config.attachmentsDir, `${attachment.id}.png`);
+        yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true });
+        yield* fileSystem.writeFileString(attachmentPath, "bytes");
+
+        const messageId = MessageId.make("move-preserve-message");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("move-preserve-send"),
+          threadId,
+          messageId,
+          text: "Keep this message and attachment.",
+          attachments: [attachment],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const activeProjection = yield* orchestrator.getThreadProjection(threadId);
+        const activeRun = activeProjection.runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("move-preserve-delegate"),
+          parentThreadId: threadId,
+          parentRunId: activeRun.id,
+          parentNodeId: activeRun.rootNodeId!,
+          title: "Child worker",
+          task: "Inspect source files",
+          completionWake: "settled_only",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const subagent = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+        const subagentThreadId = subagent.childThreadId!;
+
+        const target = { type: "project", projectId: destinationProjectId } as const;
+        const activeRunError = yield* workspace
+          .moveWorkspace({ threadId, target })
+          .pipe(Effect.flip);
+        assert.match(activeRunError.message, /Finish or stop/);
+
+        const subagentError = yield* workspace
+          .moveWorkspace({ threadId: subagentThreadId, target })
+          .pipe(Effect.flip);
+        assert.match(subagentError.message, /cannot change workspace/i);
+
+        const subagentRun = (yield* orchestrator.getThreadProjection(subagentThreadId)).runs[0]!;
+        yield* outbox.cancelUnsettled({
+          threadId: subagentThreadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "subagent completion supplied by fixture",
+        });
+        yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: ["provider-turn.start"],
+          reason: "parent completion supplied by fixture",
+        });
+        yield* eventSink.write({
+          commandId: CommandId.make("move-preserve-complete-runs"),
+          events: [
+            {
+              id: EventId.make("move-preserve-subagent-completed"),
+              type: "run.updated",
+              threadId: subagentThreadId,
+              runId: subagentRun.id,
+              occurredAt: now,
+              payload: { ...subagentRun, status: "completed", startedAt: now, completedAt: now },
+            },
+            {
+              id: EventId.make("move-preserve-parent-completed"),
+              type: "run.updated",
+              threadId,
+              runId: activeRun.id,
+              occurredAt: now,
+              payload: { ...activeRun, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+
+        const settledSubagentError = yield* workspace
+          .moveWorkspace({ threadId: subagentThreadId, target })
+          .pipe(Effect.flip);
+        assert.match(settledSubagentError.message, /cannot change workspace/i);
+
+        const beforeMove = yield* shellOf(threadId);
+        assert.isNotNull(beforeMove?.pinnedAt);
+        assert.lengthOf(beforeMove?.pullRequests ?? [], 1);
+        assert.lengthOf(beforeMove?.issues ?? [], 1);
+
+        const moved = yield* workspace.moveWorkspace({ threadId, target });
+        assert.deepEqual(moved, { projectId: destinationProjectId, cwd: destinationDir });
+
+        assert.isTrue((yield* maintenance.rebuild).valid);
+
+        const afterReplayShell = yield* shellOf(threadId);
+        assert.equal(afterReplayShell?.projectId, destinationProjectId);
+        assert.isNull(afterReplayShell?.worktreePath);
+        assert.deepEqual(afterReplayShell?.pinnedAt, beforeMove?.pinnedAt);
+        assert.deepEqual(afterReplayShell?.pullRequests, beforeMove?.pullRequests);
+        assert.deepEqual(afterReplayShell?.issues, beforeMove?.issues);
+
+        const afterReplayProjection = yield* orchestrator.getThreadProjection(threadId);
+        const preservedMessage = afterReplayProjection.messages.find(
+          (message) => message.id === messageId,
+        );
+        assert.equal(preservedMessage?.text, "Keep this message and attachment.");
+        assert.deepEqual(preservedMessage?.attachments, [attachment]);
+        assert.equal(yield* fileSystem.readFileString(attachmentPath), "bytes");
+
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(sourceDir, "keep.txt")),
+          "source-root-file\n",
+        );
+        assert.equal(
+          yield* fileSystem.readFileString(path.join(sourceDir, "nested", "data.txt")),
+          "nested-source-file\n",
+        );
+        assert.deepEqual(yield* fileSystem.readDirectory(destinationDir), []);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect.each(["completed", "interrupted"] as const)("repairs after %s capture", (status) =>
     Effect.gen(function* () {
       const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
@@ -5169,6 +5537,100 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
       assert.equal((yield* root).workspaceRoot, replacement);
       assert.isUndefined(yield* session);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "moveWorkspace rejects a busy thread before ensuring the scratch project or directory",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sourceDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-busy-scratch-source-",
+        });
+        const tempParent = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-busy-scratch-parent-",
+        });
+        const scratchDir = path.join(tempParent, "scratch");
+        const sourceProjectId = ProjectId.make("busy-scratch-source");
+        const scratchProjectId = ProjectId.make("busy-scratch-project");
+        const threadId = ThreadId.make("busy-scratch-thread");
+        let ensureCalls = 0;
+
+        yield* projects.create({
+          commandId: CommandId.make("busy-scratch-source-create"),
+          projectId: sourceProjectId,
+          title: "Busy Source",
+          workspaceRoot: sourceDir,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("busy-scratch-thread-create"),
+          threadId,
+          projectId: sourceProjectId,
+          title: "Busy thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("busy-scratch-start"),
+          threadId,
+          messageId: MessageId.make("busy-scratch-start-msg"),
+          text: "Keep working",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const spyManagedFolders = Layer.succeed(ManagedProjectFolders.ManagedProjectFolders, {
+          scratchRoot: Effect.succeedSome(scratchDir),
+          settledScratchRoot: Effect.succeedSome(scratchDir),
+          ensureScratchProject: Effect.gen(function* () {
+            ensureCalls += 1;
+            yield* fileSystem.makeDirectory(scratchDir, { recursive: true });
+            yield* projects.create({
+              commandId: CommandId.make("busy-scratch-project-create"),
+              projectId: scratchProjectId,
+              title: "No project",
+              workspaceRoot: scratchDir,
+            });
+            return { projectId: scratchProjectId };
+          }).pipe(Effect.orDie),
+          isScratchProject: (projectId) => Effect.succeed(projectId === scratchProjectId),
+          folderForThread: () => Effect.succeedNone,
+          namedProjectsRoot: "/projects",
+          createNamedProject: () => Effect.die("unused createNamedProject"),
+        });
+
+        const error = yield* Effect.flatMap(
+          ThreadWorkspaceService.ThreadWorkspaceService,
+          (workspace) =>
+            workspace.moveWorkspace({ threadId, target: { type: "scratch" } }).pipe(Effect.flip),
+        ).pipe(
+          Effect.provide(
+            ThreadWorkspaceService.layer.pipe(
+              Layer.provide(spyManagedFolders),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+        );
+
+        assert.instanceOf(error, ThreadWorkspaceService.ThreadWorkspaceError);
+        assert.match(error.message, /Finish or stop/);
+        assert.equal(ensureCalls, 0);
+        assert.isFalse(yield* fileSystem.exists(scratchDir));
+        assert.isTrue(Option.isNone(yield* projects.getById(scratchProjectId)));
+      }).pipe(Effect.scoped),
   );
 });
 

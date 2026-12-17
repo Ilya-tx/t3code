@@ -83,6 +83,18 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const realPath = (folder: string) =>
     fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
+  const isAccessibleDirectory = (dir: string) => {
+    const trimmed = dir.replace(/[/\\]+$/, "");
+    const dotPath = trimmed.length === 0 ? `${path.sep}.` : `${trimmed}${path.sep}.`;
+    return Effect.all([
+      fileSystem.stat(dir).pipe(Effect.map((stat) => stat.type === "Directory")),
+      fileSystem.access(dir, { readable: true }),
+      fileSystem.stat(dotPath).pipe(Effect.map((stat) => stat.type === "Directory")),
+    ]).pipe(
+      Effect.map(([isDir, , dotIsDir]) => isDir && dotIsDir),
+      Effect.orElseSucceed(() => false),
+    );
+  };
 
   const fail = (reason: string) => (cause: unknown) => new ThreadWorkspaceError({ reason, cause });
 
@@ -253,6 +265,33 @@ const make = Effect.gen(function* () {
           reason: "Enter an absolute path on the thread's machine.",
         });
       }
+      let checkedDirectoryWorktreePath: string | null = null;
+      if (directoryTarget?.type === "directory") {
+        checkedDirectoryWorktreePath = yield* fileSystem
+          .realPath(directoryTarget.path)
+          .pipe(
+            Effect.mapError(
+              fail(`The destination directory is unavailable: ${directoryTarget.path}`),
+            ),
+          );
+        if (!(yield* isAccessibleDirectory(checkedDirectoryWorktreePath))) {
+          return yield* new ThreadWorkspaceError({
+            reason: `The destination directory is unavailable: ${directoryTarget.path}`,
+          });
+        }
+        const scratchRoot = Option.getOrUndefined(yield* managedFolders.scratchRoot);
+        if (
+          scratchRoot !== undefined &&
+          (checkedDirectoryWorktreePath === (yield* realPath(scratchRoot)) ||
+            path.resolve(directoryTarget.path) === path.resolve(scratchRoot))
+        ) {
+          return yield* new ThreadWorkspaceError({
+            reason: `Cannot move a thread directly into the scratch workspace root: ${directoryTarget.path}`,
+          });
+        }
+      } else if (directoryTarget === null && !isScratch) {
+        // Project workspace accessibility is verified atomically inside Orchestrator's thread lock.
+      }
       if (directoryTarget?.type === "project-directory") {
         if (isScratch || thread.worktreePath !== null) {
           return yield* new ThreadWorkspaceError({
@@ -292,6 +331,11 @@ const make = Effect.gen(function* () {
             });
           }
         }
+        if (!(yield* isAccessibleDirectory(directoryTarget.path))) {
+          return yield* new ThreadWorkspaceError({
+            reason: `The destination directory is unavailable: ${directoryTarget.path}`,
+          });
+        }
         const repaired = yield* projects
           .update({
             commandId: CommandId.make(`repair-project-directory:${yield* randomId}`),
@@ -323,16 +367,8 @@ const make = Effect.gen(function* () {
         }
         return { projectId, cwd: repaired.workspaceRoot };
       }
-      let worktreePath: string | null = null;
-      if (directoryTarget?.type === "directory") {
-        worktreePath = yield* fileSystem
-          .realPath(directoryTarget.path)
-          .pipe(
-            Effect.mapError(
-              fail(`The destination directory is unavailable: ${directoryTarget.path}`),
-            ),
-          );
-      } else if (isScratch) {
+      let worktreePath: string | null = checkedDirectoryWorktreePath;
+      if (directoryTarget === null && isScratch) {
         if (thread.projectId === projectId && thread.worktreePath !== null) {
           const existingPath = thread.worktreePath;
           const exists = yield* fileSystem.stat(existingPath).pipe(

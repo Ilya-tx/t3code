@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ThreadId } from "@t3tools/contracts";
+import { type OrchestrationV2ServerCommand, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -34,8 +34,8 @@ const setup = Effect.gen(function* () {
 });
 
 /** A command blocked on this FIFO until the test writes a line into it. */
-const makeGate = (dir: string) => {
-  const path = NodePath.join(dir, "gate");
+const makeGate = (dir: string, name = "gate") => {
+  const path = NodePath.join(dir, name);
   NodeChildProcess.execFileSync("mkfifo", [path]);
   return {
     path,
@@ -112,6 +112,98 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CommandWatchdo
         exitCode: 3,
       });
     }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live(
+    "dispatches coalescable command notifications for a burst of finishing commands on a busy thread",
+    () =>
+      Effect.gen(function* () {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-watchdog-"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+        );
+        const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+        const layer = Layer.mergeAll(CommandWatchdog.layer, ThreadStopHooks.layer).pipe(
+          Layer.provide(
+            Layer.succeed(ThreadManagement.ThreadManagementService, {
+              dispatch: (command: OrchestrationV2ServerCommand) =>
+                Queue.offer(dispatched, command).pipe(
+                  Effect.as({ sequence: 0, storedEvents: [], replayed: false }),
+                ),
+            } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+          ),
+        );
+
+        const specs = [
+          { label: "burst-ok-1", exitCode: 0, gate: makeGate(dir, "gate-0") },
+          { label: "burst-fail-2", exitCode: 4, gate: makeGate(dir, "gate-1") },
+          { label: "burst-ok-3", exitCode: 0, gate: makeGate(dir, "gate-2") },
+        ] as const;
+
+        yield* Effect.gen(function* () {
+          const watchdog = yield* CommandWatchdog.CommandWatchdog;
+          const started = yield* Effect.forEach(
+            specs,
+            (spec) =>
+              watchdog.run({
+                threadId,
+                command: `cat "${spec.gate.path}" > /dev/null; printf '${spec.label}\\n'; exit ${spec.exitCode}`,
+                cwd: dir,
+                label: spec.label,
+                waitSeconds: 1,
+              }),
+            { concurrency: "unbounded" },
+          );
+          const taskIds = started.map((result) => {
+            expect(result.status).toBe("backgrounded");
+            if (result.status !== "backgrounded") {
+              throw new Error(`expected backgrounded: ${result.status}`);
+            }
+            return result.taskId;
+          });
+          expect(new Set(taskIds).size).toBe(specs.length);
+
+          yield* Effect.forEach(specs, (spec) => spec.gate.open, {
+            concurrency: "unbounded",
+            discard: true,
+          });
+
+          const commands = yield* Effect.forEach(specs, () => Queue.take(dispatched));
+          const commandIds = new Set<string>();
+          const messageIds = new Set<string>();
+          const summaries: Array<string> = [];
+          for (const command of commands) {
+            expect(command.type).toBe("message.dispatch");
+            if (command.type !== "message.dispatch") continue;
+            expect(command.threadId).toBe(threadId);
+            expect(command.commandId).toMatch(/^server:watchdog:/);
+            expect(command.messageId).toMatch(/^message:watchdog:/);
+            expect(command.dispatchMode).toEqual({ type: "queue_after_active" });
+            expect(command.createdBy).toBe("agent");
+            expect(command.creationSource).toBe("server");
+            expect(command.notification?.source).toEqual({ kind: "command" });
+            expect(command.notification?.detail).toBe(command.text);
+            commandIds.add(command.commandId);
+            messageIds.add(command.messageId);
+            summaries.push(command.notification?.summary ?? "");
+          }
+          expect(commandIds.size).toBe(specs.length);
+          expect(messageIds.size).toBe(specs.length);
+          expect(summaries.some((summary) => summary.startsWith("burst-ok-1: finished"))).toBe(
+            true,
+          );
+          expect(
+            summaries.some((summary) => summary === "burst-fail-2: failed with exit code 4"),
+          ).toBe(true);
+          expect(summaries.some((summary) => summary.startsWith("burst-ok-3: finished"))).toBe(
+            true,
+          );
+          const outcomes = commands.map((command) =>
+            command.type === "message.dispatch" ? command.notification?.outcome : undefined,
+          );
+          expect(outcomes.toSorted()).toEqual(["completed", "completed", "failed"]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(services)),
   );
 
   it.live("cancel ends the whole process group without waking the thread", () =>

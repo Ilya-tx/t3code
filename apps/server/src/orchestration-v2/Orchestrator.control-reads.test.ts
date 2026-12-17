@@ -46,7 +46,9 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 
 declare module "node:sqlite" {
@@ -70,6 +72,9 @@ const makeTestLayer = (
   wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape,
+  options?: {
+    readonly continuationRequests?: Layer.Layer<never>;
+  },
 ) =>
   Layer.mergeAll(
     layerDatabase,
@@ -82,6 +87,9 @@ const makeTestLayer = (
         databaseLayer: layerDatabase,
         runEffectWorker: false,
         ...(wrapProjectionStore ? { wrapProjectionStore } : {}),
+        ...(options?.continuationRequests
+          ? { continuationRequests: options.continuationRequests }
+          : {}),
       },
     ),
   );
@@ -1836,6 +1844,278 @@ it.effect.each([false])("drops a stale question wake (missed terminal event: %s)
   }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
 );
 
+it.effect("coalesces 65 queued command wakes into one consolidated turn", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:coalesce-command-wakes");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-coalesce-command-wakes"),
+      threadId,
+      projectId: ProjectId.make("project:coalesce-command-wakes"),
+      title: "Coalesce command wakes",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-coalesce-command-wakes"),
+      threadId,
+      messageId: MessageId.make("message:coalesce-command-wakes:active"),
+      text: "Run background jobs",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const activeRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+    assert.equal(activeRun.status, "starting");
+
+    const labels = Array.from(
+      { length: 65 },
+      (_, index) => `build-step-${String(index + 1).padStart(3, "0")}`,
+    );
+    for (const [index, label] of labels.entries()) {
+      const failed = index % 10 === 9;
+      const summary = failed ? `${label}: failed with exit code 1` : `${label}: finished in 1.0s`;
+      const text = `Watchdog watchdog:burst-${index} (${label}) exited with code ${failed ? 1 : 0} after 1.0s.\nCommand: echo ${label}`;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`server:watchdog:burst-${index}`),
+        messageId: MessageId.make(`message:watchdog:burst-${index}`),
+        threadId,
+        text,
+        notification: {
+          source: { kind: "command" },
+          outcome: failed ? "failed" : "completed",
+          summary,
+          detail: text,
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+    }
+
+    yield* projections.apply({
+      id: EventId.make("event:coalesce-command-wakes:active-completed"),
+      type: "run.updated",
+      threadId,
+      runId: activeRun.id,
+      occurredAt: now,
+      payload: { ...activeRun, status: "completed", completedAt: now },
+    });
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      commandId: CommandId.make("resume-coalesce-command-wakes"),
+      threadId,
+    });
+
+    const { runs, messages } = yield* projections.getThreadRecords(threadId, ["runs", "messages"]);
+    const wakeRuns = runs.filter((run) => run.id !== activeRun.id);
+    const startedWakes = wakeRuns.filter((run) => run.status === "starting");
+    const cancelledWakes = wakeRuns.filter((run) => run.status === "cancelled");
+    const queuedWakes = wakeRuns.filter((run) => run.status === "queued");
+    assert.equal(startedWakes.length, 1);
+    assert.equal(cancelledWakes.length, 64);
+    assert.equal(queuedWakes.length, 0);
+
+    const consolidated = messages.find((message) => message.id === startedWakes[0]!.userMessageId);
+    assert.isDefined(consolidated);
+    assert.equal(consolidated.notification?.source.kind, "command");
+    const combinedSummary = `${consolidated.notification?.summary ?? ""}\n${consolidated.text}`;
+    const mentionedLabels = labels.filter((label) => combinedSummary.includes(label));
+    assert.isTrue(
+      mentionedLabels.length >= 2 || /\b65\b/.test(combinedSummary),
+      "expected consolidated command wake to summarize the coalesced command completions",
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "collapses queued delegatedCompletion wakes from distinct parent runs into one turn",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const parentThreadId = ThreadId.make("thread:coalesce-delegated-parent");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-coalesce-delegated-parent"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:coalesce-delegated"),
+        title: "Coalesce delegated wakes",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const parentRunIds: Array<RunId> = [];
+      const spawnedTasks: Array<{ readonly taskId: NodeId; readonly childThreadId: ThreadId }> = [];
+      for (const index of [0, 1, 2, 3]) {
+        const messageId = MessageId.make(`message:coalesce-delegated:parent-${index}`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`start-coalesce-delegated-parent-${index}`),
+          threadId: parentThreadId,
+          messageId,
+          text: `Delegate batch ${index}`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+          (run) => run.userMessageId === messageId,
+        )!;
+        parentRunIds.push(parentRun.id);
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make(`delegate-coalesce-task-${index}`),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          title: `Worker ${index}`,
+          task: `Complete slice ${index}`,
+          completionWake: "always",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const task = (yield* projections.getThreadRecords(parentThreadId, [
+          "subagents",
+        ])).subagents.find((candidate) => candidate.runId === parentRun.id)!;
+        spawnedTasks.push({ taskId: task.id, childThreadId: task.childThreadId! });
+        const updatedParentRun = (yield* projections.getThreadRecords(parentThreadId, [
+          "runs",
+        ])).runs.find((run) => run.id === parentRun.id)!;
+        yield* projections.apply({
+          id: EventId.make(`event:coalesce-delegated:parent-completed-${index}`),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: updatedParentRun.id,
+          occurredAt: now,
+          payload: { ...updatedParentRun, status: "completed", completedAt: now },
+        });
+      }
+
+      const activeMessageId = MessageId.make("message:coalesce-delegated:active");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-coalesce-delegated-active"),
+        threadId: parentThreadId,
+        messageId: activeMessageId,
+        text: "Keep working while delegates finish",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMessageId,
+      )!;
+
+      for (const [index, { childThreadId }] of spawnedTasks.entries()) {
+        const childRun = (yield* projections.getThreadRecords(childThreadId, ["runs"])).runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:coalesce-delegated-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:coalesce-delegated:child-completed-${index}`),
+              type: "run.updated",
+              threadId: childThreadId,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      for (const [index, parentRunId] of parentRunIds.entries()) {
+        const parentRun = withDeliveries.runs.find((run) => run.id === parentRunId)!;
+        const delivery = parentRun.delegatedCompletion?.delivery;
+        assert.isDefined(delivery);
+        assert.isNotNull(delivery);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-coalesce-delegated-${index}`),
+          threadId: parentThreadId,
+          messageId: delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: parentRun.id,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+
+      yield* projections.apply({
+        id: EventId.make("event:coalesce-delegated:active-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-coalesce-delegated"),
+        threadId: parentThreadId,
+      });
+
+      const after = yield* projections.getThreadRecords(parentThreadId, ["runs", "messages"]);
+      const setupRunIds = new Set<RunId>([...parentRunIds, activeRun.id]);
+      const wakeRuns = after.runs.filter((run) => !setupRunIds.has(run.id));
+      const startedWakes = wakeRuns.filter((run) => run.status === "starting");
+      const cancelledWakes = wakeRuns.filter((run) => run.status === "cancelled");
+      const queuedWakes = wakeRuns.filter((run) => run.status === "queued");
+      assert.equal(startedWakes.length, 1);
+      assert.equal(cancelledWakes.length, spawnedTasks.length - 1);
+      assert.equal(queuedWakes.length, 0);
+
+      const consolidated = after.messages.find(
+        (message) => message.id === startedWakes[0]!.userMessageId,
+      );
+      assert.isDefined(consolidated);
+      for (const { taskId } of spawnedTasks) {
+        assert.include(consolidated.text, taskId);
+      }
+    }).pipe(
+      Effect.provide(
+        makeTestLayer(undefined, {
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            { offer: () => Effect.void, take: Effect.never },
+          ),
+        }),
+      ),
+    ),
+);
+
 it.effect.each(["after deletion"] as const)(
   "preserves distinct provider-thread records when importing the same native session %s",
   (scenario) =>
@@ -3438,5 +3718,1664 @@ it.effect(
       assert.equal(markerReads, 2);
       assert.deepEqual(warnings, []);
     }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "does not coalesce buffered provider command notifications with server command wakes",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:no-coalesce-provider-buffered");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-no-coalesce-provider-buffered"),
+        threadId,
+        projectId: ProjectId.make("project:no-coalesce-provider-buffered"),
+        title: "Buffered provider isolation",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-no-coalesce-provider-buffered"),
+        threadId,
+        messageId: MessageId.make("message:no-coalesce-provider-buffered:active"),
+        text: "Run commands",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+
+      const serverMsg1 = MessageId.make("message:no-coalesce:server-1");
+      const providerMsg1 = MessageId.make("message:no-coalesce:provider-1");
+      const serverMsg2 = MessageId.make("message:no-coalesce:server-2");
+      const providerMsg2 = MessageId.make("message:no-coalesce:provider-2");
+      for (const item of [
+        {
+          messageId: serverMsg1,
+          creationSource: "server" as const,
+          summary: "watchdog-step-1: finished in 1.0s",
+          text: "Watchdog step 1 completed",
+        },
+        {
+          messageId: providerMsg1,
+          creationSource: "provider" as const,
+          summary: "CLI buffered command 1",
+          text: "CLI buffered output 1",
+        },
+        {
+          messageId: serverMsg2,
+          creationSource: "server" as const,
+          summary: "watchdog-step-2: failed with exit code 1",
+          text: "Watchdog step 2 failed",
+        },
+        {
+          messageId: providerMsg2,
+          creationSource: "provider" as const,
+          summary: "CLI buffered command 2",
+          text: "CLI buffered output 2",
+        },
+      ]) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cmd:${item.messageId}`),
+          messageId: item.messageId,
+          threadId,
+          text: item.text,
+          notification: {
+            source: { kind: "command" },
+            outcome: item.summary.includes("failed") ? "failed" : "completed",
+            summary: item.summary,
+            detail: item.text,
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: item.creationSource,
+        });
+      }
+
+      yield* projections.apply({
+        id: EventId.make("event:no-coalesce:active-completed"),
+        type: "run.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-no-coalesce-1"),
+        threadId,
+      });
+
+      const afterFirst = yield* projections.getThreadRecords(threadId, ["runs", "messages"]);
+      const runByMsg = (messageId: MessageId) =>
+        afterFirst.runs.find((run) => run.userMessageId === messageId);
+      assert.equal(runByMsg(serverMsg1)?.status, "starting");
+      assert.equal(runByMsg(serverMsg2)?.status, "cancelled");
+      assert.equal(runByMsg(providerMsg1)?.status, "queued");
+      assert.equal(runByMsg(providerMsg2)?.status, "queued");
+
+      const consolidatedServer = afterFirst.messages.find((message) => message.id === serverMsg1);
+      assert.isDefined(consolidatedServer);
+      assert.include(consolidatedServer.text, "watchdog-step-1");
+      assert.include(consolidatedServer.text, "watchdog-step-2");
+      assert.notInclude(consolidatedServer.text, "CLI buffered command");
+
+      const startedServerRun = runByMsg(serverMsg1)!;
+      yield* projections.apply({
+        id: EventId.make("event:no-coalesce:server-1-completed"),
+        type: "run.updated",
+        threadId,
+        runId: startedServerRun.id,
+        occurredAt: now,
+        payload: { ...startedServerRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-no-coalesce-2"),
+        threadId,
+      });
+
+      const afterSecond = yield* projections.getThreadRecords(threadId, ["runs"]);
+      assert.equal(
+        afterSecond.runs.find((run) => run.userMessageId === providerMsg1)?.status,
+        "starting",
+      );
+      assert.equal(
+        afterSecond.runs.find((run) => run.userMessageId === providerMsg2)?.status,
+        "queued",
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "keeps coalesced superseded tasks claimed, preserves pending siblings, and reopens cleanly on winner cancel",
+  () => {
+    const offeredParentRunIds: Array<RunId> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const parentThreadId = ThreadId.make("thread:coalesce-lifecycle-parent");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-coalesce-lifecycle"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:coalesce-lifecycle"),
+        title: "Coalesce lifecycle",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const spawnParentBatch = (suffix: string, count: number) =>
+        Effect.gen(function* () {
+          const messageId = MessageId.make(`message:lifecycle:parent-${suffix}`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start-lifecycle-parent-${suffix}`),
+            threadId: parentThreadId,
+            messageId,
+            text: `Spawn batch ${suffix}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.userMessageId === messageId)!;
+          for (let index = 0; index < count; index += 1) {
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make(`delegate-lifecycle-${suffix}-${index}`),
+              parentThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              title: `Worker ${suffix}-${index}`,
+              task: `Work ${suffix}-${index}`,
+              completionWake: "always",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+          }
+          const tasks = (yield* projections.getThreadRecords(parentThreadId, [
+            "subagents",
+          ])).subagents.filter((task) => task.runId === parentRun.id);
+          const updatedParentRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.id === parentRun.id)!;
+          yield* projections.apply({
+            id: EventId.make(`event:lifecycle:parent-completed-${suffix}`),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: updatedParentRun.id,
+            occurredAt: now,
+            payload: { ...updatedParentRun, status: "completed", completedAt: now },
+          });
+          return { parentRunId: parentRun.id, tasks };
+        });
+
+      const batch0 = yield* spawnParentBatch("0", 1);
+      const batch1 = yield* spawnParentBatch("1", 2);
+      const batch2 = yield* spawnParentBatch("2", 1);
+      const task0a = batch0.tasks[0]!;
+      const task1a = batch1.tasks[0]!;
+      const task1b = batch1.tasks[1]!;
+      const task2a = batch2.tasks[0]!;
+
+      const activeMsgId = MessageId.make("message:lifecycle:active");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-lifecycle-active"),
+        threadId: parentThreadId,
+        messageId: activeMsgId,
+        text: "Active work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsgId,
+      )!;
+
+      for (const [index, task] of [task0a, task1a, task2a].entries()) {
+        const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"]))
+          .runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:lifecycle-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:lifecycle:child-completed-${index}`),
+              type: "run.updated",
+              threadId: task.childThreadId!,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const delivery0 = withDeliveries.runs.find((run) => run.id === batch0.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      const delivery1 = withDeliveries.runs.find((run) => run.id === batch1.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      const delivery2 = withDeliveries.runs.find((run) => run.id === batch2.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      for (const [index, entry] of [
+        { parentRunId: batch0.parentRunId, delivery: delivery0 },
+        { parentRunId: batch1.parentRunId, delivery: delivery1 },
+        { parentRunId: batch2.parentRunId, delivery: delivery2 },
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-lifecycle-${index}`),
+          threadId: parentThreadId,
+          messageId: entry.delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: entry.parentRunId,
+            generation: entry.delivery.generation,
+            taskIds: entry.delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+
+      // Leave a terminal pending sibling on the superseded parent run.
+      const currentTask1b = (yield* projections.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === task1b.id)!;
+      yield* projections.apply({
+        id: EventId.make("event:lifecycle:task1b-pending"),
+        type: "subagent.updated",
+        threadId: parentThreadId,
+        runId: batch1.parentRunId,
+        nodeId: task1b.id,
+        driver: currentTask1b.driver,
+        providerInstanceId: currentTask1b.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...currentTask1b,
+          status: "completed",
+          result: "Pending sibling result",
+          completedAt: now,
+          updatedAt: now,
+          completionDelivery: { state: "pending", observedByRunId: null },
+        },
+      });
+
+      // Held queues must not coalesce before a wake is actually eligible to start.
+      const beforeHold = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const queuedWake0 = beforeHold.runs.find((run) => run.userMessageId === delivery0.messageId)!;
+      const queuedWake1 = beforeHold.runs.find((run) => run.userMessageId === delivery1.messageId)!;
+      const queuedWake2 = beforeHold.runs.find((run) => run.userMessageId === delivery2.messageId)!;
+      yield* projections.apply({
+        id: EventId.make("event:lifecycle:active-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      for (const wake of [queuedWake0, queuedWake1, queuedWake2]) {
+        yield* projections.apply({
+          id: EventId.make(`event:lifecycle:hold-${wake.id}`),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: wake.id,
+          occurredAt: now,
+          payload: { ...wake, queueHeld: true },
+        });
+      }
+      yield* orchestrator.resumeQueuedRuns;
+      const whileHeld = yield* projections.getThreadRecords(parentThreadId, ["runs", "subagents"]);
+      assert.equal(whileHeld.runs.find((run) => run.id === queuedWake0.id)?.status, "queued");
+      assert.equal(whileHeld.runs.find((run) => run.id === queuedWake1.id)?.status, "queued");
+      assert.equal(whileHeld.runs.find((run) => run.id === queuedWake2.id)?.status, "queued");
+      assert.equal(
+        whileHeld.subagents.find((task) => task.id === task1a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.equal(
+        whileHeld.subagents.find((task) => task.id === task2a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+
+      offeredParentRunIds.length = 0;
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-lifecycle-coalesce"),
+        threadId: parentThreadId,
+      });
+
+      const afterCoalesce = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "subagents",
+      ]);
+      const winnerRun = afterCoalesce.runs.find((run) => run.id === queuedWake0.id)!;
+      assert.equal(winnerRun.status, "starting");
+      assert.equal(
+        afterCoalesce.runs.find((run) => run.id === queuedWake1.id)?.status,
+        "cancelled",
+      );
+      assert.equal(
+        afterCoalesce.runs.find((run) => run.id === queuedWake2.id)?.status,
+        "cancelled",
+      );
+      assert.equal(
+        afterCoalesce.subagents.find((task) => task.id === task0a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.equal(
+        afterCoalesce.subagents.find((task) => task.id === task1a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.equal(
+        afterCoalesce.subagents.find((task) => task.id === task2a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      const parent1AfterCoalesce = afterCoalesce.runs.find((run) => run.id === batch1.parentRunId)!;
+      const parent2AfterCoalesce = afterCoalesce.runs.find((run) => run.id === batch2.parentRunId)!;
+      assert.deepEqual(parent1AfterCoalesce.delegatedCompletion?.delivery?.taskIds, [task1b.id]);
+      assert.isNull(parent2AfterCoalesce.delegatedCompletion?.delivery);
+      assert.include(offeredParentRunIds, batch1.parentRunId);
+
+      // Cancelling the winner must reopen task0a, task1a, and task2a without losing pending sibling task1b.
+      offeredParentRunIds.length = 0;
+      yield* projections.apply({
+        id: EventId.make("event:lifecycle:winner-cancelled"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: winnerRun.id,
+        occurredAt: now,
+        payload: { ...winnerRun, status: "cancelled", completedAt: now },
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const afterCancel = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "subagents",
+      ]);
+      const parent0AfterCancel = afterCancel.runs.find((run) => run.id === batch0.parentRunId)!;
+      const parent1AfterCancel = afterCancel.runs.find((run) => run.id === batch1.parentRunId)!;
+      const parent2AfterCancel = afterCancel.runs.find((run) => run.id === batch2.parentRunId)!;
+      assert.deepEqual(parent0AfterCancel.delegatedCompletion?.delivery?.taskIds, [task0a.id]);
+      assert.include(parent1AfterCancel.delegatedCompletion?.delivery?.taskIds ?? [], task1a.id);
+      assert.include(parent1AfterCancel.delegatedCompletion?.delivery?.taskIds ?? [], task1b.id);
+      assert.deepEqual(parent2AfterCancel.delegatedCompletion?.delivery?.taskIds, [task2a.id]);
+      assert.notEqual(
+        afterCancel.subagents.find((task) => task.id === task1a.id)?.completionDelivery?.state,
+        "delivered",
+      );
+      assert.notEqual(
+        afterCancel.subagents.find((task) => task.id === task2a.id)?.completionDelivery?.state,
+        "delivered",
+      );
+      assert.include(offeredParentRunIds, batch0.parentRunId);
+      assert.include(offeredParentRunIds, batch1.parentRunId);
+      assert.include(offeredParentRunIds, batch2.parentRunId);
+
+      // Re-coalescing reopened deliveries and completing the winner settles every contributing task.
+      const activeMsg2 = MessageId.make("message:lifecycle:active-2");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-lifecycle-active-2"),
+        threadId: parentThreadId,
+        messageId: activeMsg2,
+        text: "Active work 2",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun2 = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsg2,
+      )!;
+      const retry0 = parent0AfterCancel.delegatedCompletion!.delivery!;
+      const retry2 = parent2AfterCancel.delegatedCompletion!.delivery!;
+      for (const [index, entry] of [
+        { parentRunId: batch0.parentRunId, delivery: retry0 },
+        { parentRunId: batch2.parentRunId, delivery: retry2 },
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-lifecycle-retry-${index}`),
+          threadId: parentThreadId,
+          messageId: entry.delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: entry.parentRunId,
+            generation: entry.delivery.generation,
+            taskIds: entry.delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+      yield* projections.apply({
+        id: EventId.make("event:lifecycle:active-2-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun2.id,
+        occurredAt: now,
+        payload: { ...activeRun2, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-lifecycle-retry"),
+        threadId: parentThreadId,
+      });
+      const retryWinner = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === retry0.messageId,
+      )!;
+      assert.equal(retryWinner.status, "starting");
+      yield* projections.apply({
+        id: EventId.make("event:lifecycle:retry-winner-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: retryWinner.id,
+        occurredAt: now,
+        payload: { ...retryWinner, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      const afterComplete = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "subagents",
+      ]);
+      assert.equal(
+        afterComplete.subagents.find((task) => task.id === task0a.id)?.completionDelivery?.state,
+        "delivered",
+      );
+      assert.equal(
+        afterComplete.subagents.find((task) => task.id === task2a.id)?.completionDelivery?.state,
+        "delivered",
+      );
+      assert.isNull(
+        afterComplete.runs.find((run) => run.id === batch0.parentRunId)?.delegatedCompletion
+          ?.delivery,
+      );
+      assert.isNull(
+        afterComplete.runs.find((run) => run.id === batch2.parentRunId)?.delegatedCompletion
+          ?.delivery,
+      );
+    }).pipe(
+      Effect.provide(
+        makeTestLayer(undefined, {
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            {
+              offer: (request) =>
+                Effect.sync(() => {
+                  if (request.delegatedCompletion !== undefined) {
+                    offeredParentRunIds.push(request.delegatedCompletion.parentRunId);
+                  }
+                }),
+              take: Effect.never,
+            },
+          ),
+        }),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "preserves cross-parent task titles and failed status in coalesced delegatedCompletion notification items",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const parentThreadId = ThreadId.make("thread:coalesce-cross-parent-notification");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-cross-parent-notification"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:cross-parent-notification"),
+        title: "Cross-parent notification",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const batches: Array<{
+        readonly parentRunId: RunId;
+        readonly childThreadId: ThreadId;
+        readonly status: "completed" | "failed";
+      }> = [];
+      for (const spec of [
+        { key: "healthy", title: "Healthy worker", status: "completed" as const },
+        { key: "broken", title: "Broken worker", status: "failed" as const },
+      ]) {
+        const messageId = MessageId.make(`message:cross-notify:${spec.key}`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`start-cross-notify-${spec.key}`),
+          threadId: parentThreadId,
+          messageId,
+          text: `Delegate ${spec.key}`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+          (run) => run.userMessageId === messageId,
+        )!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make(`delegate-cross-notify-${spec.key}`),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          title: spec.title,
+          task: `Run ${spec.title}`,
+          completionWake: "always",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const task = (yield* projections.getThreadRecords(parentThreadId, [
+          "subagents",
+        ])).subagents.find((candidate) => candidate.runId === parentRun.id)!;
+        const updatedParentRun = (yield* projections.getThreadRecords(parentThreadId, [
+          "runs",
+        ])).runs.find((run) => run.id === parentRun.id)!;
+        yield* projections.apply({
+          id: EventId.make(`event:cross-notify:parent-completed-${spec.key}`),
+          type: "run.updated",
+          threadId: parentThreadId,
+          runId: updatedParentRun.id,
+          occurredAt: now,
+          payload: { ...updatedParentRun, status: "completed", completedAt: now },
+        });
+        batches.push({
+          parentRunId: parentRun.id,
+          childThreadId: task.childThreadId!,
+          status: spec.status,
+        });
+      }
+
+      const activeMsgId = MessageId.make("message:cross-notify:active");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-cross-notify-active"),
+        threadId: parentThreadId,
+        messageId: activeMsgId,
+        text: "Wait for delegates",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsgId,
+      )!;
+
+      for (const [index, batch] of batches.entries()) {
+        const childRun = (yield* projections.getThreadRecords(batch.childThreadId, ["runs"]))
+          .runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:cross-notify-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:cross-notify:child-settled-${index}`),
+              type: "run.updated",
+              threadId: batch.childThreadId,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: batch.status, completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      for (const [index, batch] of batches.entries()) {
+        const delivery = withDeliveries.runs.find((run) => run.id === batch.parentRunId)!
+          .delegatedCompletion!.delivery!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-cross-notify-${index}`),
+          threadId: parentThreadId,
+          messageId: delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: batch.parentRunId,
+            generation: delivery.generation,
+            taskIds: delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+
+      yield* projections.apply({
+        id: EventId.make("event:cross-notify:active-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-cross-notify"),
+        threadId: parentThreadId,
+      });
+
+      const after = yield* projections.getThreadRecords(parentThreadId, ["runs", "turnItems"]);
+      const setupRunIds = new Set<RunId>([
+        ...batches.map((batch) => batch.parentRunId),
+        activeRun.id,
+      ]);
+      const startedWake = after.runs.find(
+        (run) => !setupRunIds.has(run.id) && run.status === "starting",
+      );
+      assert.isDefined(startedWake);
+      const notificationItem = after.turnItems.find(
+        (item) => item.runId === startedWake.id && item.type === "notification",
+      );
+      assert.isDefined(notificationItem);
+      assert.equal(notificationItem.type, "notification");
+      if (notificationItem.type === "notification") {
+        assert.equal(notificationItem.outcome, "failed");
+        assert.include(notificationItem.summary, "failed");
+        assert.include(notificationItem.summary, "Healthy worker");
+        assert.include(notificationItem.summary, "Broken worker");
+      }
+    }).pipe(
+      Effect.provide(
+        makeTestLayer(undefined, {
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            { offer: () => Effect.void, take: Effect.never },
+          ),
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "does not coalesce queued delegated wakes before a busy-session hold or preflight failure",
+  () => {
+    const altInstanceId = ProviderInstanceId.make("codex-other");
+    let busyBackground = false;
+    let failAltCapabilities = false;
+    const primaryAdapter = {
+      ...adapter,
+      openSession: (input) =>
+        Effect.succeed({
+          providerSession: {
+            id: input.providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: input.runtimePolicy.cwd,
+            model: input.modelSelection.model,
+            capabilities: CodexProviderCapabilities,
+            createdAt: DateTime.makeUnsafe(0),
+            updatedAt: DateTime.makeUnsafe(0),
+            lastError: null,
+          },
+          events: Stream.empty,
+          hasPendingBackgroundWorkForThread: () => Effect.sync(() => busyBackground),
+          ensureThread: () => Effect.die("unused"),
+          resumeThread: () => Effect.die("unused"),
+          startTurn: () => Effect.void,
+          resumeTurn: () => Effect.void,
+          compactThread: () => Effect.void,
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          unloadThread: () => Effect.void,
+          respondRuntimeRequest: () => Effect.void,
+          close: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+    } satisfies ProviderAdapter.ProviderAdapter["Service"];
+    const altAdapter = {
+      ...adapter,
+      instanceId: altInstanceId,
+      getCapabilities: () =>
+        failAltCapabilities
+          ? Effect.fail(
+              new ProviderAdapter.ProviderAdapterCapabilitiesError({
+                driver: adapter.driver,
+                cause: "preflight capability failure",
+              }),
+            )
+          : Effect.succeed(CodexProviderCapabilities),
+    } satisfies ProviderAdapter.ProviderAdapter["Service"];
+    const adapterMap = new Map<ProviderInstanceId, ProviderAdapter.ProviderAdapter["Service"]>([
+      [instanceId, primaryAdapter],
+      [altInstanceId, altAdapter],
+    ]);
+    const customRegistryLayer = Layer.succeed(
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+        get: (id) => {
+          const found = adapterMap.get(id);
+          return found !== undefined
+            ? Effect.succeed(found)
+            : Effect.fail(
+                new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId: id }),
+              );
+        },
+        getMetadata: (id) =>
+          adapterMap.has(id)
+            ? Effect.succeed({
+                driver: adapter.driver,
+                continuationKey: "codex:shared-home",
+                enabled: true,
+                capabilities: CodexProviderCapabilities,
+              })
+            : Effect.fail(
+                new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId: id }),
+              ),
+        list: () => Effect.succeed(Array.from(adapterMap.keys())),
+      }),
+    );
+    const customLayer = Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "coalesce-preflight-hold" },
+        customRegistryLayer,
+        {
+          databaseLayer: layerDatabase,
+          runEffectWorker: false,
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            { offer: () => Effect.void, take: Effect.never },
+          ),
+        },
+      ),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const parentThreadId = ThreadId.make("thread:coalesce-preflight-parent");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-coalesce-preflight"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:coalesce-preflight"),
+        title: "Coalesce preflight hold",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const spawnBatch = (suffix: string) =>
+        Effect.gen(function* () {
+          const messageId = MessageId.make(`message:preflight:parent-${suffix}`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start-preflight-parent-${suffix}`),
+            threadId: parentThreadId,
+            messageId,
+            text: `Spawn ${suffix}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.userMessageId === messageId)!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: CommandId.make(`delegate-preflight-${suffix}`),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            title: `Worker ${suffix}`,
+            task: `Work ${suffix}`,
+            completionWake: "always",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const task = (yield* projections.getThreadRecords(parentThreadId, [
+            "subagents",
+          ])).subagents.find((candidate) => candidate.runId === parentRun.id)!;
+          const updatedParent = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.id === parentRun.id)!;
+          yield* projections.apply({
+            id: EventId.make(`event:preflight:parent-completed-${suffix}`),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: updatedParent.id,
+            occurredAt: now,
+            payload: { ...updatedParent, status: "completed", completedAt: now },
+          });
+          return { parentRunId: parentRun.id, task };
+        });
+
+      const batch0 = yield* spawnBatch("0");
+      const batch1 = yield* spawnBatch("1");
+
+      const activeMsgId = MessageId.make("message:preflight:active");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-preflight-active"),
+        threadId: parentThreadId,
+        messageId: activeMsgId,
+        text: "Active work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeProjection = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "providerThreads",
+      ]);
+      const activeRun = activeProjection.runs.find((run) => run.userMessageId === activeMsgId)!;
+      const activeProviderThread = activeProjection.providerThreads.find(
+        (candidate) => candidate.id === activeRun.providerThreadId,
+      )!;
+      const sessionId = ProviderSessionId.make("session:preflight:busy");
+      yield* sessionManager.open({
+        threadId: parentThreadId,
+        providerSessionId: sessionId,
+        modelSelection,
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:preflight:attach-session"),
+        type: "provider-session.attached",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          id: sessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: process.cwd(),
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:preflight:attach-session-thread"),
+        type: "provider-thread.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          ...activeProviderThread,
+          providerSessionId: sessionId,
+          nativeThreadRef: {
+            driver: adapter.driver,
+            nativeId: "native:preflight:thread",
+            strength: "strong",
+          },
+          status: "idle",
+          updatedAt: now,
+        },
+      });
+
+      for (const [index, batch] of [batch0, batch1].entries()) {
+        const childRun = (yield* projections.getThreadRecords(batch.task.childThreadId!, ["runs"]))
+          .runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:preflight-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:preflight:child-completed-${index}`),
+              type: "run.updated",
+              threadId: batch.task.childThreadId!,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const delivery0 = withDeliveries.runs.find((run) => run.id === batch0.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      const delivery1 = withDeliveries.runs.find((run) => run.id === batch1.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      for (const [index, entry] of [
+        { parentRunId: batch0.parentRunId, delivery: delivery0 },
+        { parentRunId: batch1.parentRunId, delivery: delivery1 },
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-preflight-${index}`),
+          threadId: parentThreadId,
+          messageId: entry.delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: entry.parentRunId,
+            generation: entry.delivery.generation,
+            taskIds: entry.delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+
+      const queuedBefore = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const wake0 = queuedBefore.runs.find((run) => run.userMessageId === delivery0.messageId)!;
+      const wake1 = queuedBefore.runs.find((run) => run.userMessageId === delivery1.messageId)!;
+      yield* projections.apply({
+        id: EventId.make("event:preflight:active-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      // Switch thread selection to the sibling instance so queued start plans restart_and_resume.
+      const currentThread = yield* projections.getThread(parentThreadId);
+      yield* projections.apply({
+        id: EventId.make("event:preflight:switch-thread-to-alt"),
+        type: "thread.provider-switched",
+        threadId: parentThreadId,
+        providerInstanceId: altInstanceId,
+        occurredAt: now,
+        payload: {
+          ...currentThread,
+          providerInstanceId: altInstanceId,
+          modelSelection: { instanceId: altInstanceId, model: modelSelection.model },
+          updatedAt: now,
+        },
+      });
+
+      // Busy-session hold must hold both wakes without cancelling or mutating sibling wakes.
+      busyBackground = true;
+      yield* orchestrator.resumeQueuedRuns;
+      const afterBusyHold = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "messages",
+        "subagents",
+      ]);
+      assert.equal(afterBusyHold.runs.find((run) => run.id === wake0.id)?.status, "queued");
+      assert.equal(afterBusyHold.runs.find((run) => run.id === wake0.id)?.queueHeld, true);
+      assert.equal(afterBusyHold.runs.find((run) => run.id === wake1.id)?.status, "queued");
+      assert.equal(afterBusyHold.runs.find((run) => run.id === wake1.id)?.queueHeld, true);
+      assert.deepEqual(
+        afterBusyHold.messages.find((msg) => msg.id === delivery0.messageId)?.delegatedCompletion
+          ?.taskIds,
+        [batch0.task.id],
+      );
+      assert.deepEqual(
+        afterBusyHold.runs.find((run) => run.id === batch0.parentRunId)?.delegatedCompletion
+          ?.delivery?.taskIds,
+        [batch0.task.id],
+      );
+      assert.deepEqual(
+        afterBusyHold.runs.find((run) => run.id === batch1.parentRunId)?.delegatedCompletion
+          ?.delivery?.taskIds,
+        [batch1.task.id],
+      );
+      assert.equal(
+        afterBusyHold.subagents.find((task) => task.id === batch1.task.id)?.completionDelivery
+          ?.state,
+        "claimed",
+      );
+
+      // A pre-start capability failure on wake0 must fail only wake0 and keep wake1 intact.
+      busyBackground = false;
+      failAltCapabilities = true;
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-preflight-fail"),
+        threadId: parentThreadId,
+      });
+      const afterPreflightFailure = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "messages",
+        "subagents",
+      ]);
+      assert.equal(afterPreflightFailure.runs.find((run) => run.id === wake0.id)?.status, "failed");
+      assert.equal(afterPreflightFailure.runs.find((run) => run.id === wake1.id)?.status, "queued");
+      assert.deepEqual(
+        afterPreflightFailure.messages.find((msg) => msg.id === delivery0.messageId)
+          ?.delegatedCompletion?.taskIds,
+        [batch0.task.id],
+      );
+      assert.deepEqual(
+        afterPreflightFailure.runs.find((run) => run.id === batch1.parentRunId)?.delegatedCompletion
+          ?.delivery?.taskIds,
+        [batch1.task.id],
+      );
+      assert.equal(
+        afterPreflightFailure.subagents.find((task) => task.id === batch1.task.id)
+          ?.completionDelivery?.state,
+        "claimed",
+      );
+    }).pipe(Effect.provide(customLayer), Effect.scoped);
+  },
+);
+
+it.effect(
+  "reopens merged tasks on failed coalesced winner, disposes cross-parent cancels, and stamps task runId on accept",
+  () => {
+    const offeredParentRunIds: Array<RunId> = [];
+    let restartOnModelSwitch = false;
+    const customAdapter = {
+      ...adapter,
+      planSelectionTransition: () =>
+        Effect.succeed(
+          restartOnModelSwitch
+            ? ({ type: "restart_session" } as const)
+            : ({ type: "apply_on_next_turn" } as const),
+        ),
+      openSession: (input) =>
+        Effect.succeed({
+          providerSession: {
+            id: input.providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: input.runtimePolicy.cwd,
+            model: input.modelSelection.model,
+            capabilities: CodexProviderCapabilities,
+            createdAt: DateTime.makeUnsafe(0),
+            updatedAt: DateTime.makeUnsafe(0),
+            lastError: null,
+          },
+          events: Stream.empty,
+          ensureThread: () => Effect.die("unused"),
+          resumeThread: () => Effect.die("unused"),
+          startTurn: () => Effect.void,
+          resumeTurn: () => Effect.void,
+          compactThread: () => Effect.void,
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          unloadThread: () => Effect.void,
+          respondRuntimeRequest: () => Effect.void,
+          close: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+    } satisfies ProviderAdapter.ProviderAdapter["Service"];
+    const customLayer = Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "coalesce-fail-cancel-accept" },
+        ProviderAdapterRegistry.layerFromAdapters([customAdapter]),
+        {
+          databaseLayer: layerDatabase,
+          runEffectWorker: false,
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            {
+              offer: (request) =>
+                Effect.sync(() => {
+                  if (request.delegatedCompletion !== undefined) {
+                    offeredParentRunIds.push(request.delegatedCompletion.parentRunId);
+                  }
+                }),
+              take: Effect.never,
+            },
+          ),
+        },
+      ),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const parentThreadId = ThreadId.make("thread:coalesce-fail-cancel-accept");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-coalesce-fca"),
+        threadId: parentThreadId,
+        projectId: ProjectId.make("project:coalesce-fca"),
+        title: "Coalesce fail cancel accept",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const spawnBatch = (suffix: string, count: number) =>
+        Effect.gen(function* () {
+          const messageId = MessageId.make(`message:fca:parent-${suffix}`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start-fca-parent-${suffix}`),
+            threadId: parentThreadId,
+            messageId,
+            text: `Spawn ${suffix}`,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.userMessageId === messageId)!;
+          for (let index = 0; index < count; index += 1) {
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make(`delegate-fca-${suffix}-${index}`),
+              parentThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              title: `Worker ${suffix}-${index}`,
+              task: `Work ${suffix}-${index}`,
+              completionWake: "always",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+          }
+          const tasks = (yield* projections.getThreadRecords(parentThreadId, [
+            "subagents",
+          ])).subagents.filter((candidate) => candidate.runId === parentRun.id);
+          const updatedParent = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.id === parentRun.id)!;
+          yield* projections.apply({
+            id: EventId.make(`event:fca:parent-completed-${suffix}`),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: updatedParent.id,
+            occurredAt: now,
+            payload: { ...updatedParent, status: "completed", completedAt: now },
+          });
+          return { parentRunId: parentRun.id, tasks };
+        });
+
+      const batch0 = yield* spawnBatch("0", 1);
+      const batch1 = yield* spawnBatch("1", 2);
+      const task0a = batch0.tasks[0]!;
+      const task1a = batch1.tasks[0]!;
+      const task1b = batch1.tasks[1]!;
+
+      const activeMsgId = MessageId.make("message:fca:active-1");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-fca-active-1"),
+        threadId: parentThreadId,
+        messageId: activeMsgId,
+        text: "Active 1",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsgId,
+      )!;
+
+      for (const [index, task] of [task0a, task1a].entries()) {
+        const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"]))
+          .runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:fca-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:fca:child-completed-${index}`),
+              type: "run.updated",
+              threadId: task.childThreadId!,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const delivery0 = withDeliveries.runs.find((run) => run.id === batch0.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      const delivery1 = withDeliveries.runs.find((run) => run.id === batch1.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      for (const [index, entry] of [
+        { parentRunId: batch0.parentRunId, delivery: delivery0 },
+        { parentRunId: batch1.parentRunId, delivery: delivery1 },
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-fca-${index}`),
+          threadId: parentThreadId,
+          messageId: entry.delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: entry.parentRunId,
+            generation: entry.delivery.generation,
+            taskIds: entry.delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+      // Leave a pending sibling on parent1 alongside task1a.
+      const currentTask1b = (yield* projections.getThreadRecords(parentThreadId, [
+        "subagents",
+      ])).subagents.find((task) => task.id === task1b.id)!;
+      yield* projections.apply({
+        id: EventId.make("event:fca:task1b-pending"),
+        type: "subagent.updated",
+        threadId: parentThreadId,
+        runId: batch1.parentRunId,
+        nodeId: task1b.id,
+        driver: currentTask1b.driver,
+        providerInstanceId: currentTask1b.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...currentTask1b,
+          status: "completed",
+          result: "Sibling pending",
+          completedAt: now,
+          updatedAt: now,
+          completionDelivery: { state: "pending", observedByRunId: null },
+        },
+      });
+
+      yield* projections.apply({
+        id: EventId.make("event:fca:active-1-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-fca-coalesce"),
+        threadId: parentThreadId,
+      });
+
+      const winnerRun = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === delivery0.messageId,
+      )!;
+      assert.equal(winnerRun.status, "starting");
+
+      // Failing the coalesced winner must reopen both task0a and cross-parent task1a (with task1b).
+      offeredParentRunIds.length = 0;
+      yield* projections.apply({
+        id: EventId.make("event:fca:winner-failed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: winnerRun.id,
+        occurredAt: now,
+        payload: { ...winnerRun, status: "failed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+
+      const afterFail = yield* projections.getThreadRecords(parentThreadId, ["runs", "subagents"]);
+      const parent0AfterFail = afterFail.runs.find((run) => run.id === batch0.parentRunId)!;
+      const parent1AfterFail = afterFail.runs.find((run) => run.id === batch1.parentRunId)!;
+      assert.deepEqual(parent0AfterFail.delegatedCompletion?.delivery?.taskIds, [task0a.id]);
+      assert.include(parent1AfterFail.delegatedCompletion?.delivery?.taskIds ?? [], task1a.id);
+      assert.include(parent1AfterFail.delegatedCompletion?.delivery?.taskIds ?? [], task1b.id);
+      assert.equal(
+        afterFail.subagents.find((task) => task.id === task0a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.equal(
+        afterFail.subagents.find((task) => task.id === task1a.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.include(offeredParentRunIds, batch0.parentRunId);
+      assert.include(offeredParentRunIds, batch1.parentRunId);
+
+      // Cancelling a queued wake that spans multiple parents disposes every contributing task.
+      const activeMsg2 = MessageId.make("message:fca:active-2");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-fca-active-2"),
+        threadId: parentThreadId,
+        messageId: activeMsg2,
+        text: "Active 2",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun2 = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsg2,
+      )!;
+      const retryDelivery0 = parent0AfterFail.delegatedCompletion!.delivery!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("deliver-fca-merged-for-cancel"),
+        threadId: parentThreadId,
+        messageId: retryDelivery0.messageId,
+        text: "",
+        attachments: [],
+        delegatedCompletion: {
+          parentRunId: batch0.parentRunId,
+          generation: retryDelivery0.generation,
+          taskIds: [task0a.id, task1a.id],
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const queuedMergedState = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "messages",
+      ]);
+      const queuedMerged = queuedMergedState.runs.find(
+        (run) => run.userMessageId === retryDelivery0.messageId,
+      )!;
+      const queuedMergedMessage = queuedMergedState.messages.find(
+        (msg) => msg.id === retryDelivery0.messageId,
+      )!;
+      yield* projections.apply({
+        id: EventId.make("event:fca:merged-queued-message"),
+        type: "message.updated",
+        threadId: parentThreadId,
+        runId: queuedMerged.id,
+        occurredAt: now,
+        payload: {
+          ...queuedMergedMessage,
+          delegatedCompletion: {
+            ...queuedMergedMessage.delegatedCompletion!,
+            taskIds: [task0a.id, task1a.id],
+          },
+          updatedAt: now,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("cancel-fca-merged-wake"),
+        threadId: parentThreadId,
+        runId: queuedMerged.id,
+      });
+      const afterCancel = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "subagents",
+      ]);
+      assert.equal(
+        afterCancel.subagents.find((task) => task.id === task0a.id)?.completionDelivery?.state,
+        "disposed",
+      );
+      assert.equal(
+        afterCancel.subagents.find((task) => task.id === task1a.id)?.completionDelivery?.state,
+        "disposed",
+      );
+      assert.equal(
+        afterCancel.subagents.find((task) => task.id === task1b.id)?.completionDelivery?.state,
+        "claimed",
+      );
+      assert.equal(
+        afterCancel.runs.find((run) => run.id === batch0.parentRunId)?.delegatedCompletion
+          ?.disposition,
+        "disposed",
+      );
+      assert.equal(
+        afterCancel.runs.find((run) => run.id === batch1.parentRunId)?.delegatedCompletion
+          ?.disposition,
+        "open",
+      );
+      yield* projections.apply({
+        id: EventId.make("event:fca:active-2-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun2.id,
+        occurredAt: now,
+        payload: { ...activeRun2, status: "completed", completedAt: now },
+      });
+
+      // Accepting a cross-parent coalesced wake during steering restart stamps each task's own runId.
+      const batch2 = yield* spawnBatch("2", 1);
+      const batch3 = yield* spawnBatch("3", 1);
+      const task2a = batch2.tasks[0]!;
+      const task3a = batch3.tasks[0]!;
+      const activeMsg3 = MessageId.make("message:fca:active-3");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-fca-active-3"),
+        threadId: parentThreadId,
+        messageId: activeMsg3,
+        text: "Active 3",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun3 = (yield* projections.getThreadRecords(parentThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsg3,
+      )!;
+      for (const [index, task] of [task2a, task3a].entries()) {
+        const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"]))
+          .runs[0]!;
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:runtime-reconcile:fca-accept-${index}`),
+          events: [
+            {
+              id: EventId.make(`event:fca:accept-child-completed-${index}`),
+              type: "run.updated",
+              threadId: task.childThreadId!,
+              runId: childRun.id,
+              occurredAt: now,
+              payload: { ...childRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+      }
+      yield* orchestrator.recoverDelegatedTasks;
+      const acceptDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const delivery2 = acceptDeliveries.runs.find((run) => run.id === batch2.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      const delivery3 = acceptDeliveries.runs.find((run) => run.id === batch3.parentRunId)!
+        .delegatedCompletion!.delivery!;
+      for (const [index, entry] of [
+        { parentRunId: batch2.parentRunId, delivery: delivery2 },
+        { parentRunId: batch3.parentRunId, delivery: delivery3 },
+      ].entries()) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`deliver-fca-accept-${index}`),
+          threadId: parentThreadId,
+          messageId: entry.delivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: entry.parentRunId,
+            generation: entry.delivery.generation,
+            taskIds: entry.delivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+      yield* projections.apply({
+        id: EventId.make("event:fca:active-3-completed"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: activeRun3.id,
+        occurredAt: now,
+        payload: { ...activeRun3, status: "completed", completedAt: now },
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-fca-accept"),
+        threadId: parentThreadId,
+      });
+      const runningState = yield* projections.getThreadRecords(parentThreadId, [
+        "runs",
+        "providerThreads",
+      ]);
+      const runningWake = runningState.runs.find(
+        (run) => run.userMessageId === delivery2.messageId,
+      )!;
+      const wakeProviderThread = runningState.providerThreads.find(
+        (candidate) => candidate.id === runningWake.providerThreadId,
+      )!;
+      const liveSessionId = ProviderSessionId.make("session:fca:accept");
+      yield* sessionManager.open({
+        threadId: parentThreadId,
+        providerSessionId: liveSessionId,
+        modelSelection,
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:fca:accept-session"),
+        type: "provider-session.attached",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          id: liveSessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: process.cwd(),
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:fca:accept-provider-thread"),
+        type: "provider-thread.updated",
+        threadId: parentThreadId,
+        occurredAt: now,
+        payload: {
+          ...wakeProviderThread,
+          providerSessionId: liveSessionId,
+          status: "active",
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:fca:accept-wake-running"),
+        type: "run.updated",
+        threadId: parentThreadId,
+        runId: runningWake.id,
+        occurredAt: now,
+        payload: { ...runningWake, status: "running", startedAt: now },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:fca:accept-wake-turn"),
+        type: "provider-turn.updated",
+        threadId: parentThreadId,
+        runId: runningWake.id,
+        occurredAt: now,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:fca:accept"),
+          providerThreadId: wakeProviderThread.id,
+          nodeId: runningWake.rootNodeId!,
+          runAttemptId: runningWake.activeAttemptId!,
+          nativeTurnRef: {
+            driver: adapter.driver,
+            nativeId: "native:fca:turn",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+
+      restartOnModelSwitch = true;
+      const restartReceipt = yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("steer-fca-restart-accept"),
+        threadId: parentThreadId,
+        messageId: MessageId.make("message:fca:steer-restart"),
+        text: "Steer with model switch",
+        attachments: [],
+        modelSelection: { instanceId, model: "gpt-6" },
+        dispatchMode: { type: "restart_active", targetRunId: runningWake.id },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const acceptedSubagentEvents = restartReceipt.storedEvents.flatMap(({ event }) =>
+        event.type === "subagent.updated" && event.payload.completionDelivery?.state === "delivered"
+          ? [event]
+          : [],
+      );
+      const task2Event = acceptedSubagentEvents.find((event) => event.nodeId === task2a.id);
+      const task3Event = acceptedSubagentEvents.find((event) => event.nodeId === task3a.id);
+      assert.isDefined(task2Event);
+      assert.isDefined(task3Event);
+      assert.equal(task2Event.runId, batch2.parentRunId);
+      assert.equal(task3Event.runId, batch3.parentRunId);
+    }).pipe(Effect.provide(customLayer), Effect.scoped);
   },
 );

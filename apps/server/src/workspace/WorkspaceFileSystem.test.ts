@@ -91,11 +91,45 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           expect(result.entries).toEqual([
             { kind: "file", byteLength: 5 },
             { kind: "file", byteLength: 13 },
-            { kind: "directory" },
+            { kind: "directory", isGitRepository: false },
             { kind: "file", byteLength: 5 },
             null,
             null,
           ]);
+        }),
+    );
+
+    it.effect(
+      "reports isGitRepository for git and plain directories while leaving files unset",
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const gitDir = path.join(cwd, "git-repo");
+          const worktreeDir = path.join(cwd, "linked-worktree");
+          const plainDir = path.join(cwd, "plain-dir");
+          const regularFile = path.join(cwd, "notes.txt");
+          const missingPath = path.join(cwd, "missing");
+
+          yield* fs.makeDirectory(path.join(gitDir, ".git"), { recursive: true });
+          yield* writeTextFile(worktreeDir, ".git", `gitdir: ${path.join(gitDir, ".git")}\n`);
+          yield* fs.makeDirectory(plainDir);
+          yield* writeTextFile(cwd, "notes.txt", "hello");
+
+          const result = yield* service.getMetadata({
+            paths: [gitDir, worktreeDir, plainDir, regularFile, missingPath],
+          });
+
+          expect(result.entries).toEqual([
+            { kind: "directory", isGitRepository: true },
+            { kind: "directory", isGitRepository: true },
+            { kind: "directory", isGitRepository: false },
+            { kind: "file", byteLength: 5 },
+            null,
+          ]);
+          expect(result.entries[3]?.isGitRepository).toBeUndefined();
         }),
     );
 
@@ -246,7 +280,11 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             config.stateDir,
           ],
         });
-        expect(metadata.entries).toEqual([null, null, { kind: "directory" }]);
+        expect(metadata.entries).toEqual([
+          null,
+          null,
+          { kind: "directory", isGitRepository: false },
+        ]);
       }),
     );
 
