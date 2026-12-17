@@ -18,6 +18,7 @@ import {
 } from "./Migrations.ts";
 import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
+import * as Phase2Migrations from "../phase2/Phase2Migrations.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
@@ -101,6 +102,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
         yield* sql`PRAGMA temp_store = FILE;`;
         yield* migrate;
       }
+      yield* Phase2Migrations.runPhase2Migrations();
       yield* sql`PRAGMA temp_store = MEMORY;`;
       // Collecting stats scans every page, and stale small-table stats cause scans after growth; use indexes by default.
       // Connections cache stats; reload after deleting them.

@@ -78,6 +78,7 @@ import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ScheduledRelativeLabel } from "./ScheduledRelativeLabel";
+import { Phase2ScheduledTasksSlot } from "../../phase2/Phase2UiSlots";
 import {
   useEnvironment,
   useEnvironmentHttpBaseUrl,
@@ -550,6 +551,9 @@ export function ScheduledTasksSettings(target: {
             ))}
           </div>
         )}
+        <Phase2ScheduledTasksSlot
+          environmentIds={environments.map((entry) => entry.environmentId)}
+        />
       </SettingsSection>
       {editor ? (
         <ScheduledTaskEditorDialog

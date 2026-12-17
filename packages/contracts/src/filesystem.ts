@@ -18,6 +18,7 @@ export const FilesystemEntryMetadata = Schema.Struct({
   kind: Schema.Literals(["file", "directory", "other"]),
   byteLength: Schema.optionalKey(NonNegativeInt),
   mimeType: Schema.optionalKey(TrimmedNonEmptyString),
+  isGitRepository: Schema.optionalKey(Schema.Boolean),
 });
 export type FilesystemEntryMetadata = typeof FilesystemEntryMetadata.Type;
 

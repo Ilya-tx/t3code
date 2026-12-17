@@ -814,6 +814,22 @@
     "./pull-request-references": {
       "types": "./src/pullRequestReferences.ts",
       "default": "./src/pullRequestReferences.ts"
+    },
+    "./phase2/control": {
+      "types": "./src/phase2/control.ts",
+      "default": "./src/phase2/control.ts"
+    },
+    "./phase2/search": {
+      "types": "./src/phase2/search.ts",
+      "default": "./src/phase2/search.ts"
+    },
+    "./phase2/failover": {
+      "types": "./src/phase2/failover.ts",
+      "default": "./src/phase2/failover.ts"
+    },
+    "./phase2/automation": {
+      "types": "./src/phase2/automation.ts",
+      "default": "./src/phase2/automation.ts"
     }
   },
   "scripts": {

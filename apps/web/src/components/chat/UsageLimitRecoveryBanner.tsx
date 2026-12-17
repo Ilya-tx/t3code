@@ -22,6 +22,7 @@ import { Button, InlineButton } from "../ui/button";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { renderPhase2UsageLimitBannerSlot } from "../../phase2/Phase2UiSlots";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
 type RecoveryProps = {
@@ -113,6 +114,7 @@ function usageLimitRecoveryBannerItem(
           ? resolve(msg`Reset ${{ time: formattedTime }}`)
           : resolve(msg`Resets ${{ time: formattedTime }}`)
       : resolve(msg("Reset time unavailable; retry manually"));
+  const phase2BannerSlot = renderPhase2UsageLimitBannerSlot({ runId, errorCode });
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,
@@ -122,6 +124,7 @@ function usageLimitRecoveryBannerItem(
       title: resolve(msg("Usage limit reached")),
       description: resetDescription,
       actions: recoveryActions,
+      ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
     };
   }
   // OpenAI's partner guidelines specify this ChatGPT notice and its actions.
@@ -148,6 +151,7 @@ function usageLimitRecoveryBannerItem(
         )}
       </>
     ),
+    ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
   };
 }
 

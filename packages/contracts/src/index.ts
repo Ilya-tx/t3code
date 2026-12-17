@@ -87,3 +87,7 @@ export * from "./clientRpcPermissions.ts";
 export * from "./readAloud.ts";
 
 export * from "./agentChat.ts";
+export * from "./phase2/control.ts";
+export * from "./phase2/search.ts";
+export * from "./phase2/failover.ts";
+export * from "./phase2/automation.ts";

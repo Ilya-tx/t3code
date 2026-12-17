@@ -1,4 +1,37 @@
 import {
+  ApprovalResponseInput,
+  ApprovalResponseResult,
+  ReconcileEdgeInput,
+  ReconcileEdgeResult,
+  TaskControlError,
+} from "./phase2/control.ts";
+import {
+  GrantSearchScopeInput,
+  GrantSearchScopeResult,
+  ReclassifySearchScopeInput,
+  ReclassifySearchScopeResult,
+  ScopedSearchError,
+  ScopedSearchInput,
+  ScopedSearchResult,
+} from "./phase2/search.ts";
+import {
+  AccountFailoverError,
+  FailoverStatus,
+  FailoverStatusInput,
+  SwitchHumanAccountInput,
+  SwitchHumanAccountResult,
+} from "./phase2/failover.ts";
+import {
+  AutomationTriggerError,
+  DisableAutomationInput,
+  DisableAutomationResult,
+  IngestAutomationEventInput,
+  IngestAutomationEventResult,
+  JobMemorySpec,
+  ReadJobMemoryInput,
+  WriteJobMemoryInput,
+} from "./phase2/automation.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -807,6 +840,18 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+
+  phase2ControlRespondApproval: "phase2.control.respondApproval",
+  phase2ControlReconcileEdge: "phase2.control.reconcileEdge",
+  phase2SearchQueryScoped: "phase2.search.queryScoped",
+  phase2SearchGrantScope: "phase2.search.grantScope",
+  phase2SearchReclassifyScope: "phase2.search.reclassifyScope",
+  phase2FailoverGetStatus: "phase2.failover.getStatus",
+  phase2FailoverSwitchHumanAccount: "phase2.failover.switchHumanAccount",
+  phase2AutomationIngestEvent: "phase2.automation.ingestEvent",
+  phase2AutomationReadJobMemory: "phase2.automation.readJobMemory",
+  phase2AutomationWriteJobMemory: "phase2.automation.writeJobMemory",
+  phase2AutomationDisable: "phase2.automation.disable",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2741,6 +2786,75 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
   stream: true,
 });
 
+const WsPhase2ControlRespondApprovalRpc = Rpc.make(WS_METHODS.phase2ControlRespondApproval, {
+  payload: ApprovalResponseInput,
+  success: ApprovalResponseResult,
+  error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2ControlReconcileEdgeRpc = Rpc.make(WS_METHODS.phase2ControlReconcileEdge, {
+  payload: ReconcileEdgeInput,
+  success: ReconcileEdgeResult,
+  error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2SearchQueryScopedRpc = Rpc.make(WS_METHODS.phase2SearchQueryScoped, {
+  payload: ScopedSearchInput,
+  success: ScopedSearchResult,
+  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2SearchGrantScopeRpc = Rpc.make(WS_METHODS.phase2SearchGrantScope, {
+  payload: GrantSearchScopeInput,
+  success: GrantSearchScopeResult,
+  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2SearchReclassifyScopeRpc = Rpc.make(WS_METHODS.phase2SearchReclassifyScope, {
+  payload: ReclassifySearchScopeInput,
+  success: ReclassifySearchScopeResult,
+  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2FailoverGetStatusRpc = Rpc.make(WS_METHODS.phase2FailoverGetStatus, {
+  payload: FailoverStatusInput,
+  success: FailoverStatus,
+  error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2FailoverSwitchHumanAccountRpc = Rpc.make(
+  WS_METHODS.phase2FailoverSwitchHumanAccount,
+  {
+    payload: SwitchHumanAccountInput,
+    success: SwitchHumanAccountResult,
+    error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
+  },
+);
+
+const WsPhase2AutomationIngestEventRpc = Rpc.make(WS_METHODS.phase2AutomationIngestEvent, {
+  payload: IngestAutomationEventInput,
+  success: IngestAutomationEventResult,
+  error: Schema.Union([AutomationTriggerError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2AutomationReadJobMemoryRpc = Rpc.make(WS_METHODS.phase2AutomationReadJobMemory, {
+  payload: ReadJobMemoryInput,
+  success: JobMemorySpec,
+  error: Schema.Union([AutomationTriggerError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2AutomationWriteJobMemoryRpc = Rpc.make(WS_METHODS.phase2AutomationWriteJobMemory, {
+  payload: WriteJobMemoryInput,
+  success: JobMemorySpec,
+  error: Schema.Union([AutomationTriggerError, EnvironmentAuthorizationError]),
+});
+
+const WsPhase2AutomationDisableRpc = Rpc.make(WS_METHODS.phase2AutomationDisable, {
+  payload: DisableAutomationInput,
+  success: DisableAutomationResult,
+  error: Schema.Union([AutomationTriggerError, EnvironmentAuthorizationError]),
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -3026,4 +3140,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsPhase2ControlRespondApprovalRpc,
+  WsPhase2ControlReconcileEdgeRpc,
+  WsPhase2SearchQueryScopedRpc,
+  WsPhase2SearchGrantScopeRpc,
+  WsPhase2SearchReclassifyScopeRpc,
+  WsPhase2FailoverGetStatusRpc,
+  WsPhase2FailoverSwitchHumanAccountRpc,
+  WsPhase2AutomationIngestEventRpc,
+  WsPhase2AutomationReadJobMemoryRpc,
+  WsPhase2AutomationWriteJobMemoryRpc,
+  WsPhase2AutomationDisableRpc,
 ).middleware(RpcScopeAuthorization);

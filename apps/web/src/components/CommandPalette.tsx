@@ -2,6 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
+import { Phase2CommandPaletteSlot } from "../phase2/Phase2UiSlots";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -3734,6 +3735,7 @@ function OpenCommandPaletteDialog(props: {
         </div>
       ) : null}
       <CommandPaletteThreadQueryContext value={threadSearchQuery}>
+        <Phase2CommandPaletteSlot query={query} />
         <CommandPaletteVirtualizedResults
           rows={resultRows.rows}
           listRef={resultListRef}

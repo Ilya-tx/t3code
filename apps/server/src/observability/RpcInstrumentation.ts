@@ -291,6 +291,17 @@ const RPC_AGGREGATES = {
   [WS_METHODS.subscribeServerConfig]: "server",
   [WS_METHODS.subscribeServerLifecycle]: "server",
   [WS_METHODS.subscribeAuthAccess]: "auth",
+  [WS_METHODS.phase2ControlRespondApproval]: "phase2-control",
+  [WS_METHODS.phase2ControlReconcileEdge]: "phase2-control",
+  [WS_METHODS.phase2SearchQueryScoped]: "phase2-search",
+  [WS_METHODS.phase2SearchGrantScope]: "phase2-search",
+  [WS_METHODS.phase2SearchReclassifyScope]: "phase2-search",
+  [WS_METHODS.phase2FailoverGetStatus]: "phase2-failover",
+  [WS_METHODS.phase2FailoverSwitchHumanAccount]: "phase2-failover",
+  [WS_METHODS.phase2AutomationIngestEvent]: "phase2-automation",
+  [WS_METHODS.phase2AutomationReadJobMemory]: "phase2-automation",
+  [WS_METHODS.phase2AutomationWriteJobMemory]: "phase2-automation",
+  [WS_METHODS.phase2AutomationDisable]: "phase2-automation",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";
