@@ -1558,8 +1558,24 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const sink = yield* EventSink.EventSinkV2;
           const sql = yield* SqlClient.SqlClient;
           const projectId = ProjectId.make("project:races");
+
+          const watch = (
+            predicate: (event: {
+              readonly type: string;
+              readonly threadId: ThreadId;
+              readonly payload: unknown;
+            }) => boolean,
+          ) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter((event) => predicate(event)),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
 
           // Race 1: Concurrent message.dispatch waits until Release commits BOTH model and epoch,
           // so the newly started turn runs cleanly on Account B without hitting a stale fence!
@@ -1680,17 +1696,138 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
 
           const modelRaceProj = yield* orchestrator.getThreadProjection(raceModelThreadId);
           assert.strictEqual(modelRaceProj.thread.providerInstanceId, INSTANCE_CODEX_A);
+          assert.strictEqual(modelRaceProj.thread.modelSelection.model, "codex-test");
           const modelRaceEpoch = yield* sql<{
+            readonly provider_driver: string;
             readonly active_handle_id: string | null;
             readonly account_epoch: number;
+            readonly human_floor_epoch: number;
           }>`
-            SELECT active_handle_id, account_epoch
+            SELECT provider_driver, active_handle_id, account_epoch, human_floor_epoch
             FROM phase2_account_epochs
             WHERE thread_id = ${raceModelThreadId}
           `;
           assert.deepStrictEqual(modelRaceEpoch, [
-            { active_handle_id: ACCT_CLAUDE_A, account_epoch: 1 },
+            {
+              provider_driver: CODEX_DRIVER,
+              active_handle_id: ACCT_CODEX_A,
+              account_epoch: 2,
+              human_floor_epoch: 1,
+            },
           ]);
+
+          // Old Claude A session, epoch 1 token, and event writes are fenced while Codex runs cleanly.
+          const staleTokenErr = yield* fenceGuard
+            .assertActive(
+              {
+                threadId: raceModelThreadId,
+                runId: RunId.make("stale-claude-a-after-codex"),
+                accountEpoch: AccountEpoch.make(1),
+              },
+              "event_sink",
+            )
+            .pipe(Effect.flip);
+          assert.strictEqual(staleTokenErr._tag, "StaleAccountFencedError");
+
+          const staleSessionErr = yield* fenceGuard
+            .verifyLiveBoundary({
+              threadId: raceModelThreadId,
+              boundary: "event_sink",
+              runtimeBoundary: "session_resume",
+              handleId: ACCT_CLAUDE_A,
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(staleSessionErr._tag, "StaleAccountFencedError");
+
+          const raceNow = yield* DateTime.now;
+          const staleClaudeWriteErr = yield* sink
+            .write({
+              events: [
+                {
+                  ...messageUpdatedEvent(
+                    "evt-stale-claude-a-after-codex",
+                    makeMessage(raceModelThreadId, MessageId.make("msg-stale-claude-a"), raceNow, {
+                      role: "assistant",
+                      text: "stale claude write after codex switch",
+                    }),
+                    raceNow,
+                  ),
+                  providerInstanceId: INSTANCE_CLAUDE_A,
+                },
+              ],
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(staleClaudeWriteErr._tag, "EventSinkWriteError");
+          assert.strictEqual(
+            (staleClaudeWriteErr.cause as { readonly _tag?: string })?._tag,
+            "StaleAccountFencedError",
+          );
+
+          const codexTurnRunning = yield* watch(
+            (event) =>
+              event.threadId === raceModelThreadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-codex-turn-after-switch"),
+            threadId: raceModelThreadId,
+            messageId: MessageId.make("msg-codex-turn-after-switch"),
+            text: "Run legitimate turn on Codex",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(codexTurnRunning);
+
+          const startedCodexTurn = turnsCodex.find(
+            (entry) => entry.turn.threadId === raceModelThreadId,
+          )!;
+          const runningCodexProviderTurn = (yield* orchestrator.getThreadProjection(
+            raceModelThreadId,
+          )).providerTurns.find((pt) => pt.status === "running")!;
+          const codexRunCompleted = yield* watch(
+            (event) =>
+              event.threadId === raceModelThreadId &&
+              event.type === "run.updated" &&
+              (event.payload as { readonly id?: string; readonly status?: string }).id ===
+                startedCodexTurn.turn.runId &&
+              (event.payload as { readonly status?: string }).status === "completed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver: CODEX_DRIVER,
+                providerTurn: {
+                  ...runningCodexProviderTurn,
+                  status: "completed",
+                  completedAt: raceNow,
+                },
+              },
+              {
+                type: "turn.terminal",
+                driver: CODEX_DRIVER,
+                providerThreadId: runningCodexProviderTurn.providerThreadId,
+                providerTurnId: runningCodexProviderTurn.id,
+                runOrdinal: startedCodexTurn.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(startedCodexTurn.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(codexRunCompleted);
+          const codexDoneProj = yield* orchestrator.getThreadProjection(raceModelThreadId);
+          assert.strictEqual(
+            codexDoneProj.runs.find((run) => run.id === startedCodexTurn.turn.runId)?.status,
+            "completed",
+          );
 
           // Race 3: Ordinary same-account model update before Release is preserved onto replacement handle B.
           const sameAccountModelThreadId = ThreadId.make("thread-race-same-account-model");
@@ -1746,6 +1883,458 @@ describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
           Effect.scoped,
           Effect.provide(testLayer),
         );
+      }),
+  );
+
+  it.effect(
+    "allows explicit same-driver and cross-driver switches after pin and release via model-selection and message.dispatch while fencing old accounts and preserving unbound defaults",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-explicit-provider-switch");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsC: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsCodex: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-explicit-switch-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-opus-4", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-opus-4", cwd, turnsB),
+            makeAdapter(INSTANCE_CLAUDE_C, CLAUDE_DRIVER, "claude-opus-4", cwd, turnsC),
+            makeAdapter(INSTANCE_CODEX_A, CODEX_DRIVER, "codex-test", cwd, turnsCodex),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_C]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CODEX_A]: { driver: CODEX_DRIVER, enabled: true },
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const sink = yield* EventSink.EventSinkV2;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project:explicit-provider-switch");
+
+          const watch = (
+            predicate: (event: {
+              readonly type: string;
+              readonly threadId: ThreadId;
+              readonly payload: unknown;
+            }) => boolean,
+          ) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter((event) => predicate(event)),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+
+          const completeRunningTurn = Effect.fnUntraced(function* (
+            threadId: ThreadId,
+            driver: ProviderDriverKind,
+            startedTurn: McpToolkitSupport.ScriptedStartedTurn,
+          ) {
+            const now = yield* DateTime.now;
+            const proj = yield* orchestrator.getThreadProjection(threadId);
+            const providerTurn = proj.providerTurns.find((pt) => pt.status === "running")!;
+            const runCompleted = yield* watch(
+              (event) =>
+                event.threadId === threadId &&
+                event.type === "run.updated" &&
+                (event.payload as { readonly id?: string; readonly status?: string }).id ===
+                  startedTurn.turn.runId &&
+                (event.payload as { readonly status?: string }).status === "completed",
+            );
+            yield* Effect.forEach(
+              [
+                {
+                  type: "provider_turn.updated",
+                  driver,
+                  providerTurn: { ...providerTurn, status: "completed", completedAt: now },
+                },
+                {
+                  type: "turn.terminal",
+                  driver,
+                  providerThreadId: providerTurn.providerThreadId,
+                  providerTurnId: providerTurn.id,
+                  runOrdinal: startedTurn.turn.runOrdinal,
+                  status: "completed",
+                  failure: null,
+                  threadDisposition: "reusable",
+                },
+              ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+              (event) => Queue.offer(startedTurn.events, event),
+              { discard: true },
+            );
+            yield* Fiber.join(runCompleted);
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            assert.strictEqual(
+              after.runs.find((run) => run.id === startedTurn.turn.runId)?.status,
+              "completed",
+            );
+          });
+
+          const assertHandleFenced = Effect.fnUntraced(function* (
+            threadId: ThreadId,
+            staleInstanceId: ProviderInstanceId,
+            staleEpoch: AccountEpoch,
+            eventId: string,
+          ) {
+            const now = yield* DateTime.now;
+            const tokenErr = yield* fenceGuard
+              .assertActive(
+                {
+                  threadId,
+                  runId: RunId.make(`stale-token-${eventId}`),
+                  accountEpoch: staleEpoch,
+                },
+                "event_sink",
+              )
+              .pipe(Effect.flip);
+            assert.strictEqual(tokenErr._tag, "StaleAccountFencedError");
+
+            const sessionErr = yield* fenceGuard
+              .verifyLiveBoundary({
+                threadId,
+                boundary: "event_sink",
+                runtimeBoundary: "session_resume",
+                handleId: AccountHandleId.make(staleInstanceId),
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(sessionErr._tag, "StaleAccountFencedError");
+
+            const writeErr = yield* sink
+              .write({
+                events: [
+                  {
+                    ...messageUpdatedEvent(
+                      eventId,
+                      makeMessage(threadId, MessageId.make(`msg-${eventId}`), now, {
+                        role: "assistant",
+                        text: "stale write",
+                      }),
+                      now,
+                    ),
+                    providerInstanceId: staleInstanceId,
+                  },
+                ],
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(writeErr._tag, "EventSinkWriteError");
+            assert.strictEqual(
+              (writeErr.cause as { readonly _tag?: string })?._tag,
+              "StaleAccountFencedError",
+            );
+          });
+
+          // 1. After Pin A: ordinary same-driver switch to Claude C via thread.model-selection.set
+          // overrides the obsolete binding without forging a human pin, keeps stale Release rejected
+          // and Account A fenced, and allows a legitimate turn on C to complete.
+          const sameDriverThreadId = ThreadId.make("thread-explicit-same-driver-after-pin");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-explicit-same-driver"),
+            threadId: sameDriverThreadId,
+            projectId,
+            title: "Same Driver After Pin",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(
+            (yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+              threadId: sameDriverThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_A,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(0),
+              expectedHandleId: ACCT_CLAUDE_A,
+            }))._tag,
+            "Success",
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("switch-pinned-a-to-c"),
+            threadId: sameDriverThreadId,
+            modelSelection: { instanceId: INSTANCE_CLAUDE_C, model: "claude-opus-4" },
+          });
+
+          const staleReleaseA = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId: sameDriverThreadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(staleReleaseA._tag, "Failure");
+          assert.strictEqual(firstFailureTag(staleReleaseA), "StaleAccountFencedError");
+
+          // Ordinary model switch must not forge a human pin on C (no write-permission bypass).
+          const unpinnedReleaseC = yield* callPhase2Ws(
+            WS_METHODS.phase2FailoverSwitchHumanAccount,
+            {
+              threadId: sameDriverThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(2),
+              expectedHandleId: ACCT_CLAUDE_C,
+            },
+          );
+          assert.strictEqual(unpinnedReleaseC._tag, "Failure");
+          assert.strictEqual(firstFailureTag(unpinnedReleaseC), "StaleAccountFencedError");
+
+          const sameDriverEpochRows = yield* sql<{
+            readonly provider_driver: string;
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+            readonly human_floor_epoch: number;
+          }>`
+            SELECT provider_driver, active_handle_id, account_epoch, human_floor_epoch
+            FROM phase2_account_epochs
+            WHERE thread_id = ${sameDriverThreadId}
+          `;
+          assert.deepStrictEqual(sameDriverEpochRows, [
+            {
+              provider_driver: CLAUDE_DRIVER,
+              active_handle_id: ACCT_CLAUDE_C,
+              account_epoch: 2,
+              human_floor_epoch: 1,
+            },
+          ]);
+          yield* assertHandleFenced(
+            sameDriverThreadId,
+            INSTANCE_CLAUDE_A,
+            AccountEpoch.make(1),
+            "evt-stale-a-same-driver",
+          );
+
+          const turnCRunning = yield* watch(
+            (event) =>
+              event.threadId === sameDriverThreadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-turn-on-c-after-pin-switch"),
+            threadId: sameDriverThreadId,
+            messageId: MessageId.make("msg-turn-on-c-after-pin-switch"),
+            text: "Run legitimate turn on Claude C",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(turnCRunning);
+          yield* completeRunningTurn(
+            sameDriverThreadId,
+            CLAUDE_DRIVER,
+            turnsC.find((entry) => entry.turn.threadId === sameDriverThreadId)!,
+          );
+
+          // 2. After Pin A + Release A -> B: explicit message.dispatch instance switches
+          // (same-driver B -> C, then cross-driver C -> Codex) succeed while fencing older accounts.
+          const afterReleaseThreadId = ThreadId.make("thread-explicit-dispatch-after-release");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-explicit-after-release"),
+            threadId: afterReleaseThreadId,
+            projectId,
+            title: "Dispatch Switch After Release",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(
+            (yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+              threadId: afterReleaseThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_A,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(0),
+              expectedHandleId: ACCT_CLAUDE_A,
+            }))._tag,
+            "Success",
+          );
+          assert.strictEqual(
+            (yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+              threadId: afterReleaseThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(1),
+              expectedHandleId: ACCT_CLAUDE_A,
+            }))._tag,
+            "Success",
+          );
+
+          const dispatchCRunning = yield* watch(
+            (event) =>
+              event.threadId === afterReleaseThreadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("dispatch-switch-b-to-c"),
+            threadId: afterReleaseThreadId,
+            messageId: MessageId.make("msg-dispatch-switch-b-to-c"),
+            modelSelection: { instanceId: INSTANCE_CLAUDE_C, model: "claude-opus-4" },
+            text: "Switch to C via message.dispatch after release",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(dispatchCRunning);
+          yield* completeRunningTurn(
+            afterReleaseThreadId,
+            CLAUDE_DRIVER,
+            turnsC.find((entry) => entry.turn.threadId === afterReleaseThreadId)!,
+          );
+          yield* assertHandleFenced(
+            afterReleaseThreadId,
+            INSTANCE_CLAUDE_A,
+            AccountEpoch.make(1),
+            "evt-stale-a-after-release-dispatch",
+          );
+          yield* assertHandleFenced(
+            afterReleaseThreadId,
+            INSTANCE_CLAUDE_B,
+            AccountEpoch.make(2),
+            "evt-stale-b-after-release-dispatch",
+          );
+
+          const switchedProvider = yield* watch(
+            (event) =>
+              event.threadId === afterReleaseThreadId && event.type === "thread.provider-switched",
+          );
+          const dispatchCodexRunning = yield* watch(
+            (event) =>
+              event.threadId === afterReleaseThreadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("dispatch-switch-c-to-codex"),
+            threadId: afterReleaseThreadId,
+            messageId: MessageId.make("msg-dispatch-switch-c-to-codex"),
+            modelSelection: { instanceId: INSTANCE_CODEX_A, model: "codex-test" },
+            text: "Switch cross-driver to Codex via message.dispatch",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          // Completing the previous checkpoint can queue the handoff after the first drain.
+          yield* Fiber.join(switchedProvider);
+          yield* worker.drain();
+          yield* Fiber.join(dispatchCodexRunning);
+          yield* completeRunningTurn(
+            afterReleaseThreadId,
+            CODEX_DRIVER,
+            turnsCodex.find((entry) => entry.turn.threadId === afterReleaseThreadId)!,
+          );
+          yield* assertHandleFenced(
+            afterReleaseThreadId,
+            INSTANCE_CLAUDE_C,
+            AccountEpoch.make(3),
+            "evt-stale-c-after-codex-dispatch",
+          );
+
+          const afterReleaseRows = yield* sql<{
+            readonly provider_driver: string;
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+            readonly human_floor_epoch: number;
+          }>`
+            SELECT provider_driver, active_handle_id, account_epoch, human_floor_epoch
+            FROM phase2_account_epochs
+            WHERE thread_id = ${afterReleaseThreadId}
+          `;
+          assert.deepStrictEqual(afterReleaseRows, [
+            {
+              provider_driver: CODEX_DRIVER,
+              active_handle_id: ACCT_CODEX_A,
+              account_epoch: 4,
+              human_floor_epoch: 1,
+            },
+          ]);
+
+          // 3. Unbound thread remains unbound on explicit provider switch (no auto-binding).
+          const unboundThreadId = ThreadId.make("thread-explicit-unbound-switch");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-explicit-unbound"),
+            threadId: unboundThreadId,
+            projectId,
+            title: "Unbound Explicit Switch",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("switch-unbound-a-to-c"),
+            threadId: unboundThreadId,
+            modelSelection: { instanceId: INSTANCE_CLAUDE_C, model: "claude-opus-4" },
+          });
+          const unboundTurnRunning = yield* watch(
+            (event) =>
+              event.threadId === unboundThreadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-unbound-c-turn"),
+            threadId: unboundThreadId,
+            messageId: MessageId.make("msg-unbound-c-turn"),
+            text: "Run unbound turn on C",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(unboundTurnRunning);
+          yield* completeRunningTurn(
+            unboundThreadId,
+            CLAUDE_DRIVER,
+            turnsC.find((entry) => entry.turn.threadId === unboundThreadId)!,
+          );
+          const unboundRows = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id FROM phase2_account_epochs WHERE thread_id = ${unboundThreadId}
+          `;
+          assert.strictEqual(unboundRows.length, 0);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
       }),
   );
 });
