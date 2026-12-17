@@ -9,6 +9,7 @@ import { ComposerBanner } from "../../components/chat/ComposerBanner";
 import { Button } from "../../components/ui/button";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { phase2BannerNoticesAtom, type Phase2Command } from "../phase2UiState";
+import { RecoveryNoticesContext, type RecoveryNotice } from "./useRecoveryNotices";
 
 export interface ReconcileBannerCommands {
   readonly reconcileEdge: Phase2Command<ReconcileEdgeInput, ReconcileEdgeResult>;
@@ -23,9 +24,11 @@ export function FailoverReconcileBannerSlot(props: {
   const reconcileEdge = useAtomCommand(props.controlCommands.reconcileEdge, {
     reportFailure: false,
   });
-  const notices = useAtomValue(phase2BannerNoticesAtom).filter(
-    (notice) => notice.runId === props.runId,
-  );
+  const recovery = useContext(RecoveryNoticesContext);
+  const notices: readonly RecoveryNotice[] = [
+    ...useAtomValue(phase2BannerNoticesAtom),
+    ...(recovery?.notices ?? []),
+  ].filter((notice) => notice.runId === props.runId);
   // A step that may have run twice outranks a quiet account switch.
   const notice =
     notices.find((candidate) => candidate.kind === "reconcile") ??
@@ -49,6 +52,11 @@ export function FailoverReconcileBannerSlot(props: {
     props.controlCommands.reconcileEdge.permissionAtom(reviewTarget?.environmentId ?? null),
   );
   if (notice === undefined) return null;
+  // Opening the child is read-only, so it needs no reconcile permission.
+  const childThreadId =
+    notice.kind === "reconcile" && notice.humanOnly && recovery !== null
+      ? notice.childThreadId
+      : undefined;
 
   if (notice.kind === "failover") {
     return (
@@ -72,12 +80,19 @@ export function FailoverReconcileBannerSlot(props: {
   }
 
   const review = async () => {
+    if (childThreadId !== undefined) {
+      recovery?.openChild(childThreadId);
+      return;
+    }
     if (reviewTarget === undefined) return;
     setReviewing(true);
     const result = await reconcileEdge(reviewTarget);
     setReviewing(false);
     // Only a settled edge clears the banner; a failure or a human-only edge keeps it.
-    if (AsyncResult.isSuccess(result) && result.value.state !== "NEEDS_HUMAN_RECONCILE") {
+    if (!AsyncResult.isSuccess(result)) return;
+    const humanOnly = result.value.state === "NEEDS_HUMAN_RECONCILE";
+    recovery?.settle(notice.edgeId, humanOnly);
+    if (!humanOnly) {
       registry.set(
         phase2BannerNoticesAtom,
         registry.get(phase2BannerNoticesAtom).filter((candidate) => candidate !== notice),
@@ -102,7 +117,9 @@ export function FailoverReconcileBannerSlot(props: {
         <Button
           size="xs"
           variant="outline"
-          disabled={reviewTarget === undefined || !mayReview || reviewing}
+          disabled={
+            childThreadId === undefined && (reviewTarget === undefined || !mayReview || reviewing)
+          }
           onClick={() => void review()}
         >
           <T>Review</T>

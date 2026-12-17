@@ -3131,6 +3131,9 @@ export default function ChatView(props: ChatViewProps) {
     limitRecoveryRun !== null && activeThreadShell !== null
       ? {
           runId: limitRecoveryRun.runId,
+          environmentId,
+          threadId: activeThreadShell.id,
+          providerDriver: activeProviderStatus?.driver ?? null,
           errorCode: serverRuntime?.lastErrorCode ?? null,
           resetAt: serverRuntime?.usageLimitResetAt ?? null,
           stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,

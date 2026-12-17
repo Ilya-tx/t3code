@@ -3,9 +3,12 @@ import { mSource, useMessages, T, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
 import {
+  type EnvironmentId,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2LimitRecoveryUpdate,
+  type ProviderDriverKind,
   type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
@@ -25,10 +28,19 @@ import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { renderPhase2UsageLimitBannerSlot } from "../../phase2/Phase2UiSlots";
 import { phase2BannerNoticesAtom, type Phase2BannerNotice } from "../../phase2/phase2UiState";
+import {
+  RecoveryNoticesContext,
+  useRecoveryNotices,
+  type RecoveryNoticeCommands,
+  type RecoveryNotices,
+} from "../../phase2/control/useRecoveryNotices";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
 type RecoveryProps = {
   runId: RunId;
+  environmentId?: EnvironmentId;
+  threadId?: ThreadId;
+  providerDriver?: ProviderDriverKind | null;
   errorCode: string | null;
   resetAt: string | null;
   stoppedAt: string;
@@ -78,6 +90,7 @@ function limitRecoveryScheduleState(
 export function useUsageLimitRecoveryBannerItem(
   props: RecoveryProps | null,
   providedResolve?: MessageResolver,
+  recoveryCommands?: RecoveryNoticeCommands,
 ): ComposerBannerStackItem | null {
   const currentMessages = useMessages();
   const resolve = providedResolve ?? currentMessages;
@@ -85,11 +98,25 @@ export function useUsageLimitRecoveryBannerItem(
   const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
   const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
   const phase2Notices = useAtomValue(phase2BannerNoticesAtom);
+  const recoveryNotices = useRecoveryNotices(
+    props?.environmentId !== undefined && props.threadId !== undefined
+      ? {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+          runId: props.runId,
+          providerDriver: props.providerDriver ?? null,
+        }
+      : null,
+    recoveryCommands,
+  );
   if (props === null) return null;
-  const runNotices = phase2Notices.filter((notice) => notice.runId === props.runId);
+  const runNotices = [...phase2Notices, ...recoveryNotices.notices].filter(
+    (notice) => notice.runId === props.runId,
+  );
   return usageLimitRecoveryBannerItem(
     { ...props, resetPassed, displayPassed },
     runNotices,
+    recoveryNotices,
     resolve,
   );
 }
@@ -97,13 +124,16 @@ export function useUsageLimitRecoveryBannerItem(
 function usageLimitRecoveryBannerItem(
   props: RecoveryProps,
   phase2Notices: readonly Phase2BannerNotice[],
+  recoveryNotices: RecoveryNotices,
   resolve: MessageResolver = mSource,
 ): ComposerBannerStackItem {
   const { runId, errorCode, resetAt, timestampFormat } = props;
   // The slot renders only the reconcile row here; a failover notice replaces the whole item.
-  const phase2BannerSlot = phase2Notices.some((notice) => notice.kind === "reconcile")
-    ? renderPhase2UsageLimitBannerSlot({ runId, errorCode })
-    : null;
+  const phase2BannerSlot = phase2Notices.some((notice) => notice.kind === "reconcile") ? (
+    <RecoveryNoticesContext value={recoveryNotices}>
+      {renderPhase2UsageLimitBannerSlot({ runId, errorCode })}
+    </RecoveryNoticesContext>
+  ) : null;
   const failover = phase2Notices.find((notice) => notice.kind === "failover");
   if (failover !== undefined) {
     return {
