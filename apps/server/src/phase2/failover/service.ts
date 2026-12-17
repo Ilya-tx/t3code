@@ -133,6 +133,13 @@ export class AccountFailoverService extends Context.Service<
       input: SwitchHumanAccountInput,
       runtime: LiveHumanAccountReleaseRuntime | undefined,
     ) => Effect.Effect<SwitchHumanAccountResult, AccountFailoverError>;
+    readonly reconcileExplicitProviderSwitch: (input: {
+      readonly threadId: ThreadId;
+      readonly providerDriver: ProviderDriverKind;
+      readonly targetHandleId: AccountHandleId;
+    }) => Effect.Effect<{
+      readonly rollback: Effect.Effect<void>;
+    }>;
     readonly recordCooldown: (
       input: RecordAccountCooldownInput,
     ) => Effect.Effect<AccountCooldown, AccountFailoverError>;
@@ -486,6 +493,7 @@ const makeAccountFailover = Effect.gen(function* () {
       ${input.updatedAt}
     )
     ON CONFLICT (thread_id) DO UPDATE SET
+      provider_driver = excluded.provider_driver,
       active_handle_id = excluded.active_handle_id,
       account_epoch = excluded.account_epoch,
       human_floor_epoch = excluded.human_floor_epoch,
@@ -642,11 +650,10 @@ const makeAccountFailover = Effect.gen(function* () {
     }
     const targetInstanceId = targetInstanceIdOption.value;
 
-    return yield* queue.withThreadLock(
-      input.threadId,
-      runtime.withThreadLock(
+    return yield* runtime.withThreadLock(input.threadId, (locked) =>
+      queue.withThreadLock(
         input.threadId,
-        Effect.fnUntraced(function* (locked) {
+        Effect.gen(function* () {
           const row = yield* readEpochRow(sql, input.threadId);
           const currentEpoch = AccountEpoch.make(row?.account_epoch ?? 0);
           const currentHumanFloorEpoch = AccountEpoch.make(row?.human_floor_epoch ?? 0);
@@ -921,6 +928,118 @@ const makeAccountFailover = Effect.gen(function* () {
           });
         }),
       ),
+    );
+  });
+
+  const reconcileExplicitProviderSwitch = Effect.fn(
+    "Phase2Failover.reconcileExplicitProviderSwitch",
+  )(function* (input: {
+    readonly threadId: ThreadId;
+    readonly providerDriver: ProviderDriverKind;
+    readonly targetHandleId: AccountHandleId;
+  }) {
+    return yield* queue.withThreadLock(
+      input.threadId,
+      Effect.gen(function* () {
+        const row = yield* readEpochRow(sql, input.threadId);
+        if (
+          row === undefined ||
+          (row.provider_driver === input.providerDriver &&
+            row.active_handle_id === input.targetHandleId)
+        ) {
+          return { rollback: Effect.void };
+        }
+
+        const currentEpoch = AccountEpoch.make(row.account_epoch);
+        const currentHumanFloorEpoch = AccountEpoch.make(row.human_floor_epoch);
+        const previousDriver = ProviderDriverKind.make(row.provider_driver);
+        const previousActiveHandleId =
+          row.active_handle_id === null ? null : AccountHandleId.make(row.active_handle_id);
+        const previousActiveRunId =
+          row.active_run_id === null ? null : RunId.make(row.active_run_id);
+        const previousChain = chainByThread.get(input.threadId);
+
+        const restorePreviousRow: Effect.Effect<void> = sql
+          .withTransaction(
+            upsertEpochRow({
+              threadId: input.threadId,
+              providerDriver: previousDriver,
+              activeHandleId: previousActiveHandleId,
+              accountEpoch: currentEpoch,
+              humanFloorEpoch: currentHumanFloorEpoch,
+              activeRunId: previousActiveRunId,
+              updatedAt: row.updated_at,
+            }),
+          )
+          .pipe(
+            Effect.asVoid,
+            Effect.tap(() =>
+              Effect.sync(() => {
+                if (previousChain === undefined) {
+                  chainByThread.delete(input.threadId);
+                } else {
+                  chainByThread.set(input.threadId, previousChain);
+                }
+              }),
+            ),
+            Effect.catchCause((rollbackCause) =>
+              Effect.logWarning("phase2.failover.explicit-switch-epoch-rollback-failed", {
+                threadId: input.threadId,
+                accountEpoch: currentEpoch,
+                cause: rollbackCause,
+              }),
+            ),
+          );
+
+        const nextEpoch = AccountEpoch.make(currentEpoch + 1);
+
+        yield* Effect.uninterruptibleMask((restore) =>
+          restore(
+            Effect.gen(function* () {
+              if (currentEpoch > 0 && previousActiveHandleId !== null) {
+                yield* revokeAndDrainEpoch({
+                  threadId: input.threadId,
+                  runId: previousActiveRunId ?? RunId.make("explicit-provider-switch"),
+                  accountEpoch: currentEpoch,
+                });
+              }
+
+              const updatedAt = DateTime.formatIso(yield* DateTime.now);
+              yield* sql
+                .withTransaction(
+                  upsertEpochRow({
+                    threadId: input.threadId,
+                    providerDriver: input.providerDriver,
+                    activeHandleId: input.targetHandleId,
+                    accountEpoch: nextEpoch,
+                    humanFloorEpoch: currentHumanFloorEpoch,
+                    activeRunId: null,
+                    updatedAt,
+                  }),
+                )
+                .pipe(Effect.orDie);
+              chainByThread.delete(input.threadId);
+            }),
+          ).pipe(Effect.onError(() => restorePreviousRow)),
+        );
+
+        const rollback: Effect.Effect<void> = queue.withThreadLock(
+          input.threadId,
+          Effect.gen(function* () {
+            const current = yield* readEpochRow(sql, input.threadId);
+            if (
+              current !== undefined &&
+              current.account_epoch === nextEpoch &&
+              current.provider_driver === input.providerDriver &&
+              current.active_handle_id === input.targetHandleId
+            ) {
+              yield* restorePreviousRow;
+            }
+          }),
+        );
+
+        return { rollback };
+      }),
     );
   });
 
@@ -1272,6 +1391,7 @@ const makeAccountFailover = Effect.gen(function* () {
     failoverBetweenTurns,
     switchHumanAccount,
     releaseHumanAccount,
+    reconcileExplicitProviderSwitch,
     recordCooldown,
     registerSessionStopper,
   });

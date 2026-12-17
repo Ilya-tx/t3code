@@ -27,6 +27,7 @@ import {
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
 import {
+  AccountHandleId,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
@@ -262,6 +263,7 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import * as FailoverService from "../phase2/failover/service.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -2142,6 +2144,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   };
   const providerAdapters = yield* ProviderAdapterRegistryV2;
+  const layerFailover = yield* Effect.serviceOption(FailoverService.AccountFailoverService);
+  const resolveFailoverService = Effect.map(
+    Effect.serviceOption(FailoverService.AccountFailoverService),
+    (current) => Option.orElse(current, () => layerFailover),
+  );
+  const resolveProviderDriver = (instanceId: ProviderInstanceId) =>
+    (providerAdapters.getMetadata !== undefined
+      ? providerAdapters.getMetadata(instanceId).pipe(Effect.map((meta) => meta.driver))
+      : providerAdapters.get(instanceId).pipe(Effect.map((adapter) => adapter.driver))
+    ).pipe(Effect.orElseSucceed(() => undefined));
+  const reconcileExplicitProviderSwitches = Effect.fnUntraced(function* (
+    events: ReadonlyArray<OrchestrationV2DomainEvent>,
+  ) {
+    const switches = new Map<ThreadId, ProviderInstanceId>();
+    for (const event of events) {
+      if (event.type === "thread.provider-switched") {
+        switches.set(event.threadId, event.payload.providerInstanceId);
+      }
+    }
+    if (switches.size === 0) {
+      return Effect.void;
+    }
+    const failover = yield* resolveFailoverService;
+    if (Option.isNone(failover)) {
+      return Effect.void;
+    }
+    const rollbacks: Array<Effect.Effect<void>> = [];
+    const runRollbacks = Effect.suspend(() =>
+      Effect.forEach(rollbacks.toReversed(), (rollback) => rollback, { discard: true }),
+    );
+    yield* Effect.forEach(
+      switches.entries(),
+      ([threadId, providerInstanceId]) =>
+        Effect.gen(function* () {
+          const providerDriver = yield* resolveProviderDriver(providerInstanceId);
+          if (providerDriver === undefined) return;
+          const result = yield* failover.value.reconcileExplicitProviderSwitch({
+            threadId,
+            providerDriver,
+            targetHandleId: AccountHandleId.make(providerInstanceId),
+          });
+          rollbacks.push(result.rollback);
+        }),
+      { discard: true },
+    ).pipe(Effect.onError(() => runRollbacks));
+    return rollbacks.length === 0 ? Effect.void : runRollbacks;
+  });
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const backgroundCompactions = yield* BackgroundCompactions;
@@ -2545,7 +2594,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       options: { readonly updateDelegatedCompletionOnly?: boolean } = {},
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
-      yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const rollbackFailover = yield* restore(reconcileExplicitProviderSwitches(withIds));
+          yield* restore(
+            eventSink.writeWithEffects({ events: withIds, effects, ...options }),
+          ).pipe(Effect.onError(() => rollbackFailover));
+        }),
+      );
     });
 
   const completionDeliveryRun = (
@@ -19816,6 +19872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     cascadeIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
     pendingRestartStop?: PendingRestartStop,
+    options?: { readonly skipFailoverSync?: boolean },
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     // Invalidate before planning: a turn may start while this command holds the lock.
     if (
@@ -20033,43 +20090,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
-      .commitCommand({
-        commandId: command.commandId,
-        threadId: commandThreadId(command),
-        commandType: command.type,
-        acceptedAt,
-        events:
-          cancelledTask === undefined
-            ? plan.events
-            : [
-                ...plan.events,
-                yield* makeSystemEvent({
-                  type: "subagent.updated",
-                  threadId: cancelledTask.threadId,
-                  nodeId: cancelledTask.id,
-                  occurredAt: cancelledTask.updatedAt,
-                  payload: cancelledTask,
-                }).pipe(mapDispatchError(command)),
-              ],
-        effects: plan.effects,
-        ...(plan.cancelUnsettledEffects === undefined
-          ? {}
-          : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
-        ...(plan.updateDelegatedCompletionOnlyRunId === undefined
-          ? {}
-          : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
+    const commitEvents =
+      cancelledTask === undefined
+        ? plan.events
+        : [
+            ...plan.events,
+            yield* makeSystemEvent({
+              type: "subagent.updated",
+              threadId: cancelledTask.threadId,
+              nodeId: cancelledTask.id,
+              occurredAt: cancelledTask.updatedAt,
+              payload: cancelledTask,
+            }).pipe(mapDispatchError(command)),
+          ];
+    const committed = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const rollbackFailover =
+          options?.skipFailoverSync === true
+            ? Effect.void
+            : yield* restore(reconcileExplicitProviderSwitches(commitEvents));
+        const result = yield* restore(
+          eventSink.commitCommand({
+            commandId: command.commandId,
+            threadId: commandThreadId(command),
+            commandType: command.type,
+            acceptedAt,
+            events: commitEvents,
+            effects: plan.effects,
+            ...(plan.cancelUnsettledEffects === undefined
+              ? {}
+              : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+            ...(plan.updateDelegatedCompletionOnlyRunId === undefined
+              ? {}
+              : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+          }),
+        ).pipe(Effect.onError(() => rollbackFailover));
+        if (!result.committed) {
+          yield* rollbackFailover;
+        }
+        return result;
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          }),
+      ),
+    );
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
@@ -20999,12 +21069,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     }),
                 ),
               );
-            return yield* dispatchWithReceiptEffect({
-              type: "thread.model-selection.set",
-              commandId,
-              threadId,
-              modelSelection: input.modelSelection,
-            });
+            return yield* dispatchWithReceiptEffect(
+              {
+                type: "thread.model-selection.set",
+                commandId,
+                threadId,
+                modelSelection: input.modelSelection,
+              },
+              [],
+              undefined,
+              undefined,
+              { skipFailoverSync: true },
+            );
           }),
           getProviderInstanceInfo: (instanceId) =>
             providerAdapters.getMetadata !== undefined
