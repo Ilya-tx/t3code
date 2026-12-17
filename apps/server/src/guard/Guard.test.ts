@@ -8,8 +8,12 @@ import {
   CommandId,
   EventId,
   type GuardFile,
+  MessageId,
+  NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import type { GuardCall } from "@t3tools/provider-core/server/guard";
@@ -334,7 +338,7 @@ const layerGuard = (tags: ReadonlyArray<string> = [], worktreePath: string | nul
     }),
   ).pipe(Layer.provideMerge(layerStores));
   return Guard.layer.pipe(
-    Layer.provide(layerSeeded),
+    Layer.provideMerge(layerSeeded),
     Layer.provide(Layer.succeed(HostProcess.Environment, {})),
     Layer.provideMerge(ServerConfig.layerTest("/tmp", { prefix: "t3-guard-" })),
     Layer.provideMerge(NodeServices.layer),
@@ -565,11 +569,12 @@ describe("Guard", () => {
         const decision = yield* ask(call);
         yield* service.answered({ threadId, provider: "test", call, decision, approved: true });
       });
-      const call = { ...mcp("my_mail", "reply"), raw: { b: 2, a: 1 } };
+      const call = { ...mcp("my-mail", "reply"), raw: { b: 2, a: 1 } };
       assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
       yield* approve(call);
       assert.equal(yield* reach({ a: 9 }), "deny");
       assert.equal(yield* reach({ a: 1, b: 2 }, "other"), "deny");
+      assert.equal(yield* reach({ a: 1, b: 2 }, "my_mail"), "deny");
       assert.equal(yield* reach({ a: 1, b: 2 }), "allow");
       assert.equal(yield* reach({ a: 1, b: 2 }), "deny");
       yield* approve(call);
@@ -636,5 +641,1536 @@ describe("Guard", () => {
         "The house rules file could not be read. Ask the owner before any send, spend, deploy or delete.";
       assert.equal(yield* service.instructions(threadId), `${unreadable}\n\nSeat rules.`);
     }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "enforces seat commands, write paths, MCP rules, and safe cwd on t3-code watchdog_run (direct and wrapped)",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const service = yield* Guard.Guard;
+        const folder = yield* inState("watchdog-folder");
+        yield* fileSystem.makeDirectory(`${folder}/kept`, { recursive: true });
+        yield* fileSystem.makeDirectory(`${folder}/out/deep`, { recursive: true });
+        yield* fileSystem.symlink(`${folder}/out/deep`, `${folder}/kept/link`);
+        const watchdogRules: GuardFile = {
+          ...file,
+          rules: [
+            ...file.rules!,
+            { id: "out-write", verdict: "deny", reason: "Out.", match: { writePath: "/out/" } },
+          ],
+        };
+        yield* save(JSON.stringify(watchdogRules));
+
+        const checkDirect = (args: unknown, turn = "run-1") =>
+          ask(
+            {
+              ...mcp("t3-code", "watchdog_run"),
+              mcpArguments: args,
+              raw: args,
+            },
+            turn,
+          );
+        const checkWrapped = (args: unknown, turn = "run-1") =>
+          ask(
+            {
+              ...mcp("t3-code", "tool_call"),
+              mcpArguments: { name: "watchdog_run", arguments: args },
+              raw: { name: "watchdog_run", arguments: args },
+            },
+            turn,
+          );
+
+        // Seat command allow-list applies to direct and wrapped watchdog_run in check and checkMcp.
+        for (const decision of [
+          yield* checkDirect({ command: "npm test" }),
+          yield* checkWrapped({ command: "npm test" }),
+          yield* checkDirect({}),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "npm test" },
+          }),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "tool_call",
+            args: { name: "watchdog_run", arguments: { command: "npm test" } },
+          }),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "ls > out.txt" },
+          }),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: {},
+          }),
+        ]) {
+          assert.equal(decision.verdict === "deny" && decision.ruleId, "seat:front-door:command");
+        }
+
+        // Write-path rules and symlinked cwd apply to redirected command writes.
+        for (const decision of [
+          yield* checkDirect({ command: "echo ok > /etc/hosts" }),
+          yield* checkWrapped({ command: "echo ok > hosts", cwd: "/etc" }),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "echo ok > hosts", cwd: "/etc" },
+          }),
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "tool_call",
+            args: {
+              name: "watchdog_run",
+              arguments: { command: "echo ok > ../etc/hosts", cwd: "/tmp" },
+            },
+          }),
+        ]) {
+          assert.equal(decision.verdict === "deny" && decision.ruleId, "etc");
+        }
+
+        const linked = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo ok > note.txt", cwd: `${folder}/kept/link` },
+        });
+        assert.equal(linked.verdict === "deny" && linked.ruleId, "out-write");
+
+        // Relative cwd on an unseated thread without a known base must not resolve against "/"
+        // and must not excuse a rule whose `unless` requires a resolved real path.
+        const unknownThread = ThreadId.make("unknown-thread");
+        const unknownCwd = yield* service.checkMcp({
+          threadId: unknownThread,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo ok > hosts", cwd: "etc" },
+        });
+        assert.equal(unknownCwd.verdict, "allow");
+        const unknownUnless = yield* service.checkMcp({
+          threadId: unknownThread,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo ok > .env.example", cwd: "repo" },
+        });
+        assert.equal(unknownUnless.verdict === "deny" && unknownUnless.ruleId, "keys");
+
+        // Double-wrapped call_mcp_tool -> tool_call -> watchdog_run and t3-code-direct are enforced.
+        const doubleWrapped = yield* ask({
+          ...mcp("t3-code", "call_mcp_tool"),
+          mcpArguments: {
+            ServerName: "t3-code",
+            ToolName: "tool_call",
+            Arguments: { name: "watchdog_run", arguments: { command: "npm test" } },
+          },
+          raw: {},
+        });
+        assert.equal(
+          doubleWrapped.verdict === "deny" && doubleWrapped.ruleId,
+          "seat:front-door:command",
+        );
+        const directServer = yield* service.checkMcp({
+          threadId,
+          server: "t3-code-direct",
+          tool: "watchdog_run",
+          args: { command: "npm test" },
+        });
+        assert.equal(
+          directServer.verdict === "deny" && directServer.ruleId,
+          "seat:front-door:command",
+        );
+
+        // Third-party tools named watchdog_run or accepting command are not treated as T3 shell commands.
+        const thirdPartyDirect = yield* service.checkMcp({
+          threadId,
+          server: "third-party",
+          tool: "watchdog_run",
+          args: { command: "npm test > /etc/hosts" },
+        });
+        assert.equal(thirdPartyDirect.verdict, "allow");
+        const thirdPartyUnderscore = yield* service.checkMcp({
+          threadId,
+          server: "t3_code",
+          tool: "watchdog_run",
+          args: { command: "npm test > /etc/hosts" },
+        });
+        assert.equal(thirdPartyUnderscore.verdict, "allow");
+        const thirdPartyCheck = yield* ask({
+          ...mcp("third-party", "watchdog_run"),
+          mcpArguments: { command: "npm test > /etc/hosts" },
+          raw: { command: "npm test > /etc/hosts" },
+        });
+        assert.equal(thirdPartyCheck.verdict, "allow");
+        const otherT3Tool = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "delegate_task",
+          args: { command: "npm test > /etc/hosts" },
+        });
+        assert.equal(otherT3Tool.verdict, "allow");
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "enforces per-turn command limits on direct and approved watchdog_run without double counting or silent approval",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        yield* save(JSON.stringify(file));
+
+        // Direct checkMcp calls (no prior provider hook) count against maxPerTurn.
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "ls; ls" },
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "tool_call",
+            args: { name: "watchdog_run", arguments: { command: "ls" } },
+          })).verdict,
+          "allow",
+        );
+        const directOver = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "ls" },
+        });
+        assert.equal(
+          directOver.verdict === "deny" && directOver.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Hook check -> allow -> checkMcp in a new turn counts once (no double count).
+        const lsArgs = { command: "ls; ls" };
+        const lsCall: GuardCall = {
+          ...mcp("t3-code", "tool_call"),
+          mcpArguments: { name: "watchdog_run", arguments: lsArgs },
+          raw: { name: "watchdog_run", arguments: lsArgs },
+        };
+        assert.equal((yield* ask(lsCall, "run-1")).verdict, "allow");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: lsArgs,
+          })).verdict,
+          "allow",
+        );
+
+        // Hook check -> ask -> approved -> checkMcp reaches exact cap (3/3) without double count or silent approval.
+        const askArgs = { command: "git log shipit now hunter2" };
+        const askCall: GuardCall = {
+          ...mcp("t3-code", "watchdog_run"),
+          mcpArguments: askArgs,
+          raw: askArgs,
+        };
+        const askDecision = yield* ask(askCall, "run-1");
+        assert.equal(askDecision.verdict === "ask" && askDecision.ruleId, "ship-ask");
+
+        // Without approval, checkMcp refuses (no silent approval) and does not consume the remaining slot.
+        const unapproved = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: askArgs,
+        });
+        assert.equal(unapproved.verdict === "deny" && unapproved.ruleId, "ship-ask");
+
+        // Declining does not consume the slot either.
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: askCall,
+            decision: askDecision,
+            approved: false,
+          })).verdict,
+          "deny",
+        );
+
+        // Approving counts the 3rd command once and lets the matching checkMcp through once.
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: askCall,
+            decision: askDecision,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: askArgs,
+          })).verdict,
+          "allow",
+        );
+
+        // Cap is now full (3/3) for both shell and watchdog_run calls in this turn.
+        const fourthBash = yield* ask(command("ls"), "run-1");
+        assert.equal(
+          fourthBash.verdict === "deny" && fourthBash.ruleId,
+          "seat:front-door:max-commands",
+        );
+        const fourthWatchdog = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "ls" },
+        });
+        assert.equal(
+          fourthWatchdog.verdict === "deny" && fourthWatchdog.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // A new turn gets a fresh budget, and an interleaved shell command does not break a pending credit.
+        const oneArgs = { command: "ls" };
+        const oneCall: GuardCall = {
+          ...mcp("t3-code", "watchdog_run"),
+          mcpArguments: oneArgs,
+          raw: oneArgs,
+        };
+        assert.equal((yield* ask(oneCall, "run-2")).verdict, "allow");
+        assert.equal((yield* ask(command("ls; ls"), "run-2")).verdict, "allow");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: oneArgs,
+          })).verdict,
+          "allow",
+        );
+        const replayed = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: oneArgs,
+        });
+        assert.equal(
+          replayed.verdict === "deny" && replayed.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Log records command programs and never leaks command arguments.
+        const entries = yield* readLog;
+        assert.notMatch(JSON.stringify(entries), /shipit|hunter2/u);
+        assert.isTrue(
+          entries.some(
+            (entry) =>
+              entry.ruleId === "ship-ask" &&
+              Array.isArray(entry.programs) &&
+              entry.programs[0] === "git",
+          ),
+        );
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "still matches MCP rules and resolves thread-relative write paths and cwd on watchdog_run",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        yield* save(
+          JSON.stringify({
+            ...file,
+            rules: [
+              ...file.rules!,
+              {
+                id: "watchdog-mcp-ask",
+                verdict: "ask",
+                reason: "Approve watchdog_run.",
+                match: { mcpTool: "^t3-code/watchdog_run$" },
+              },
+            ],
+          } satisfies GuardFile),
+        );
+
+        // Unapproved MCP ask rule refuses in checkMcp, asks in check, and allows once after approval.
+        const args = { command: "echo ok" };
+        const call: GuardCall = {
+          ...mcp("t3-code", "tool_call"),
+          mcpArguments: { name: "watchdog_run", arguments: args },
+          raw: { name: "watchdog_run", arguments: args },
+        };
+        const unapproved = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args,
+        });
+        assert.equal(unapproved.verdict === "deny" && unapproved.ruleId, "watchdog-mcp-ask");
+
+        const asked = yield* ask(call, "run-1");
+        assert.equal(asked.verdict === "ask" && asked.ruleId, "watchdog-mcp-ask");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call,
+            decision: asked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args,
+          })).verdict,
+          "allow",
+        );
+        // Approval is one-time.
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args,
+          })).verdict,
+          "deny",
+        );
+
+        // Relative writePath resolves against worktreePath and relative cwd (and relative cwd in paths is not double-nested).
+        const relativeWrite = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo ok > contract.md", cwd: ".." },
+        });
+        assert.equal(relativeWrite.verdict === "deny" && relativeWrite.ruleId, "contract");
+
+        const relativeSshCwd = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "ls", cwd: "../.ssh/keys" },
+        });
+        assert.equal(relativeSshCwd.verdict === "deny" && relativeSshCwd.ruleId, "keys");
+
+        const relativeSshRedirect = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo ok > id", cwd: "../.ssh" },
+        });
+        assert.equal(relativeSshRedirect.verdict === "deny" && relativeSshRedirect.ruleId, "keys");
+      }).pipe(Effect.provide(layerGuard([], "/home/u/worktree"))),
+  );
+
+  it.effect(
+    "matches t3-code-direct upstream with internal t3-code without sharing credits or approvals with third-party punctuation variants",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        yield* save(
+          JSON.stringify({
+            ...file,
+            rules: [
+              ...file.rules!,
+              {
+                id: "watchdog-mcp-ask",
+                verdict: "ask",
+                reason: "Approve watchdog.",
+                match: { mcpTool: "^t3-code/watchdog_run$" },
+                unless: { command: "^ls\\b" },
+              },
+              {
+                id: "third-party-watchdog-ask",
+                verdict: "ask",
+                reason: "Approve third-party watchdog.",
+                match: { mcpTool: "watchdog_run$" },
+                unless: { mcpTool: "^t3-code/watchdog_run$" },
+              },
+            ],
+          } satisfies GuardFile),
+        );
+
+        // t3-code-direct upstream allow -> internal t3-code checkMcp counts once (2/3, not double-counted/denied).
+        const directAllowArgs = { command: "ls; ls" };
+        const directAllowCall: GuardCall = {
+          ...mcp("t3-code-direct", "watchdog_run"),
+          mcpArguments: directAllowArgs,
+          raw: directAllowArgs,
+        };
+        assert.equal((yield* ask(directAllowCall, "run-1")).verdict, "allow");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: directAllowArgs,
+          })).verdict,
+          "allow",
+        );
+
+        // t3-code-direct upstream ask (matching ^t3-code/watchdog_run$) -> approved -> internal t3-code checkMcp succeeds once (3/3).
+        const directAskArgs = { command: "echo ok" };
+        const directAskCall: GuardCall = {
+          ...mcp("t3-code-direct", "watchdog_run"),
+          mcpArguments: directAskArgs,
+          raw: directAskArgs,
+        };
+        const directAsked = yield* ask(directAskCall, "run-1");
+        assert.equal(directAsked.verdict === "ask" && directAsked.ruleId, "watchdog-mcp-ask");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: directAskCall,
+            decision: directAsked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: directAskArgs,
+          })).verdict,
+          "allow",
+        );
+        // Replay is denied and cap (3/3) is reached.
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: directAskArgs,
+          })).verdict,
+          "deny",
+        );
+
+        // Third-party t3_code approval must never authorize internal t3-code (or vice versa).
+        const replyArgs = { body: "hi" };
+        const thirdPartyReply: GuardCall = {
+          ...mcp("t3_code", "reply"),
+          mcpArguments: replyArgs,
+          raw: replyArgs,
+        };
+        const thirdPartyAsked = yield* ask(thirdPartyReply, "run-2");
+        assert.equal(thirdPartyAsked.verdict === "ask" && thirdPartyAsked.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: thirdPartyReply,
+            decision: thirdPartyAsked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "deny",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3_code",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "allow",
+        );
+
+        // Approving internal t3-code-direct reply authorizes t3-code, never t3_code.
+        const t3DirectReply: GuardCall = {
+          ...mcp("t3-code-direct", "reply"),
+          mcpArguments: replyArgs,
+          raw: replyArgs,
+        };
+        const t3DirectAsked = yield* ask(t3DirectReply, "run-2");
+        assert.equal(t3DirectAsked.verdict === "ask" && t3DirectAsked.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: t3DirectReply,
+            decision: t3DirectAsked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3_code",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "deny",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "allow",
+        );
+
+        // Crediting t3-code watchdog_run must never credit third-party t3_code (nor share approvals).
+        const sharedArgs = { command: "ls" };
+        assert.equal(
+          (yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: sharedArgs, raw: sharedArgs },
+            "run-3",
+          )).verdict,
+          "allow",
+        );
+        const thirdPartyWatchdog = yield* service.checkMcp({
+          threadId,
+          server: "t3_code",
+          tool: "watchdog_run",
+          args: sharedArgs,
+        });
+        assert.equal(
+          thirdPartyWatchdog.verdict === "deny" && thirdPartyWatchdog.ruleId,
+          "third-party-watchdog-ask",
+        );
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "tracks real active runs so direct checkMcp resets across turns, shares maxPerTurn with provider hooks, and hard-denies replays",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        const sink = yield* EventSink.EventSinkV2;
+        yield* save(JSON.stringify(file));
+
+        const now = DateTime.makeUnsafe("2026-12-11T00:01:00.000Z");
+        const setRun = (
+          id: string,
+          ordinal: number,
+          type: "run.created" | "run.updated",
+          status: "running" | "waiting" | "completed",
+        ) =>
+          sink.write({
+            commandId: CommandId.make(`cmd:${id}:${status}`),
+            events: [
+              {
+                id: EventId.make(`evt:${id}:${status}`),
+                type,
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: RunId.make(id),
+                  threadId,
+                  ordinal,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("claudeAgent"),
+                    model: "claude-opus-5-5",
+                  },
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:${id}`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status,
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: status === "completed" ? now : null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+
+        // Direct-only checkMcp hits maxPerTurn (3/3) in run-1.
+        yield* setRun("run-1", 1, "run.created", "running");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "ls; ls" },
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "ls" },
+          })).verdict,
+          "allow",
+        );
+        const run1Over = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "ls" },
+        });
+        assert.equal(
+          run1Over.verdict === "deny" && run1Over.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Starting run-2 resets the turn budget for direct-only checkMcp (never stuck at turn:null).
+        yield* setRun("run-1", 1, "run.updated", "completed");
+        yield* setRun("run-2", 2, "run.created", "running");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "ls; ls" },
+          })).verdict,
+          "allow",
+        );
+
+        // Moving run-2 to waiting keeps the same run budget instead of resetting mid-run.
+        yield* setRun("run-2", 2, "run.updated", "waiting");
+        // Provider hook check in the SAME run-2 sees the 2 commands already spent by direct checkMcp.
+        const hookOver = yield* ask(command("ls; ls"), "run-2");
+        assert.equal(
+          hookOver.verdict === "deny" && hookOver.ruleId,
+          "seat:front-door:max-commands",
+        );
+        assert.equal((yield* ask(command("ls"), "run-2")).verdict, "allow");
+        const run2Over = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "ls" },
+        });
+        assert.equal(
+          run2Over.verdict === "deny" && run2Over.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // In run-3, a hard-denied checkMcp call consumes any stale credit so later replay cannot reuse it.
+        yield* setRun("run-2", 2, "run.updated", "completed");
+        yield* setRun("run-3", 3, "run.created", "running");
+        const singleCmd = { command: "ls" };
+        assert.equal(
+          (yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: singleCmd, raw: singleCmd },
+            "run-3",
+          )).verdict,
+          "allow",
+        );
+        yield* save(
+          JSON.stringify({
+            ...file,
+            rules: [
+              ...file.rules!,
+              { id: "deny-ls", verdict: "deny", reason: "Blocked.", match: { command: "^ls$" } },
+            ],
+          } satisfies GuardFile),
+        );
+        const hardDenied = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: singleCmd,
+        });
+        assert.equal(hardDenied.verdict === "deny" && hardDenied.ruleId, "deny-ls");
+
+        // Even if the hard-deny rule is removed with maxPerTurn: 1, replaying cannot reuse the consumed credit.
+        yield* save(
+          JSON.stringify({
+            ...file,
+            seats: {
+              "front-door": {
+                ...file.seats!["front-door"]!,
+                commands: {
+                  ...file.seats!["front-door"]!.commands,
+                  maxPerTurn: 1,
+                },
+              },
+            },
+          } satisfies GuardFile),
+        );
+        const replayedAfterDeny = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: singleCmd,
+        });
+        assert.equal(
+          replayedAfterDeny.verdict === "deny" && replayedAfterDeny.ruleId,
+          "seat:front-door:max-commands",
+        );
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "preserves command credits across guard reloads, avoids burning budget on malformed commands, and hashes/bounds key state",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        yield* save(JSON.stringify(file));
+
+        // Harmless guard reload between check and checkMcp must not double-count or falsely deny.
+        const pairArgs = { command: "ls; ls" };
+        assert.equal(
+          (yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: pairArgs, raw: pairArgs },
+            "run-1",
+          )).verdict,
+          "allow",
+        );
+        yield* save(`${JSON.stringify(file)} `);
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: pairArgs,
+          })).verdict,
+          "allow",
+        );
+        assert.equal((yield* ask(command("ls"), "run-1")).verdict, "allow");
+        assert.equal((yield* ask(command("ls"), "run-1")).verdict, "deny");
+
+        // Reloading with a lower maxPerTurn still enforces the stricter cap on an in-flight credit.
+        assert.equal(
+          (yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: pairArgs, raw: pairArgs },
+            "run-2",
+          )).verdict,
+          "allow",
+        );
+        yield* save(
+          JSON.stringify({
+            ...file,
+            seats: {
+              "front-door": {
+                ...file.seats!["front-door"]!,
+                commands: {
+                  ...file.seats!["front-door"]!.commands,
+                  maxPerTurn: 1,
+                },
+              },
+            },
+          } satisfies GuardFile),
+        );
+        const stricter = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: pairArgs,
+        });
+        assert.equal(
+          stricter.verdict === "deny" && stricter.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // On a maxPerTurn-only seat (no allowlist), malformed/empty/whitespace commands must not burn budget.
+        const capOnly: GuardFile = {
+          version: 1,
+          seats: {
+            "front-door": {
+              tagPrefix: "front-door:",
+              commands: { maxPerTurn: 2 },
+            },
+          },
+          rules: file.rules!,
+        };
+        yield* save(JSON.stringify(capOnly));
+        for (const malformed of [{}, { command: "" }, { command: "   \n\t " }, { command: 42 }]) {
+          yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: malformed, raw: malformed },
+            "run-3",
+          );
+          yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: malformed,
+          });
+        }
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "echo one" },
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: { command: "echo two" },
+          })).verdict,
+          "allow",
+        );
+        const thirdReal = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: { command: "echo three" },
+        });
+        assert.equal(
+          thirdReal.verdict === "deny" && thirdReal.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Large argument payloads match via full-content digest regardless of key order and distinguish tail edits.
+        const largePad = "x".repeat(64_000);
+        const largeCallA = { ...mcp("mail", "reply"), raw: { pad: `${largePad}a`, id: 1 } };
+        const largeAsked = yield* ask(largeCallA, "run-4");
+        assert.equal(largeAsked.verdict === "ask" && largeAsked.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: largeCallA,
+            decision: largeAsked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: { id: 1, pad: `${largePad}b` },
+          })).verdict,
+          "deny",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: { id: 1, pad: `${largePad}a` },
+          })).verdict,
+          "allow",
+        );
+
+        // A hard denial can never be converted into an approval via answered().
+        const deniedCall: GuardCall = {
+          ...mcp("t3-code", "watchdog_run"),
+          mcpArguments: { command: "sudo ls" },
+          raw: { command: "sudo ls" },
+        };
+        const hardDeny = yield* ask(deniedCall, "run-5");
+        assert.equal(hardDeny.verdict === "deny" && hardDeny.ruleId, "sudo");
+        const answeredDeny = yield* service.answered({
+          threadId,
+          provider: "test",
+          call: deniedCall,
+          decision: hardDeny,
+          approved: true,
+        });
+        assert.equal(answeredDeny.verdict === "deny" && answeredDeny.ruleId, "sudo");
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "preserves waiting-run budget across queued followups, normalizes hook turn aliases, and prevents stale approvals across runs or after completion",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        const sink = yield* EventSink.EventSinkV2;
+        const maxOneFile: GuardFile = {
+          ...file,
+          seats: {
+            "front-door": {
+              ...file.seats!["front-door"]!,
+              commands: {
+                ...file.seats!["front-door"]!.commands,
+                maxPerTurn: 1,
+              },
+            },
+          },
+          rules: [
+            ...file.rules!,
+            {
+              id: "git-status-ask",
+              verdict: "ask",
+              reason: "Confirm git status.",
+              match: { command: "^git status\\b" },
+            },
+          ],
+        };
+        yield* save(JSON.stringify(maxOneFile));
+
+        const now = DateTime.makeUnsafe("2026-12-11T00:02:00.000Z");
+        let seq = 0;
+        const setRun = (
+          id: string,
+          ordinal: number,
+          type: "run.created" | "run.updated",
+          status: "queued" | "running" | "waiting" | "completed",
+        ) => {
+          seq += 1;
+          return sink.write({
+            commandId: CommandId.make(`cmd:q:${seq}`),
+            events: [
+              {
+                id: EventId.make(`evt:q:${seq}`),
+                type,
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: RunId.make(id),
+                  threadId,
+                  ordinal,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("claudeAgent"),
+                    model: "claude-opus-5-5",
+                  },
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:q:${id}`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status,
+                  requestedAt: now,
+                  startedAt: status === "queued" ? null : now,
+                  completedAt: status === "completed" ? now : null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+        };
+
+        // 1. Queued followup while run-1 is waiting must not reset run-1's spent budget or credits.
+        yield* setRun("run-1", 1, "run.created", "running");
+        const gitStatusCall = command("git status");
+        const gitStatusAsked = yield* ask(gitStatusCall, "run-1");
+        assert.equal(gitStatusAsked.verdict === "ask" && gitStatusAsked.ruleId, "git-status-ask");
+        yield* setRun("run-1", 1, "run.updated", "waiting");
+        // Spend the 1 allowed command in run-1 (via watchdog_run hook so a credit is also pending).
+        const lsArgs = { command: "ls" };
+        const lsWatchdog: GuardCall = {
+          ...mcp("t3-code", "watchdog_run"),
+          mcpArguments: lsArgs,
+          raw: lsArgs,
+        };
+        assert.equal((yield* ask(lsWatchdog, "run-1")).verdict, "allow");
+        // Queue a followup run-2 while run-1 is still waiting (shell.latestRunId shifts to run-2).
+        yield* setRun("run-2", 2, "run.created", "queued");
+
+        // Approving the waiting git status must still see 1/1 spent in run-1 and deny.
+        const approvedWhileQueued = yield* service.answered({
+          threadId,
+          provider: "test",
+          call: gitStatusCall,
+          decision: gitStatusAsked,
+          approved: true,
+        });
+        assert.equal(
+          approvedWhileQueued.verdict === "deny" && approvedWhileQueued.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Matching checkMcp consumes the single pending credit in run-1 and a second call is denied (not reset).
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: lsArgs,
+          })).verdict,
+          "allow",
+        );
+        const secondWhileQueued = yield* service.checkMcp({
+          threadId,
+          server: "t3-code",
+          tool: "watchdog_run",
+          args: lsArgs,
+        });
+        assert.equal(
+          secondWhileQueued.verdict === "deny" && secondWhileQueued.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // 2. Hook turn alias (e.g. Codex hook.turn_id) normalizes to the authoritative live run ID.
+        yield* setRun("run-1", 1, "run.updated", "completed");
+        yield* setRun("run-2", 2, "run.updated", "running");
+        assert.equal((yield* ask(lsWatchdog, "codex-turn-alias-2")).verdict, "allow");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: lsArgs,
+          })).verdict,
+          "allow",
+        );
+        const aliasOver = yield* ask(command("ls"), "codex-turn-alias-2");
+        assert.equal(
+          aliasOver.verdict === "deny" && aliasOver.ruleId,
+          "seat:front-door:max-commands",
+        );
+        const internalIdOver = yield* ask(command("ls"), "run-2");
+        assert.equal(
+          internalIdOver.verdict === "deny" && internalIdOver.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Reverse order: direct checkMcp spends 1/1 in run-3, then hook with alias must not reset.
+        yield* setRun("run-2", 2, "run.updated", "completed");
+        yield* setRun("run-3", 3, "run.created", "running");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: lsArgs,
+          })).verdict,
+          "allow",
+        );
+        const hookAliasAfterDirect = yield* ask(command("ls"), "codex-turn-alias-3");
+        assert.equal(
+          hookAliasAfterDirect.verdict === "deny" && hookAliasAfterDirect.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // 3. Stale approvals cannot transfer to the next run or survive completion / runless waiting.
+        const replyArgs = { body: "hi" };
+        const replyCall: GuardCall = {
+          ...mcp("mail", "reply"),
+          mcpArguments: replyArgs,
+          raw: replyArgs,
+        };
+        const replyAskedInRun3 = yield* ask(replyCall, "run-3");
+        assert.equal(replyAskedInRun3.verdict === "ask" && replyAskedInRun3.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: replyAskedInRun3,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        const deferredAskInRun3 = yield* ask(replyCall, "run-3");
+        assert.equal(deferredAskInRun3.verdict === "ask" && deferredAskInRun3.ruleId, "send");
+
+        // Completing run-3 and starting run-4 must invalidate both unused approval and stale answered().
+        yield* setRun("run-3", 3, "run.updated", "completed");
+        yield* setRun("run-4", 4, "run.created", "running");
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "deny",
+        );
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: deferredAskInRun3,
+            approved: true,
+          })).verdict,
+          "deny",
+        );
+
+        // Approval in run-4 must also not survive after run-4 completes into runless waiting.
+        const replyAskedInRun4 = yield* ask(replyCall, "run-4");
+        assert.equal(replyAskedInRun4.verdict === "ask" && replyAskedInRun4.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: replyAskedInRun4,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        yield* setRun("run-4", 4, "run.updated", "completed");
+        const runlessNodeId = NodeId.make("node:runless-waiting");
+        yield* sink.write({
+          commandId: CommandId.make("cmd:q:runless-node"),
+          events: [
+            {
+              id: EventId.make("evt:q:runless-node"),
+              type: "node.updated",
+              threadId,
+              nodeId: runlessNodeId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              occurredAt: now,
+              payload: {
+                id: runlessNodeId,
+                threadId,
+                runId: null,
+                rootNodeId: runlessNodeId,
+                parentNodeId: null,
+                kind: "root_turn",
+                status: "waiting",
+                countsForRun: false,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "deny",
+        );
+
+        // A fresh ask/approval in the runless waiting turn itself still works.
+        const runlessAsked = yield* service.check({
+          threadId,
+          provider: "test",
+          call: replyCall,
+          turn: null,
+        });
+        assert.equal(runlessAsked.verdict === "ask" && runlessAsked.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: runlessAsked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "allow",
+        );
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "ignores untouched read-only traffic for budget tracking and never silently widens a live budget at capacity",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* Guard.Guard;
+        const sink = yield* EventSink.EventSinkV2;
+        const maxOneFile: GuardFile = {
+          ...file,
+          seats: {
+            "front-door": {
+              ...file.seats!["front-door"]!,
+              commands: {
+                ...file.seats!["front-door"]!.commands,
+                maxPerTurn: 1,
+              },
+            },
+          },
+        };
+        yield* save(JSON.stringify(maxOneFile));
+
+        // 1. 1,100 unrelated Read-only hooks must never evict a spent active thread.
+        assert.equal((yield* ask(command("ls"), "run-1")).verdict, "allow");
+        for (let index = 0; index < 1_100; index += 1) {
+          const decision = yield* service.check({
+            threadId: ThreadId.make(`read-only-${index}`),
+            provider: "test",
+            call: read("/home/u/work/a.ts"),
+            turn: "r",
+          });
+          assert.equal(decision.verdict, "allow");
+        }
+        const afterReads = yield* ask(command("ls"), "run-1");
+        assert.equal(
+          afterReads.verdict === "deny" && afterReads.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // 2. When 1,024 capped threads all hold live spent budgets, traffic refuses truthfully
+        //    rather than evicting a spent live budget, and completed runs are reclaimed.
+        const projectId = ProjectId.make("project-1");
+        const now = DateTime.makeUnsafe("2026-12-11T00:03:00.000Z");
+        const seedThreadAndRun = (index: number) => {
+          const id = ThreadId.make(`capped-${index}`);
+          const runId = RunId.make(`capped-run-${index}`);
+          return sink.write({
+            commandId: CommandId.make(`cmd:cap:seed:${index}`),
+            events: [
+              {
+                id: EventId.make(`evt:cap:thread:${index}`),
+                type: "thread.created",
+                threadId: id,
+                occurredAt: now,
+                payload: {
+                  id,
+                  projectId,
+                  title: `Capped ${index}`,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("claudeAgent"),
+                    model: "claude-opus-5-5",
+                  },
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  createdBy: "user",
+                  creationSource: "web",
+                  activeProviderThreadId: null,
+                  lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  lastVisitedAt: null,
+                  deletedAt: null,
+                  tags: ["front-door:cap"],
+                },
+              },
+              {
+                id: EventId.make(`evt:cap:run:${index}`),
+                type: "run.created",
+                threadId: id,
+                occurredAt: now,
+                payload: {
+                  id: runId,
+                  threadId: id,
+                  ordinal: 1,
+                  providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("claudeAgent"),
+                    model: "claude-opus-5-5",
+                  },
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:cap:${index}`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+        };
+
+        // thread-1 already holds 1 slot; fill remaining 1,023 slots with live capped threads.
+        for (let index = 0; index < 1_024; index += 1) {
+          yield* seedThreadAndRun(index);
+        }
+        for (let index = 0; index < 1_023; index += 1) {
+          const decision = yield* service.check({
+            threadId: ThreadId.make(`capped-${index}`),
+            provider: "test",
+            call: command("ls"),
+            turn: `capped-run-${index}`,
+          });
+          assert.equal(decision.verdict, "allow");
+        }
+
+        // The 1,025th live capped thread is truthfully refused instead of evicting thread-1.
+        const overflow = yield* service.check({
+          threadId: ThreadId.make("capped-1023"),
+          provider: "test",
+          call: command("ls"),
+          turn: "capped-run-1023",
+        });
+        assert.equal(overflow.verdict, "deny");
+        const stillCapped = yield* ask(command("ls"), "run-1");
+        assert.equal(
+          stillCapped.verdict === "deny" && stillCapped.ruleId,
+          "seat:front-door:max-commands",
+        );
+
+        // Completing capped-0's run frees its slot on demand so capped-1023 succeeds without widening thread-1.
+        const completedThread = ThreadId.make("capped-0");
+        yield* sink.write({
+          commandId: CommandId.make("cmd:cap:complete:0"),
+          events: [
+            {
+              id: EventId.make("evt:cap:complete:0"),
+              type: "run.updated",
+              threadId: completedThread,
+              occurredAt: now,
+              payload: {
+                id: RunId.make("capped-run-0"),
+                threadId: completedThread,
+                ordinal: 1,
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make("claudeAgent"),
+                  model: "claude-opus-5-5",
+                },
+                providerThreadId: null,
+                userMessageId: MessageId.make("msg:cap:0"),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+        const afterReclaim = yield* service.check({
+          threadId: ThreadId.make("capped-1023"),
+          provider: "test",
+          call: command("ls"),
+          turn: "capped-run-1023",
+        });
+        assert.equal(afterReclaim.verdict, "allow");
+        const thread1StillCapped = yield* ask(command("ls"), "run-1");
+        assert.equal(
+          thread1StillCapped.verdict === "deny" && thread1StillCapped.ruleId,
+          "seat:front-door:max-commands",
+        );
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
+  );
+
+  it.effect(
+    "clears stale grants and cached lastGood on config deletion while harmless reload preserves single counting",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const service = yield* Guard.Guard;
+        const guardFilePath = yield* inState("guard.json");
+        const replyArgs = { body: "secret" };
+        const replyCall: GuardCall = {
+          ...mcp("mail", "reply"),
+          mcpArguments: replyArgs,
+          raw: replyArgs,
+        };
+
+        // 1. Delete config -> broken replacement must NOT revive lastGood or stale grants.
+        yield* save(JSON.stringify(file));
+        const asked = yield* ask(replyCall, "run-1");
+        assert.equal(asked.verdict === "ask" && asked.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: asked,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+
+        yield* fileSystem.remove(guardFilePath);
+        assert.isFalse(yield* service.active);
+
+        yield* save("{");
+        const brokenDecision = yield* ask(read("/home/u/work/a.ts"), "run-1");
+        assert.equal(brokenDecision.verdict === "ask" && brokenDecision.ruleId, "guard-file");
+        const brokenMcp = yield* service.checkMcp({
+          threadId,
+          server: "mail",
+          tool: "reply",
+          args: replyArgs,
+        });
+        assert.equal(brokenMcp.verdict === "deny" && brokenMcp.ruleId, "guard-file");
+
+        // 2. Delete config -> recreate identical config (even with same mtime) must NOT revive stale grants.
+        yield* save(JSON.stringify(file));
+        yield* fileSystem.utimes(guardFilePath, 2_000, 2_000);
+        const asked2 = yield* ask(replyCall, "run-2");
+        assert.equal(asked2.verdict === "ask" && asked2.ruleId, "send");
+        assert.equal(
+          (yield* service.answered({
+            threadId,
+            provider: "test",
+            call: replyCall,
+            decision: asked2,
+            approved: true,
+          })).verdict,
+          "allow",
+        );
+        yield* fileSystem.remove(guardFilePath);
+        assert.equal((yield* ask(command("ls"), "run-2")).verdict, "allow");
+        yield* save(JSON.stringify(file));
+        yield* fileSystem.utimes(guardFilePath, 2_000, 2_000);
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "mail",
+            tool: "reply",
+            args: replyArgs,
+          })).verdict,
+          "deny",
+        );
+
+        // 3. Harmless reload without deletion preserves single counting for in-flight watchdog_run credit.
+        const pairArgs = { command: "ls; ls" };
+        assert.equal(
+          (yield* ask(
+            { ...mcp("t3-code", "watchdog_run"), mcpArguments: pairArgs, raw: pairArgs },
+            "run-3",
+          )).verdict,
+          "allow",
+        );
+        yield* save(`${JSON.stringify(file)} `);
+        assert.equal(
+          (yield* service.checkMcp({
+            threadId,
+            server: "t3-code",
+            tool: "watchdog_run",
+            args: pairArgs,
+          })).verdict,
+          "allow",
+        );
+        assert.equal((yield* ask(command("ls"), "run-3")).verdict, "allow");
+        const fourth = yield* ask(command("ls"), "run-3");
+        assert.equal(fourth.verdict === "deny" && fourth.ruleId, "seat:front-door:max-commands");
+      }).pipe(Effect.provide(layerGuard(["front-door:thread-1"]))),
   );
 });

@@ -1,7 +1,11 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Avoid retaining raw MCP arguments in synchronous admission checks.
+import * as NodeCrypto from "node:crypto";
+
 import { GuardFile, type ThreadId } from "@t3tools/contracts";
 import {
   guardArgumentPaths,
   guardCommandPrograms,
+  guardCommandWrites,
   guardMcpCall,
   type GuardCall,
   type GuardDecision,
@@ -39,6 +43,49 @@ const UNREADABLE_INSTRUCTIONS =
   "The house rules file could not be read. Ask the owner before any send, spend, deploy or delete.";
 /** How long an approved MCP call may reach an MCP server T3 serves. */
 const APPROVAL_LIFETIME_MS = 10 * 60_000;
+const T3_MCP_SERVER = "t3-code";
+const T3_DIRECT_MCP_SERVER = "t3-code-direct";
+const WATCHDOG_RUN_TOOL = "watchdog_run";
+const MAX_APPROVAL_KEYS = 256;
+const MAX_MCP_COUNTED_KEYS = 128;
+const MAX_ENTRIES_PER_KEY = 64;
+const MAX_TURN_THREADS = 1024;
+const LIVE_RUN_STATUSES = ["preparing", "starting", "running", "waiting"] as const;
+const RUN_TURN_PREFIX = "run:";
+const HOOK_TURN_PREFIX = "hook:";
+const RUNLESS_TURN = "runless";
+
+const runTurnKey = (runId: string) => `${RUN_TURN_PREFIX}${runId}`;
+const hookTurnKey = (turn: string | null) =>
+  turn === null ? RUNLESS_TURN : `${HOOK_TURN_PREFIX}${turn}`;
+const isRunTurnKey = (turn: string) => turn.startsWith(RUN_TURN_PREFIX);
+
+/** T3's direct server alias reaches T3's internal MCP server under `t3-code`. */
+const canonicalMcpServer = (server: string | undefined): string | undefined =>
+  server === T3_DIRECT_MCP_SERVER ? T3_MCP_SERVER : server;
+
+const resolveMcpTarget = (input: Parameters<typeof guardMcpCall>[0]) => {
+  const target = guardMcpCall(input);
+  const mcpServer = canonicalMcpServer(target.mcpServer);
+  return {
+    ...target,
+    ...(mcpServer === undefined ? {} : { mcpServer }),
+  };
+};
+
+const isT3WatchdogRun = (call: Pick<GuardCall, "mcpServer" | "mcpTool">) =>
+  canonicalMcpServer(call.mcpServer) === T3_MCP_SERVER && call.mcpTool === WATCHDOG_RUN_TOOL;
+
+const hasExecutableCommand = (command: string | undefined): boolean =>
+  command !== undefined && command.trim() !== "";
+
+const trimMap = <K, V>(map: Map<K, V>, max: number) => {
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+};
 
 const decodeGuardFile = Schema.decodeUnknownEffect(Schema.fromJsonString(GuardFile), {
   // A mistyped field would otherwise leave a rule that quietly does less than it says.
@@ -76,17 +123,25 @@ const canonicalJson = (value: unknown): string =>
           Object.entries(nested).toSorted(([left], [right]) => (left < right ? -1 : 1)),
         )
       : nested,
-  );
+  ) ?? "";
 
-/** Providers show a server's name with its punctuation replaced. */
-const approvalKey = (threadId: ThreadId, call: GuardCall, decision: GuardDecision) =>
-  [
+const argsDigest = (value: unknown): string =>
+  NodeCrypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
+
+const mcpCallKey = (threadId: ThreadId, call: GuardCall) => {
+  const server = canonicalMcpServer(call.mcpServer);
+  return [
     threadId,
-    call.mcpServer?.replaceAll(/[^A-Za-z0-9]/gu, "_"),
+    server === undefined ? "" : `s:${server}`,
     call.mcpTool,
-    canonicalJson(call.mcpArguments ?? call.raw),
-    decision.verdict === "allow" ? undefined : decision.ruleId,
+    argsDigest(call.mcpArguments ?? call.raw),
   ].join("\u0000");
+};
+
+const approvalKey = (threadId: ThreadId, call: GuardCall, decision: GuardDecision) =>
+  [mcpCallKey(threadId, call), decision.verdict === "allow" ? undefined : decision.ruleId].join(
+    "\u0000",
+  );
 
 export class Guard extends Context.Service<
   Guard,
@@ -121,9 +176,30 @@ const make = Effect.gen(function* () {
 
   let cached: { readonly version: string; readonly loaded: Loaded } | undefined;
   let lastGood: CompiledGuard | undefined;
-  const turns = new Map<ThreadId, { readonly turn: string | null; commands: number }>();
-  /** When each approval a person gave runs out, by the call it is for. */
-  const approvals = new Map<string, ReadonlyArray<number>>();
+  const turns = new Map<
+    ThreadId,
+    {
+      readonly turn: string;
+      commands: number;
+      /** Command counts already charged in `check`/`answered` for matching `checkMcp` calls. */
+      readonly mcpCounted: Map<
+        string,
+        ReadonlyArray<{ readonly end: number; readonly commands: number }>
+      >;
+    }
+  >();
+  /** When each approval a person gave runs out, scoped to the turn that approved it. */
+  const approvals = new Map<
+    string,
+    ReadonlyArray<{ readonly end: number; readonly turn: string }>
+  >();
+  /** Authoritative turn of each `ask` returned by `check`, so stale approvals cannot transfer. */
+  const askTurns = new WeakMap<
+    GuardDecision,
+    { readonly threadId: ThreadId; readonly turn: string }
+  >();
+  /** Latest non-run (synthetic/runless) turn that asked on a thread, bounded fail-closed. */
+  const askedTurns = new Map<ThreadId, string>();
   const missingInstructions = new Set<string>();
   const logPermit = yield* Semaphore.make(1);
 
@@ -135,8 +211,17 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const clearOnDelete = () => {
+    cached = undefined;
+    lastGood = undefined;
+    approvals.clear();
+    askedTurns.clear();
+    turns.clear();
+  };
+
   const broken = Effect.fnUntraced(function* (version: string, error: string) {
     if (cached?.version === version) return cached.loaded;
+    approvals.clear();
     yield* Effect.logError(
       lastGood === undefined
         ? "The guard file is broken, so every tool call asks."
@@ -164,14 +249,22 @@ const make = Effect.gen(function* () {
         return loaded;
       }),
       Effect.catch((error) =>
-        broken(version, errorText(error._tag === "GuardFileError" ? error.cause : error)),
+        error._tag === "PlatformError" && error.reason._tag === "NotFound"
+          ? Effect.sync(() => {
+              clearOnDelete();
+              return NONE;
+            })
+          : broken(version, errorText(error._tag === "GuardFileError" ? error.cause : error)),
       ),
     );
   }).pipe(
     Effect.catchTags({
       PlatformError: (error) =>
         error.reason._tag === "NotFound"
-          ? Effect.succeed(NONE)
+          ? Effect.sync(() => {
+              clearOnDelete();
+              return NONE;
+            })
           : broken(`unreadable:${error.reason._tag}`, error.reason._tag),
     }),
   );
@@ -182,6 +275,241 @@ const make = Effect.gen(function* () {
       : projections
           .findThread(threadId)
           .pipe(Effect.map((thread) => guardSeatForTags(guard, thread?.tags ?? [])));
+
+  /** Where a thread works, which its call to an MCP server does not say. */
+  const folderOf = Effect.fnUntraced(
+    function* (threadId: ThreadId) {
+      const thread = yield* projections.findThread(threadId);
+      if (thread === null) return undefined;
+      if (thread.worktreePath !== null) return thread.worktreePath;
+      const project = yield* projects.get(thread.projectId);
+      return Option.getOrUndefined(project)?.workspaceRoot;
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("The guard could not find a thread's folder.", { cause }).pipe(
+        Effect.as(undefined),
+      ),
+    ),
+  );
+
+  /** Narrow indexed lookup for a thread's authoritative in-progress run (never scans history). */
+  const liveRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const records = yield* projections
+      .getThreadRecords(threadId, ["runs"], { runStatuses: LIVE_RUN_STATUSES })
+      .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.undefined }));
+    if (records === undefined || records.runs.length === 0) return undefined;
+    let latest = records.runs[0]!;
+    for (let index = 1; index < records.runs.length; index += 1) {
+      const candidate = records.runs[index]!;
+      if (
+        candidate.ordinal > latest.ordinal ||
+        (candidate.ordinal === latest.ordinal && candidate.id > latest.id)
+      ) {
+        latest = candidate;
+      }
+    }
+    return String(latest.id);
+  });
+
+  const hasApprovalForThread = (threadId: ThreadId): boolean => {
+    const prefix = `${threadId}\u0000`;
+    for (const key of approvals.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+
+  const purgeStaleApprovals = (threadId: ThreadId, activeTurn: string) => {
+    const prefix = `${threadId}\u0000`;
+    for (const [key, entries] of approvals) {
+      if (!key.startsWith(prefix)) continue;
+      const matching = entries.filter((entry) => entry.turn === activeTurn);
+      if (matching.length === 0) approvals.delete(key);
+      else if (matching.length !== entries.length) approvals.set(key, matching);
+    }
+  };
+
+  const syncThreadTurn = (threadId: ThreadId, activeTurn: string) => {
+    const existing = turns.get(threadId);
+    if (existing !== undefined && existing.turn !== activeTurn) {
+      turns.delete(threadId);
+    }
+    const askedTurn = askedTurns.get(threadId);
+    if (askedTurn !== undefined && askedTurn !== activeTurn) {
+      askedTurns.delete(threadId);
+    }
+    if (approvals.size > 0) {
+      purgeStaleApprovals(threadId, activeTurn);
+    }
+  };
+
+  const resolveHookTurn = (
+    threadId: ThreadId,
+    hookTurn: string | null,
+    liveRun: string | undefined,
+  ): string => {
+    if (liveRun !== undefined) return runTurnKey(liveRun);
+    if (hookTurn !== null && turns.get(threadId)?.turn === runTurnKey(hookTurn)) {
+      return runTurnKey(hookTurn);
+    }
+    return hookTurnKey(hookTurn);
+  };
+
+  const resolveServiceTurn = (threadId: ThreadId, liveRun: string | undefined): string => {
+    if (liveRun !== undefined) return runTurnKey(liveRun);
+    const existingTurn = turns.get(threadId)?.turn;
+    if (existingTurn !== undefined && !isRunTurnKey(existingTurn)) return existingTurn;
+    const existingAsked = askedTurns.get(threadId);
+    if (existingAsked !== undefined && !isRunTurnKey(existingAsked)) return existingAsked;
+    return RUNLESS_TURN;
+  };
+
+  const recordAskedTurn = (threadId: ThreadId, decision: GuardDecision, activeTurn: string) => {
+    askTurns.set(decision, { threadId, turn: activeTurn });
+    if (!isRunTurnKey(activeTurn)) {
+      askedTurns.delete(threadId);
+      askedTurns.set(threadId, activeTurn);
+      trimMap(askedTurns, MAX_APPROVAL_KEYS);
+    }
+  };
+
+  const budgetCapacityRefusal = (seat: string | undefined): GuardDecision => ({
+    verdict: "deny",
+    ruleId: "guard-budget",
+    reason:
+      "The guard is already tracking the maximum number of active command budgets, so this command could not be counted safely.",
+    ...(seat === undefined ? {} : { seat }),
+  });
+
+  /** Reclaim completed ProjectionStore runs before refusing a new capped thread at table capacity. */
+  const reclaimCompletedTurns = Effect.gen(function* () {
+    const runBacked: Array<readonly [ThreadId, string]> = [];
+    for (const [otherThreadId, state] of turns) {
+      if (isRunTurnKey(state.turn)) {
+        runBacked.push([otherThreadId, state.turn]);
+      }
+    }
+    if (runBacked.length === 0) return;
+    const liveShells = yield* projections.getShellSnapshot({ activityCandidatesOnly: true }).pipe(
+      Effect.map(
+        (snapshot) =>
+          new Map(
+            [...snapshot.threads, ...snapshot.archivedThreads].map((shell) => [shell.id, shell]),
+          ),
+      ),
+      Effect.catchCause(() => Effect.undefined),
+    );
+    if (liveShells !== undefined) {
+      const uncertainToCheck: Array<readonly [ThreadId, string]> = [];
+      for (const [otherThreadId, trackedTurn] of runBacked) {
+        const shell = liveShells.get(otherThreadId);
+        if (shell === undefined) {
+          turns.delete(otherThreadId);
+          continue;
+        }
+        if (shell.activeRunId !== null) {
+          if (runTurnKey(String(shell.activeRunId)) !== trackedTurn) {
+            turns.delete(otherThreadId);
+          }
+          continue;
+        }
+        uncertainToCheck.push([otherThreadId, trackedTurn]);
+      }
+      if (turns.size < MAX_TURN_THREADS) return;
+      for (const [otherThreadId, trackedTurn] of uncertainToCheck) {
+        const liveRun = yield* liveRunOf(otherThreadId).pipe(
+          Effect.catchCause(() => Effect.succeed("uncertain" as const)),
+        );
+        if (
+          liveRun !== "uncertain" &&
+          (liveRun === undefined || runTurnKey(liveRun) !== trackedTurn)
+        ) {
+          turns.delete(otherThreadId);
+          if (turns.size < MAX_TURN_THREADS) return;
+        }
+      }
+      return;
+    }
+    for (const [otherThreadId, trackedTurn] of runBacked) {
+      const liveRun = yield* liveRunOf(otherThreadId).pipe(
+        Effect.catchCause(() => Effect.succeed("uncertain" as const)),
+      );
+      if (
+        liveRun !== "uncertain" &&
+        (liveRun === undefined || runTurnKey(liveRun) !== trackedTurn)
+      ) {
+        turns.delete(otherThreadId);
+        if (turns.size < MAX_TURN_THREADS) return;
+      }
+    }
+  });
+
+  const resolveWatchdogCwd = (ownCwd: unknown, baseCwd: string | undefined): string | undefined => {
+    const safeBase = baseCwd !== undefined && path.isAbsolute(baseCwd) ? baseCwd : undefined;
+    if (ownCwd === undefined || ownCwd === "") return safeBase;
+    if (typeof ownCwd !== "string") return undefined;
+    if (path.isAbsolute(ownCwd)) return path.normalize(ownCwd);
+    return safeBase === undefined ? undefined : path.resolve(safeBase, ownCwd);
+  };
+
+  const resolveFromBase = (entry: string, baseCwd: string | undefined): string => {
+    if (entry === "~" || entry.startsWith("~/") || path.isAbsolute(entry)) return entry;
+    return baseCwd !== undefined && path.isAbsolute(baseCwd)
+      ? `${baseCwd}${path.sep}${entry}`
+      : entry;
+  };
+
+  const normalizeCall = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    call: GuardCall,
+  ): Effect.fn.Return<GuardCall> {
+    if (call.mcpTool === undefined) return call;
+    const target = resolveMcpTarget({
+      server: call.mcpServer,
+      tool: call.mcpTool,
+      args: call.mcpArguments ?? call.raw,
+    });
+    const unresolved = call.unresolved || target.unresolved ? { unresolved: true as const } : {};
+    if (isT3WatchdogRun(target)) {
+      const args = target.mcpArguments;
+      const command =
+        Predicate.hasProperty(args, "command") && typeof args.command === "string"
+          ? args.command
+          : "";
+      const baseCwd = yield* folderOf(threadId);
+      const ownCwd = Predicate.hasProperty(args, "cwd") ? args.cwd : undefined;
+      const watchdogCwd = resolveWatchdogCwd(ownCwd, baseCwd);
+      const paths = [...new Set([...(call.paths ?? []), ...guardArgumentPaths(args)])].map(
+        (entry) => resolveFromBase(entry, baseCwd),
+      );
+      const writePaths = [...new Set([...(call.writePaths ?? []), ...guardCommandWrites(command)])];
+      return {
+        ...call,
+        ...target,
+        ...unresolved,
+        kind: "command",
+        command,
+        cwd: watchdogCwd,
+        paths,
+        writePaths,
+        raw: target.mcpArguments,
+      };
+    }
+    if (
+      target.mcpTool !== call.mcpTool ||
+      target.mcpServer !== call.mcpServer ||
+      (target.unresolved && !call.unresolved)
+    ) {
+      return {
+        ...call,
+        ...target,
+        ...unresolved,
+        paths: [...new Set([...(call.paths ?? []), ...guardArgumentPaths(target.mcpArguments)])],
+        raw: target.mcpArguments,
+      };
+    }
+    return call;
+  });
 
   const log = Effect.fn("Guard.log")(
     function* (entry: Record<string, unknown>) {
@@ -225,62 +553,200 @@ const make = Effect.gen(function* () {
       { concurrency: 16 },
     ).pipe(Effect.map((found) => new Map(found)));
 
-  const countCommand = (threadId: ThreadId, call: GuardCall) => {
-    const count = turns.get(threadId);
-    if (count === undefined || call.kind !== "command") return;
-    count.commands += guardCommandCount(call.command ?? "");
-  };
+  const tryCountCommand = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    call: GuardCall,
+    turn: string,
+    hasCommandCap: boolean,
+  ) {
+    if (!hasCommandCap || call.kind !== "command" || !hasExecutableCommand(call.command)) {
+      return { counted: true as const, added: 0 };
+    }
+    let count = turns.get(threadId);
+    if (count === undefined) {
+      if (turns.size >= MAX_TURN_THREADS) {
+        yield* reclaimCompletedTurns;
+      }
+      if (turns.size >= MAX_TURN_THREADS) {
+        return { counted: false as const, added: 0 };
+      }
+      count = { turn, commands: 0, mcpCounted: new Map() };
+      turns.set(threadId, count);
+    }
+    const added = guardCommandCount(call.command ?? "");
+    count.commands += added;
+    return { counted: true as const, added };
+  });
 
-  const decide = Effect.fnUntraced(
-    function* (threadId: ThreadId, call: GuardCall, turn?: string | null) {
+  const recordMcpCounted = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    call: GuardCall,
+    commands: number,
+  ) {
+    if (call.mcpTool === undefined) return;
+    const state = turns.get(threadId);
+    if (state === undefined) return;
+    const key = mcpCallKey(threadId, call);
+    const now = yield* Clock.currentTimeMillis;
+    for (const [other, entries] of state.mcpCounted) {
+      const active = entries.filter(({ end }) => end > now);
+      if (active.length === 0) state.mcpCounted.delete(other);
+      else if (active.length !== entries.length) state.mcpCounted.set(other, active);
+    }
+    const existing = state.mcpCounted.get(key) ?? [];
+    state.mcpCounted.delete(key);
+    state.mcpCounted.set(key, [
+      ...existing.slice(-(MAX_ENTRIES_PER_KEY - 1)),
+      { end: now + APPROVAL_LIFETIME_MS, commands },
+    ]);
+    trimMap(state.mcpCounted, MAX_MCP_COUNTED_KEYS);
+  });
+
+  const peekMcpCounted = Effect.fnUntraced(function* (threadId: ThreadId, call: GuardCall) {
+    if (call.mcpTool === undefined) return undefined;
+    const state = turns.get(threadId);
+    if (state === undefined) return undefined;
+    const key = mcpCallKey(threadId, call);
+    const now = yield* Clock.currentTimeMillis;
+    const active = (state.mcpCounted.get(key) ?? []).filter(({ end }) => end > now);
+    if (active.length === 0) state.mcpCounted.delete(key);
+    else state.mcpCounted.set(key, active);
+    return active[0];
+  });
+
+  const takeMcpCounted = Effect.fnUntraced(function* (threadId: ThreadId, call: GuardCall) {
+    if (call.mcpTool === undefined) return false;
+    const state = turns.get(threadId);
+    if (state === undefined) return false;
+    const key = mcpCallKey(threadId, call);
+    const now = yield* Clock.currentTimeMillis;
+    const [first, ...rest] = (state.mcpCounted.get(key) ?? []).filter(({ end }) => end > now);
+    if (rest.length === 0) state.mcpCounted.delete(key);
+    else state.mcpCounted.set(key, rest);
+    return first !== undefined;
+  });
+
+  const decideState = Effect.fnUntraced(
+    function* (
+      threadId: ThreadId,
+      call: GuardCall,
+      options: {
+        readonly hookTurn?: string | null;
+        readonly activeTurn?: string;
+        readonly useMcpCredit?: boolean;
+      } = {},
+    ) {
       const loaded = yield* load;
-      if (loaded._tag === "None") return { verdict: "allow" } satisfies GuardDecision;
+      if (loaded._tag === "None") {
+        return {
+          decision: { verdict: "allow" } satisfies GuardDecision,
+          guarded: false,
+          seat: undefined as string | undefined,
+          hasCommandCap: false,
+          activeTurn: options.activeTurn,
+        };
+      }
       if (loaded._tag === "Broken") {
         return {
-          verdict: "ask",
-          ruleId: "guard-file",
-          reason: `guard file is broken: ${loaded.error}`,
-        } satisfies GuardDecision;
+          decision: {
+            verdict: "ask",
+            ruleId: "guard-file",
+            reason: `guard file is broken: ${loaded.error}`,
+          } satisfies GuardDecision,
+          guarded: true,
+          seat: undefined as string | undefined,
+          hasCommandCap: false,
+          activeTurn: options.activeTurn,
+        };
       }
       const seat = yield* seatOf(loaded.guard, threadId);
-      let count = turns.get(threadId);
-      // Calls between turns, such as a background agent's, count as a turn of their own.
-      if (turn !== undefined && (count === undefined || count.turn !== turn)) {
-        count = { turn, commands: 0 };
-        turns.set(threadId, count);
+      const seatConfig =
+        seat === undefined ? undefined : loaded.guard.seats.find(({ name }) => name === seat);
+      const hasCommandCap = seatConfig?.commands?.maxPerTurn !== undefined;
+      let activeTurn = options.activeTurn;
+      if (activeTurn !== undefined) {
+        syncThreadTurn(threadId, activeTurn);
+      } else if (
+        options.hookTurn !== undefined &&
+        (call.kind === "command" ||
+          turns.has(threadId) ||
+          askedTurns.has(threadId) ||
+          hasApprovalForThread(threadId))
+      ) {
+        const liveRun = yield* liveRunOf(threadId);
+        activeTurn = resolveHookTurn(threadId, options.hookTurn, liveRun);
+        syncThreadTurn(threadId, activeTurn);
       }
+      const count = turns.get(threadId);
+      const credited = options.useMcpCredit ? yield* peekMcpCounted(threadId, call) : undefined;
+      const commandsUsed =
+        credited === undefined
+          ? (count?.commands ?? 0)
+          : Math.max(0, (count?.commands ?? 0) - credited.commands);
       const realPaths = yield* realPathsOf(call);
       const decision = evaluateGuard({
         guard: loaded.guard,
         call,
         seat,
-        commandsUsed: count?.commands ?? 0,
+        commandsUsed,
         places: { home, realPaths },
       });
-      if (turn !== undefined && decision.verdict === "allow") countCommand(threadId, call);
-      return decision;
+      if (
+        decision.verdict === "ask" &&
+        activeTurn === undefined &&
+        options.hookTurn !== undefined
+      ) {
+        const liveRun = yield* liveRunOf(threadId);
+        activeTurn = resolveHookTurn(threadId, options.hookTurn, liveRun);
+        syncThreadTurn(threadId, activeTurn);
+      }
+      return { decision, guarded: true, seat, hasCommandCap, activeTurn };
     },
     Effect.catchCause((cause) =>
       Effect.logError("The guard could not decide a tool call, so it asks.", { cause }).pipe(
-        Effect.as<GuardDecision>({
-          verdict: "ask",
-          ruleId: "guard-error",
-          reason: "The guard could not decide this call.",
+        Effect.as({
+          decision: {
+            verdict: "ask",
+            ruleId: "guard-error",
+            reason: "The guard could not decide this call.",
+          } satisfies GuardDecision,
+          guarded: true,
+          seat: undefined as string | undefined,
+          hasCommandCap: false,
+          activeTurn: undefined as string | undefined,
         }),
       ),
     ),
   );
 
   const check: Guard["Service"]["check"] = Effect.fnUntraced(function* (input) {
-    const decision = yield* decide(input.threadId, input.call, input.turn);
-    yield* logCall(input.threadId, input.provider, input.call, decision, decision.verdict);
+    const call = yield* normalizeCall(input.threadId, input.call);
+    const { decision, guarded, seat, hasCommandCap, activeTurn } = yield* decideState(
+      input.threadId,
+      call,
+      { hookTurn: input.turn },
+    );
+    if (guarded && decision.verdict === "ask" && activeTurn !== undefined) {
+      recordAskedTurn(input.threadId, decision, activeTurn);
+    }
+    if (guarded && decision.verdict === "allow" && activeTurn !== undefined) {
+      const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
+      if (!counted.counted) {
+        const refused = budgetCapacityRefusal(seat);
+        yield* logCall(input.threadId, input.provider, call, refused, "deny");
+        return refused;
+      }
+      if (counted.added > 0) yield* recordMcpCounted(input.threadId, call, counted.added);
+    }
+    yield* logCall(input.threadId, input.provider, call, decision, decision.verdict);
     return decision;
   });
 
   const answered: Guard["Service"]["answered"] = Effect.fn("Guard.answered")(function* (input) {
-    const { threadId, provider, call, decision, approved } = input;
+    const { threadId, provider, decision, approved } = input;
+    const call = yield* normalizeCall(threadId, input.call);
+    if (decision.verdict !== "ask") return decision;
     yield* logCall(threadId, provider, call, decision, approved ? "approved" : "declined");
-    if (decision.verdict === "allow") return decision;
     if (!approved) {
       return {
         ...decision,
@@ -288,73 +754,182 @@ const make = Effect.gen(function* () {
         reason: `${decision.reason} The person declined it.`,
       };
     }
-    const now = yield* decide(threadId, call);
+    const loaded = yield* load;
+    if (loaded._tag === "None") {
+      return { verdict: "allow" };
+    }
+    const liveRunResult = yield* liveRunOf(threadId).pipe(
+      Effect.map((liveRun) => ({ _tag: "Ok" as const, liveRun })),
+      Effect.catchCause((cause) =>
+        Effect.logError("The guard could not verify the active turn for an approval.", {
+          cause,
+        }).pipe(Effect.as({ _tag: "Error" as const })),
+      ),
+    );
+    if (liveRunResult._tag === "Error") {
+      const refused = {
+        verdict: "deny",
+        ruleId: "guard-error",
+        reason: "The guard could not verify the active turn for this approval.",
+      } satisfies GuardDecision;
+      yield* logCall(threadId, provider, call, refused, "deny");
+      return refused;
+    }
+    const activeTurn = resolveServiceTurn(threadId, liveRunResult.liveRun);
+    const askMeta = askTurns.get(decision);
+    if (askMeta !== undefined && (askMeta.threadId !== threadId || askMeta.turn !== activeTurn)) {
+      syncThreadTurn(threadId, activeTurn);
+      const stale = {
+        ...decision,
+        verdict: "deny",
+        reason: `${decision.reason} The turn that asked for approval is no longer active.`,
+      } satisfies GuardDecision;
+      yield* logCall(threadId, provider, call, stale, "deny");
+      return stale;
+    }
+    const {
+      decision: now,
+      guarded,
+      seat,
+      hasCommandCap,
+    } = yield* decideState(threadId, call, { activeTurn });
     if (now.verdict === "deny") {
       yield* logCall(threadId, provider, call, now, "deny");
       return now;
     }
-    countCommand(threadId, call);
-    if (call.mcpTool !== undefined) {
-      const key = approvalKey(threadId, call, decision);
-      const time = yield* Clock.currentTimeMillis;
-      for (const [other, ends] of approvals) {
-        if (ends.every((end) => end <= time)) approvals.delete(other);
+    if (guarded) {
+      const counted = yield* tryCountCommand(threadId, call, activeTurn, hasCommandCap);
+      if (!counted.counted) {
+        const refused = budgetCapacityRefusal(seat);
+        yield* logCall(threadId, provider, call, refused, "deny");
+        return refused;
       }
-      approvals.set(key, [...(approvals.get(key) ?? []), time + APPROVAL_LIFETIME_MS]);
+      if (counted.added > 0) yield* recordMcpCounted(threadId, call, counted.added);
+      if (call.mcpTool !== undefined) {
+        const key = approvalKey(threadId, call, decision);
+        const time = yield* Clock.currentTimeMillis;
+        for (const [other, entries] of approvals) {
+          const active = entries.filter(({ end }) => end > time);
+          if (active.length === 0) approvals.delete(other);
+          else if (active.length !== entries.length) approvals.set(other, active);
+        }
+        const existing = approvals.get(key) ?? [];
+        approvals.delete(key);
+        approvals.set(key, [
+          ...existing.slice(-(MAX_ENTRIES_PER_KEY - 1)),
+          { end: time + APPROVAL_LIFETIME_MS, turn: activeTurn },
+        ]);
+        trimMap(approvals, MAX_APPROVAL_KEYS);
+      }
     }
     return { verdict: "allow" };
   });
 
-  /** Where a thread works, which its call to an MCP server does not say. */
-  const folderOf = Effect.fnUntraced(
-    function* (threadId: ThreadId) {
-      const thread = yield* projections.findThread(threadId);
-      if (thread === null) return undefined;
-      if (thread.worktreePath !== null) return thread.worktreePath;
-      const project = yield* projects.get(thread.projectId);
-      return Option.getOrUndefined(project)?.workspaceRoot;
-    },
-    Effect.catchCause((cause) =>
-      Effect.logWarning("The guard could not find a thread's folder.", { cause }).pipe(
-        Effect.as(undefined),
-      ),
-    ),
-  );
-
-  /** An approval is good for one call. */
-  const takeApproval = (key: string) =>
+  /** An approval is good for one call within the turn that approved it. */
+  const takeApproval = (key: string, activeTurn: string | undefined) =>
     Effect.map(Clock.currentTimeMillis, (now) => {
-      const [approval, ...rest] = (approvals.get(key) ?? []).filter((end) => end > now);
+      if (activeTurn === undefined) return false;
+      const entries = (approvals.get(key) ?? []).filter(({ end }) => end > now);
+      const index = entries.findIndex(({ turn }) => turn === activeTurn);
+      if (index === -1) {
+        if (entries.length === 0) approvals.delete(key);
+        else approvals.set(key, entries);
+        return false;
+      }
+      const rest = [...entries.slice(0, index), ...entries.slice(index + 1)];
       if (rest.length === 0) approvals.delete(key);
       else approvals.set(key, rest);
-      return approval !== undefined;
+      return true;
     });
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
-    const target = guardMcpCall(input);
-    const paths = guardArgumentPaths(target.mcpArguments);
-    const cwd = paths.length === 0 ? undefined : yield* folderOf(input.threadId);
-    const own = Predicate.hasProperty(target.mcpArguments, "cwd") ? target.mcpArguments.cwd : "";
-    // Both readings are tested: the tool may not know the folder the call names.
-    const ownFolder =
-      typeof own === "string" && own !== ""
-        ? path.resolve(cwd ?? "/", expandHomePath(own, home))
-        : undefined;
-    const call: GuardCall = {
-      kind: "mcp",
-      tool: target.mcpTool ?? input.tool,
-      ...target,
-      cwd,
-      paths:
-        ownFolder === undefined
-          ? paths
-          : [...paths, ...paths.map((each) => path.resolve(ownFolder, each))],
-      raw: target.mcpArguments,
-    };
-    const decision = yield* decide(input.threadId, call);
-    if (decision.verdict === "allow") return decision;
+    const target = resolveMcpTarget(input);
+    let call: GuardCall;
+    if (isT3WatchdogRun(target)) {
+      call = yield* normalizeCall(input.threadId, {
+        kind: "mcp",
+        tool: target.mcpTool ?? input.tool,
+        ...target,
+        raw: target.mcpArguments,
+      });
+    } else {
+      const paths = guardArgumentPaths(target.mcpArguments);
+      const cwd = paths.length === 0 ? undefined : yield* folderOf(input.threadId);
+      const own = Predicate.hasProperty(target.mcpArguments, "cwd") ? target.mcpArguments.cwd : "";
+      // Both readings are tested: the tool may not know the folder the call names.
+      const expandedOwn = typeof own === "string" && own !== "" ? expandHomePath(own, home) : "";
+      const ownFolder =
+        expandedOwn === ""
+          ? undefined
+          : path.isAbsolute(expandedOwn)
+            ? path.normalize(expandedOwn)
+            : cwd !== undefined && path.isAbsolute(cwd)
+              ? path.resolve(cwd, expandedOwn)
+              : undefined;
+      call = {
+        kind: "mcp",
+        tool: target.mcpTool ?? input.tool,
+        ...target,
+        cwd,
+        paths:
+          ownFolder === undefined
+            ? paths
+            : [...paths, ...paths.map((each) => path.resolve(ownFolder, each))],
+        raw: target.mcpArguments,
+      };
+    }
+    const loaded = yield* load;
+    if (loaded._tag === "None") {
+      return { verdict: "allow" };
+    }
+    const liveRunResult = yield* liveRunOf(input.threadId).pipe(
+      Effect.map((liveRun) => ({ _tag: "Ok" as const, liveRun })),
+      Effect.catchCause((cause) =>
+        Effect.logError("The guard could not verify the active turn for an MCP call.", {
+          cause,
+        }).pipe(Effect.as({ _tag: "Error" as const })),
+      ),
+    );
+    if (liveRunResult._tag === "Error") {
+      const refused = {
+        verdict: "deny",
+        ruleId: "guard-error",
+        reason: "The guard could not verify the active turn for this call.",
+      } satisfies GuardDecision;
+      yield* logCall(input.threadId, "mcp", call, refused, "deny");
+      return refused;
+    }
+    const activeTurn = resolveServiceTurn(input.threadId, liveRunResult.liveRun);
+    const { decision, guarded, seat, hasCommandCap } = yield* decideState(input.threadId, call, {
+      activeTurn,
+      useMcpCredit: true,
+    });
+    if (decision.verdict === "allow") {
+      if (guarded && !(yield* takeMcpCounted(input.threadId, call))) {
+        const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
+        if (!counted.counted) {
+          const refused = budgetCapacityRefusal(seat);
+          yield* logCall(input.threadId, "mcp", call, refused, "deny");
+          return refused;
+        }
+      }
+      return decision;
+    }
     const key = approvalKey(input.threadId, call, decision);
-    if (decision.verdict === "ask" && (yield* takeApproval(key))) return { verdict: "allow" };
+    if (decision.verdict === "ask" && (yield* takeApproval(key, activeTurn))) {
+      if (guarded && !(yield* takeMcpCounted(input.threadId, call))) {
+        const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
+        if (!counted.counted) {
+          const refused = budgetCapacityRefusal(seat);
+          yield* logCall(input.threadId, "mcp", call, refused, "deny");
+          return refused;
+        }
+      }
+      return { verdict: "allow" };
+    }
+    if (guarded) {
+      yield* takeMcpCounted(input.threadId, call);
+    }
     const refused = {
       ...decision,
       verdict: "deny",
