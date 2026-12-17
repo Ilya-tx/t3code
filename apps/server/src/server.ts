@@ -791,6 +791,9 @@ const layerServerRestart = Layer.effect(
 );
 
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
+  // Built after layerOrchestrationApplication so TaskControlService sees live OrchestratorV2,
+  // SecretRequests, SecretResolver, ServerSettingsService, and ChildProcessSpawner.
+  Phase2Layers.layerControl,
   AgentAwarenessRelay.layer,
   ProviderHostPathWatcher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
   HeldHooksWaker.layer,
@@ -877,7 +880,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       ProjectStore.layer,
       ThreadSearch.layer,
       PendingSettleScripts.layer,
-      Phase2Layers.layer,
+      Phase2Layers.layerPreOrchestration,
     ),
   ),
   Layer.provideMerge(SecretCheck.layer),

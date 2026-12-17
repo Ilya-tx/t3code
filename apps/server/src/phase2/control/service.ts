@@ -33,6 +33,7 @@ import {
   StaleLeaseError,
   TaskControlError,
   ThreadId,
+  ThreadToolOverrides,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -63,8 +64,18 @@ import {
 export class SecretMcpExecutor extends Context.Service<
   SecretMcpExecutor,
   {
+    readonly validateTarget?: (input: {
+      readonly threadId: ThreadId;
+      readonly projectId?: ProjectId | undefined;
+      readonly toolOverrides?: ThreadToolOverrides | undefined;
+      readonly serverName: string;
+      readonly toolName: string;
+      readonly secretRefs: ReadonlyArray<SecretRef>;
+    }) => Effect.Effect<void, AuthorityDeniedError>;
     readonly execute: (input: {
       readonly threadId: ThreadId;
+      readonly projectId?: ProjectId | undefined;
+      readonly toolOverrides?: ThreadToolOverrides | undefined;
       readonly serverName: string;
       readonly toolName: string;
       readonly operationId: OperationId;
@@ -153,6 +164,9 @@ const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   ),
 );
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decodeThreadToolOverridesJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ThreadToolOverrides),
+);
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1397,20 +1411,32 @@ const make = Effect.gen(function* () {
                 existingReceipt: decoded.value,
                 executor: executorOption.value,
                 projectId: undefined as ProjectId | undefined,
+                toolOverrides: undefined as ThreadToolOverrides | undefined,
               };
             }
 
             let projectId: ProjectId | undefined;
-            if (Option.isSome(secretRequestsOption)) {
-              const threadRows = yield* sql<{ readonly project_id: string }>`
-                SELECT project_id
-                FROM orchestration_v2_projection_threads
-                WHERE thread_id = ${input.threadId}
-                LIMIT 1
-              `;
-              const rawProjectId = threadRows[0]?.project_id;
-              if (typeof rawProjectId === "string" && rawProjectId.trim().length > 0) {
-                projectId = ProjectId.make(rawProjectId);
+            let toolOverrides: ThreadToolOverrides | undefined;
+            const threadRows = yield* sql<{
+              readonly project_id: string;
+              readonly tool_overrides_json: string | null;
+            }>`
+              SELECT
+                project_id,
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.toolOverrides') END AS tool_overrides_json
+              FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${input.threadId}
+              LIMIT 1
+            `;
+            const rawProjectId = threadRows[0]?.project_id;
+            if (typeof rawProjectId === "string" && rawProjectId.trim().length > 0) {
+              projectId = ProjectId.make(rawProjectId);
+            }
+            const rawToolOverrides = threadRows[0]?.tool_overrides_json;
+            if (typeof rawToolOverrides === "string") {
+              const decodedOverrides = decodeThreadToolOverridesJson(rawToolOverrides);
+              if (Option.isSome(decodedOverrides)) {
+                toolOverrides = decodedOverrides.value;
               }
             }
 
@@ -1419,6 +1445,7 @@ const make = Effect.gen(function* () {
               existingReceipt: undefined,
               executor: executorOption.value,
               projectId,
+              toolOverrides,
             };
           }),
         );
@@ -1428,6 +1455,32 @@ const make = Effect.gen(function* () {
             operationId: input.operationId,
             receipt: precheck.existingReceipt,
           };
+        }
+
+        if (precheck.executor.validateTarget !== undefined) {
+          yield* precheck.executor
+            .validateTarget({
+              threadId: input.threadId,
+              ...(precheck.projectId === undefined ? {} : { projectId: precheck.projectId }),
+              ...(precheck.toolOverrides === undefined
+                ? {}
+                : { toolOverrides: precheck.toolOverrides }),
+              serverName: input.serverName,
+              toolName: input.toolName,
+              secretRefs: input.secretRefs,
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                containsSensitiveMaterial(error.reason, input.secretRefs, new Map()) ||
+                containsSensitiveMaterial(error.action, input.secretRefs, new Map())
+                  ? new AuthorityDeniedError({
+                      action: "secrets_access",
+                      reason: "Host stdio secret MCP target validation failed.",
+                      threadId: input.threadId,
+                    })
+                  : error,
+              ),
+            );
         }
 
         const resolvedSecrets = new Map<SecretRef, string>();
@@ -1481,6 +1534,10 @@ const make = Effect.gen(function* () {
         const execution = yield* precheck.executor
           .execute({
             threadId: input.threadId,
+            ...(precheck.projectId === undefined ? {} : { projectId: precheck.projectId }),
+            ...(precheck.toolOverrides === undefined
+              ? {}
+              : { toolOverrides: precheck.toolOverrides }),
             serverName: input.serverName,
             toolName: input.toolName,
             operationId: input.operationId,
