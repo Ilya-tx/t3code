@@ -216,12 +216,31 @@ const make = Effect.gen(function* () {
           ScheduledTaskService.ScheduledTaskService,
         );
         if (Option.isSome(scheduledTasks)) {
+          yield* Effect.logInfo("Phase2Automation dispatching supervised task", {
+            taskId: input.taskId,
+            eventId: input.eventId,
+            source: input.source,
+            hasPayloadSummary: input.payloadSummary !== undefined,
+          });
           yield* scheduledTasks.value.runNow({ id: input.taskId }).pipe(
             Effect.catch((error) =>
-              Effect.logWarning("Phase2Automation supervised task dispatch failed", {
-                taskId: input.taskId,
-                eventId: input.eventId,
-                reason: error.message,
+              Effect.gen(function* () {
+                // Roll back the ENQUEUED claim so failed dispatches neither drop nor falsely report success.
+                yield* writeLock.withPermits(1)(
+                  sql`
+                    DELETE FROM phase2_event_dedupe
+                    WHERE task_id = ${input.taskId}
+                      AND event_id = ${input.eventId}
+                      AND state = 'ENQUEUED'
+                  `.pipe(Effect.catchTags({ SqlError: Effect.die })),
+                );
+                yield* Effect.logWarning("Phase2Automation supervised task dispatch failed", {
+                  taskId: input.taskId,
+                  eventId: input.eventId,
+                  source: input.source,
+                  reason: error.message,
+                });
+                return yield* new AutomationDisabledError({ taskId: input.taskId });
               }),
             ),
           );

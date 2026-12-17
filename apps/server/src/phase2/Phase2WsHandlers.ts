@@ -2,6 +2,7 @@ import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
+import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import * as AutomationService from "./automation/service.ts";
 import * as ControlService from "./control/service.ts";
@@ -34,27 +35,39 @@ const Phase2WsRpcGroup = RpcGroup.make(
   ),
 );
 
-export const layer = Phase2WsRpcGroup.toLayer(
-  Effect.gen(function* () {
-    const control = yield* ControlService.TaskControlService;
-    const search = yield* SearchService.ScopedSearchService;
-    const failover = yield* FailoverService.AccountFailoverService;
-    const fenceGuard = yield* FailoverService.AdapterFenceGuard;
-    const automation = yield* AutomationService.AutomationTriggerService;
+const wsSearchPrincipalForSession = (
+  session: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId">,
+): string => `ws-session:${session.sessionId}`;
 
-    return Phase2WsRpcGroup.of({
-      [WS_METHODS.phase2ControlRespondApproval]: (input) => control.respondApproval(input),
-      [WS_METHODS.phase2ControlReconcileEdge]: (input) => control.reconcileEdge(input),
-      [WS_METHODS.phase2SearchQueryScoped]: (input) => search.queryScoped(input),
-      [WS_METHODS.phase2SearchGrantScope]: (input) => search.grantScope(input),
-      [WS_METHODS.phase2SearchReclassifyScope]: (input) => search.reclassifyScope(input),
-      [WS_METHODS.phase2FailoverGetStatus]: (input) =>
-        Effect.flatMap(fenceGuard.activeEpoch(input.threadId), () => failover.getStatus(input)),
-      [WS_METHODS.phase2FailoverSwitchHumanAccount]: (input) => failover.switchHumanAccount(input),
-      [WS_METHODS.phase2AutomationIngestEvent]: (input) => automation.ingestEvent(input),
-      [WS_METHODS.phase2AutomationReadJobMemory]: (input) => automation.readJobMemory(input),
-      [WS_METHODS.phase2AutomationWriteJobMemory]: (input) => automation.writeJobMemory(input),
-      [WS_METHODS.phase2AutomationDisable]: (input) => automation.disableAutomation(input),
-    });
-  }),
-);
+export const layer = (currentSession: Pick<EnvironmentAuth.AuthenticatedSession, "sessionId">) =>
+  Phase2WsRpcGroup.toLayer(
+    Effect.gen(function* () {
+      const control = yield* ControlService.TaskControlService;
+      const search = yield* SearchService.ScopedSearchService;
+      const failover = yield* FailoverService.AccountFailoverService;
+      const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+      const automation = yield* AutomationService.AutomationTriggerService;
+      const sessionPrincipalId = wsSearchPrincipalForSession(currentSession);
+
+      return Phase2WsRpcGroup.of({
+        [WS_METHODS.phase2ControlRespondApproval]: (input) => control.respondApproval(input),
+        [WS_METHODS.phase2ControlReconcileEdge]: (input) => control.reconcileEdge(input),
+        [WS_METHODS.phase2SearchQueryScoped]: (input) =>
+          search.queryScoped({
+            ...input,
+            // Ignore caller-supplied principalId so WS sessions cannot impersonate other principals.
+            principalId: sessionPrincipalId,
+          }),
+        [WS_METHODS.phase2SearchGrantScope]: (input) => search.grantScope(input),
+        [WS_METHODS.phase2SearchReclassifyScope]: (input) => search.reclassifyScope(input),
+        [WS_METHODS.phase2FailoverGetStatus]: (input) =>
+          Effect.flatMap(fenceGuard.activeEpoch(input.threadId), () => failover.getStatus(input)),
+        [WS_METHODS.phase2FailoverSwitchHumanAccount]: (input) =>
+          failover.switchHumanAccount(input),
+        [WS_METHODS.phase2AutomationIngestEvent]: (input) => automation.ingestEvent(input),
+        [WS_METHODS.phase2AutomationReadJobMemory]: (input) => automation.readJobMemory(input),
+        [WS_METHODS.phase2AutomationWriteJobMemory]: (input) => automation.writeJobMemory(input),
+        [WS_METHODS.phase2AutomationDisable]: (input) => automation.disableAutomation(input),
+      });
+    }),
+  );

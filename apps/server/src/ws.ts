@@ -3353,7 +3353,7 @@ const layerWsRpc = (
     }),
     layerVcsStatusAndWorkspaceWsRpc,
     layerTerminalWsRpc,
-    Phase2WsHandlers.layer,
+    Phase2WsHandlers.layer(currentSession),
     Layer.effectContext(
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;

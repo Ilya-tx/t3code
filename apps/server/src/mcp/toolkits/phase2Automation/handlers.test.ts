@@ -393,7 +393,7 @@ describe("phase2Automation MCP toolkit", () => {
               eventId: AutomationEventId.make(`evt:denied-${index}`),
               source: "git.push",
             }),
-          ).toMatchObject({ code: caller.expectedCode });
+          ).toMatchObject({ code: "capability_denied" });
 
           expect(
             yield* callTrigger({
@@ -401,7 +401,7 @@ describe("phase2Automation MCP toolkit", () => {
               taskId: fullAccessTaskId,
               reason: `${caller.label} attempted disable`,
             }),
-          ).toMatchObject({ code: caller.expectedCode });
+          ).toMatchObject({ code: "capability_denied" });
 
           expect(
             yield* callMemory({

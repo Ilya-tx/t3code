@@ -100,7 +100,7 @@ const handlers = {
           .pipe(Effect.mapError(toFailure));
       }),
     ),
-    McpToolAccess.writes((input) =>
+    McpToolAccess.writesEnvironment((input) =>
       Effect.gen(function* () {
         yield* assertCallerWithinTaskLimits(input.taskId, {
           allowMissingTask: input.action !== "disable",

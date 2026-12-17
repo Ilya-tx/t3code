@@ -272,4 +272,44 @@ describe("AutomationTriggerService regression suite", () => {
         expect(results.customAfterWindow.outcome).toBe("ENQUEUED_SUPERVISED_TASK");
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
+
+  it.effect(
+    "fails closed and rolls back ENQUEUED claim when ScheduledTaskService.runNow rejects (e.g. webhook task)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const webhookTaskId = ScheduledTaskId.make("task:webhook-no-run-now");
+        yield* seedTask({
+          taskId: webhookTaskId,
+          enabled: true,
+          scheduleJson: '{"type":"webhook","secret":"whsec_test_123"}',
+        });
+
+        const scheduledLayer = makeScheduledTaskServiceLayer({ sql });
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+        );
+
+        const err = yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+          return yield* automation
+            .ingestEvent({
+              taskId: webhookTaskId,
+              eventId: AutomationEventId.make("evt:webhook-fail-1"),
+              source: "github.webhook",
+              payloadSummary: "PR #42 opened",
+              occurredAt: DateTime.formatIso(BASE_TIME),
+            })
+            .pipe(Effect.flip);
+        }).pipe(Effect.provide(Layer.mergeAll(automationLayer, scheduledLayer)));
+
+        expect(err._tag).toBe("AutomationDisabledError");
+
+        const dedupeRows = yield* sql<{ readonly event_id: string }>`
+          SELECT event_id FROM phase2_event_dedupe WHERE task_id = ${webhookTaskId}
+        `;
+        expect(dedupeRows).toEqual([]);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 });

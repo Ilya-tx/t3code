@@ -6,6 +6,8 @@ import {
   AccountHandleId,
   type AdapterFenceBoundary,
   type AdapterFenceToken,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   AutomationEventId,
   EffectiveAuthority,
   EnvironmentId,
@@ -23,6 +25,8 @@ import {
   ScheduledTaskId,
   SecretRef,
   ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
 } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
 import { McpSchema, McpServer } from "effect/ai";
@@ -35,17 +39,24 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
+import { Headers } from "effect/http";
 
 import { threadCommand, ThreadToolSessionConnector } from "../cli/thread.ts";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../mcp/McpToolExposure.ts";
+import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   makePersistedServerRuntimeState,
@@ -57,6 +68,7 @@ import * as ControlService from "./control/service.ts";
 import * as FailoverService from "./failover/service.ts";
 import * as FailoverTestHooks from "./failover/testHooks.ts";
 import * as Phase2Layers from "./Phase2Layers.ts";
+import * as Phase2WsHandlers from "./Phase2WsHandlers.ts";
 import * as SearchService from "./search/service.ts";
 import * as SearchTestHooks from "./search/testHooks.ts";
 
@@ -1024,6 +1036,146 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
             NodeCrypto.layer,
             NetService.layer,
             ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "WS phase2.search.queryScoped binds principalId to authenticated sessionId and blocks caller spoofing",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const projectId = ProjectId.make("project-ws-search-iso");
+        const threadId = ThreadId.make("thread-ws-search-iso");
+        const grantedSessionId = AuthSessionId.make("session-granted-a");
+        const attackerSessionId = AuthSessionId.make("session-attacker-b");
+        const grantedPrincipal = `ws-session:${grantedSessionId}`;
+
+        yield* seedProject(projectId);
+        yield* seedThread({
+          threadId,
+          projectId,
+          providerDriver: ProviderDriverKind.make("claudeAgent"),
+          secondOffset: 1,
+        });
+        yield* seedMessage({
+          messageId: "msg-ws-confidential-1",
+          threadId,
+          text: "CONFIDENTIAL_WS_CANARY_TOKEN_9911 isolated snippet",
+          secondOffset: 2,
+        });
+
+        const search = yield* SearchService.ScopedSearchService;
+        yield* search.reclassifyScope({
+          projectId,
+          sensitivityScope: "client_confidential",
+        });
+        yield* search.syncIncremental({ projectId });
+        yield* search.grantScope({
+          principalId: grantedPrincipal,
+          projectId,
+          sensitivityScope: "client_confidential",
+        });
+
+        const phase2TagSet = new Set<string>(Phase2WsHandlers.PHASE2_WS_RPC_TAGS);
+        const instrumentedGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
+        type InstrumentedRpc = RpcGroup.Rpcs<typeof instrumentedGroup>;
+        type Phase2WsRpcTag = (typeof Phase2WsHandlers.PHASE2_WS_RPC_TAGS)[number];
+        const phase2RpcGroup = RpcGroup.make(
+          ...Array.from(instrumentedGroup.requests.values()).filter(
+            (rpc): rpc is Extract<InstrumentedRpc, { readonly _tag: Phase2WsRpcTag }> =>
+              phase2TagSet.has(rpc._tag),
+          ),
+        );
+
+        const callWsSearchRaw = (
+          sessionId: AuthSessionId,
+          claimedPrincipalId: string,
+          projectIds?: ReadonlyArray<ProjectId>,
+        ) =>
+          Effect.gen(function* () {
+            const responses = yield* Queue.unbounded<unknown>();
+            const server = yield* RpcServer.makeNoSerialization(phase2RpcGroup, {
+              disableTracing: true,
+              disableFatalDefects: true,
+              onFromServer: (response) => Queue.offer(responses, response),
+            }).pipe(
+              Effect.provide(
+                Phase2WsHandlers.layer({ sessionId }).pipe(
+                  Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+                  Layer.merge(
+                    RpcInstrumentation.makeRpcInstrumentationLayer({
+                      userAgent: undefined,
+                      surface: undefined,
+                    }),
+                  ),
+                ),
+              ),
+            );
+            yield* server.write(0, {
+              _tag: "Request",
+              id: RpcMessage.RequestId(`ws-search-${sessionId}`),
+              tag: WS_METHODS.phase2SearchQueryScoped,
+              payload: {
+                principalId: claimedPrincipalId,
+                query: "CONFIDENTIAL_WS_CANARY_TOKEN_9911",
+                ...(projectIds === undefined ? {} : { projectIds }),
+                limit: 10,
+              },
+              headers: Headers.empty,
+            });
+            const response = (yield* Queue.take(responses)) as {
+              readonly _tag: string;
+              readonly exit?: {
+                readonly _tag: string;
+                readonly value?: {
+                  readonly verificationState: string;
+                  readonly totalCount: number;
+                  readonly hits: ReadonlyArray<{ readonly threadId: string }>;
+                };
+                readonly cause?: {
+                  readonly reasons?: ReadonlyArray<{
+                    readonly _tag?: string;
+                    readonly error?: { readonly _tag?: string };
+                  }>;
+                };
+              };
+            };
+            assert.strictEqual(response._tag, "Exit", JSON.stringify(response));
+            return response.exit!;
+          });
+
+        // Attacker session spoofing grantedSessionId's principalId with explicit projectIds gets uniform denial.
+        const spoofedExplicit = yield* callWsSearchRaw(attackerSessionId, grantedPrincipal, [
+          projectId,
+        ]);
+        assert.strictEqual(spoofedExplicit._tag, "Failure");
+        assert.strictEqual(
+          spoofedExplicit.cause?.reasons?.[0]?.error?._tag,
+          "UnknownProvenanceError",
+        );
+
+        // Attacker session spoofing grantedSessionId's principalId with omitted projectIds gets SUPPRESS_ALL.
+        const spoofedAll = yield* callWsSearchRaw(attackerSessionId, grantedPrincipal);
+        assert.strictEqual(spoofedAll._tag, "Success", JSON.stringify(spoofedAll));
+        assert.strictEqual(spoofedAll.value?.verificationState, "SUPPRESS_ALL");
+        assert.strictEqual(spoofedAll.value?.totalCount, 0);
+        assert.strictEqual(spoofedAll.value?.hits.length, 0);
+
+        // Granted session succeeds regardless of what principalId it passes in the payload.
+        const legitimate = yield* callWsSearchRaw(grantedSessionId, "ignored-client-claim", [
+          projectId,
+        ]);
+        assert.strictEqual(legitimate._tag, "Success", JSON.stringify(legitimate));
+        assert.strictEqual(legitimate.value?.verificationState, "EMIT");
+        assert.strictEqual(legitimate.value?.totalCount, 1);
+        assert.strictEqual(legitimate.value?.hits[0]?.threadId, threadId);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Phase2Layers.layer.pipe(
+            Layer.provideMerge(makeSharedInfraLayer("phase2-ws-search-iso-")),
           ),
         ),
       ),

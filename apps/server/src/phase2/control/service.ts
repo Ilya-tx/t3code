@@ -490,6 +490,40 @@ const make = Effect.gen(function* () {
           row.lease_generation,
         );
 
+        const runtimeRequestRows = yield* sql<{
+          readonly thread_id: string;
+          readonly kind: string;
+          readonly payload_json: string;
+        }>`
+          SELECT thread_id, kind, payload_json
+          FROM orchestration_v2_projection_runtime_requests
+          WHERE runtime_request_id = ${input.requestId}
+          LIMIT 1
+        `;
+        const pendingRequest = runtimeRequestRows[0];
+        if (pendingRequest !== undefined) {
+          if (pendingRequest.thread_id !== input.childThreadId) {
+            return yield* new AuthorityDeniedError({
+              action: input.decision,
+              reason: `Pending runtime request ${input.requestId} does not belong to childThreadId.`,
+              threadId: input.parentThreadId,
+            });
+          }
+          if (input.decision === "approve_scoped" || input.decision === "narrow") {
+            const payloadOwnerOnlyMatch = findOwnerOnlyAction([
+              pendingRequest.kind,
+              pendingRequest.payload_json,
+            ]);
+            if (payloadOwnerOnlyMatch !== undefined) {
+              return yield* new AuthorityDeniedError({
+                action: payloadOwnerOnlyMatch,
+                reason: `Owner-only action ${payloadOwnerOnlyMatch} in pending request ${input.requestId} cannot be approved or narrowed by an agent.`,
+                threadId: input.parentThreadId,
+              });
+            }
+          }
+        }
+
         if (input.decision === "decline" || input.decision === "escalate_to_owner") {
           const state: ApprovalDecisionState =
             input.decision === "decline" ? "DECLINED" : "ESCALATED_TO_OWNER";

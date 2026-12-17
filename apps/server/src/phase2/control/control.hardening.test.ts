@@ -438,4 +438,136 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
         }
       }).pipe(Effect.provide(makeControlLayer())),
   );
+
+  it.effect(
+    "inspects stored orchestration_v2_projection_runtime_requests payload and thread binding on respondApproval",
+    () =>
+      Effect.gen(function* () {
+        const control = yield* ControlService.TaskControlService;
+        const sql = yield* SqlClient.SqlClient;
+        const parentId = ThreadId.make("thread-harden-parent-req");
+        const childId = ThreadId.make("thread-harden-child-req");
+        const otherChildId = ThreadId.make("thread-harden-other-child-req");
+
+        yield* seedEdge({
+          edgeId: ParentEdgeId.make("edge-harden-req"),
+          parentThreadId: parentId,
+          childThreadId: childId,
+        });
+
+        const hiddenOwnerReqId = RuntimeRequestId.make("req-opaque-42");
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runtime_requests (
+            runtime_request_id,
+            thread_id,
+            node_id,
+            provider_turn_id,
+            kind,
+            status,
+            created_at,
+            resolved_at,
+            payload_json
+          )
+          VALUES (
+            ${hiddenOwnerReqId},
+            ${childId},
+            'node-req-1',
+            NULL,
+            'command_approval',
+            'pending',
+            '2026-12-16T00:00:00.000Z',
+            NULL,
+            '{"command":"git push origin main"}'
+          )
+        `;
+
+        // Innocuous caller-supplied reason/requestId cannot bypass owner-only check on stored payload.
+        const hiddenErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: childId,
+            requestId: hiddenOwnerReqId,
+            decision: "approve_scoped",
+            reason: "Looks safe",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(hiddenErr._tag, "AuthorityDeniedError");
+        if (hiddenErr._tag === "AuthorityDeniedError") {
+          assert.strictEqual(hiddenErr.action, "git_push_pr");
+        }
+
+        // Cross-thread requestId cannot be approved via another child's edge.
+        const foreignReqId = RuntimeRequestId.make("req-foreign-99");
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runtime_requests (
+            runtime_request_id,
+            thread_id,
+            node_id,
+            provider_turn_id,
+            kind,
+            status,
+            created_at,
+            resolved_at,
+            payload_json
+          )
+          VALUES (
+            ${foreignReqId},
+            ${otherChildId},
+            'node-req-2',
+            NULL,
+            'command_approval',
+            'pending',
+            '2026-12-16T00:00:00.000Z',
+            NULL,
+            '{"command":"vp test run"}'
+          )
+        `;
+
+        const foreignErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: childId,
+            requestId: foreignReqId,
+            decision: "approve_scoped",
+            reason: "Run tests",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(foreignErr._tag, "AuthorityDeniedError");
+
+        // Benign stored payload belonging to childId still succeeds.
+        const benignReqId = RuntimeRequestId.make("req-benign-7");
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runtime_requests (
+            runtime_request_id,
+            thread_id,
+            node_id,
+            provider_turn_id,
+            kind,
+            status,
+            created_at,
+            resolved_at,
+            payload_json
+          )
+          VALUES (
+            ${benignReqId},
+            ${childId},
+            'node-req-3',
+            NULL,
+            'command_approval',
+            'pending',
+            '2026-12-16T00:00:00.000Z',
+            NULL,
+            '{"command":"vp test run apps/server/src/phase2/control"}'
+          )
+        `;
+        const ok = yield* control.respondApproval({
+          parentThreadId: parentId,
+          childThreadId: childId,
+          requestId: benignReqId,
+          decision: "approve_scoped",
+          reason: "Run local unit tests",
+        });
+        assert.strictEqual(ok.state, "APPROVED_SCOPED");
+      }).pipe(Effect.provide(makeControlLayer())),
+  );
 });
