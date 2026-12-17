@@ -41,7 +41,7 @@ export interface SidecarPartitionQueryResult {
 
 const PARTITION_HASH_RE = /^[0-9a-f]{16}$/;
 
-export function computePartitionHash(
+function computePartitionHash(
   projectId: ProjectId,
   sensitivityScope: SearchableSensitivityScope,
 ): string {
