@@ -62,7 +62,7 @@ function BreakdownRow({
   return (
     <>
       <span className="font-sans">
-        {label}{" "}
+        <span>{label}</span>{" "}
         <span className="sr-only">{gt`${{ additions }} additions, ${{ deletions }} deletions`}</span>
       </span>
       <span aria-hidden="true" className="text-right text-diff-addition-foreground">
