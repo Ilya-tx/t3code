@@ -1817,7 +1817,7 @@ function CheckoutGitActionsControl({
               <span
                 role="group"
                 aria-label={gt`${{ additions: changesTotals.insertions }} additions, ${{ deletions: changesTotals.deletions }} deletions`}
-                className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono tabular-nums"
+                className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono leading-none tabular-nums"
               >
                 <span
                   aria-hidden="true"
