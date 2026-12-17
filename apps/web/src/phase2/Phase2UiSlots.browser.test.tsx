@@ -812,7 +812,9 @@ describe("phase 2 inline slots", () => {
       );
 
       await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
-      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId } }]);
+      expect(readJobMemory.calls).toEqual([
+        { environmentId, input: { taskId, metadataOnly: true } },
+      ]);
       expect(screen.getByRole("switch").elements()).toHaveLength(0);
     });
 
@@ -948,10 +950,119 @@ describe("phase 2 inline slots", () => {
               providerDriver: claude,
               targetHandleId: spareHandle,
               activeRunId: null,
+              expectedEpoch: AccountEpoch.make(2),
+              expectedHandleId: workHandle,
             },
           },
         ]);
         expect(appAtomRegistry.get(phase2FailoverPoolsAtom)).toEqual([]);
+      });
+
+      const renderRelease = (
+        result: {
+          readonly threadId: ThreadId;
+          readonly activeHandleId: AccountHandleId;
+          readonly accountEpoch: number;
+          readonly humanFloorEpoch: number;
+        },
+        poolInstances: readonly AccountPoolInstance[] = instances,
+      ) => {
+        const switchHumanAccount = fakeCommand(() =>
+          Effect.succeed({
+            ...result,
+            accountEpoch: AccountEpoch.make(result.accountEpoch),
+            humanFloorEpoch: AccountEpoch.make(result.humanFloorEpoch),
+          }),
+        );
+        const mounted = renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={poolInstances}
+            threadId={threadId}
+            commands={{
+              getStatus: liveStatus().command,
+              switchHumanAccount: switchHumanAccount.command,
+            }}
+          />,
+        );
+        return { switchHumanAccount, mounted };
+      };
+
+      it("drops the pin without re-pinning when the server released it", async () => {
+        using _state = seedPhase2({});
+        const { switchHumanAccount, mounted } = renderRelease({
+          threadId,
+          activeHandleId: spareHandle,
+          accountEpoch: 3,
+          humanFloorEpoch: 2,
+        });
+        await using screen = await mounted;
+
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await userEvent.click(screen.getByRole("button", { name: "Release" }));
+
+        await expect.poll(() => switchHumanAccount.calls).toHaveLength(1);
+        await expect.poll(() => screen.getByText("Pinned by you").elements()).toHaveLength(0);
+        expect(screen.getByRole("button", { name: "Release" }).elements()).toHaveLength(0);
+        expect(screen.getByText("Spare").element().closest("li")?.textContent).not.toContain(
+          "Pinned",
+        );
+      });
+
+      it.each([
+        [
+          "another thread",
+          {
+            threadId: ThreadId.make("thread:other"),
+            activeHandleId: spareHandle,
+            accountEpoch: 3,
+            humanFloorEpoch: 2,
+          },
+        ],
+        [
+          "another account",
+          { threadId, activeHandleId: workHandle, accountEpoch: 3, humanFloorEpoch: 2 },
+        ],
+        [
+          "a stale epoch",
+          { threadId, activeHandleId: spareHandle, accountEpoch: 2, humanFloorEpoch: 1 },
+        ],
+        [
+          "a floor above the epoch",
+          { threadId, activeHandleId: spareHandle, accountEpoch: 3, humanFloorEpoch: 4 },
+        ],
+      ])("keeps the shown pin when a release answer names %s", async (_name, result) => {
+        using _state = seedPhase2({});
+        const { switchHumanAccount, mounted } = renderRelease(result);
+        await using screen = await mounted;
+
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await userEvent.click(screen.getByRole("button", { name: "Release" }));
+
+        await expect.poll(() => switchHumanAccount.calls).toHaveLength(1);
+        await expect.element(screen.getByRole("button", { name: "Release" })).toBeEnabled();
+        expect(screen.getByText("Pinned by you").element().closest("li")?.textContent).toContain(
+          "Work",
+        );
+      });
+
+      it("keeps Release disabled when the pin is not the thread's current instance", async () => {
+        using _state = seedPhase2({});
+        const { switchHumanAccount, mounted } = renderRelease(
+          { threadId, activeHandleId: spareHandle, accountEpoch: 3, humanFloorEpoch: 3 },
+          instances.map((instance) =>
+            instance.label === "Spare" ? { ...instance, active: true } : instance,
+          ),
+        );
+        await using screen = await mounted;
+
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect.element(screen.getByRole("button", { name: "Release" })).toBeDisabled();
+        expect(switchHumanAccount.calls).toHaveLength(0);
       });
 
       it("keeps Release disabled while the thread has a running turn", async () => {
@@ -1098,7 +1209,9 @@ describe("phase 2 inline slots", () => {
 
       await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
       expect(screen.getByText(/^Memory /).elements()).toHaveLength(1);
-      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId: webhookTaskId } }]);
+      expect(readJobMemory.calls).toEqual([
+        { environmentId, input: { taskId: webhookTaskId, metadataOnly: true } },
+      ]);
       expect(appAtomRegistry.get(phase2AutomationEventsAtom)).toEqual([]);
       expect(screen.getByText(/^On /).elements()).toHaveLength(0);
     });

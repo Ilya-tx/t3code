@@ -3,7 +3,6 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   JobMemorySpec,
-  ReadJobMemoryInput,
   ScheduledTask,
   ScheduledTaskId,
 } from "@t3tools/contracts";
@@ -13,10 +12,14 @@ import { useContext, useEffect, useState } from "react";
 
 import { Badge } from "../../components/ui/badge";
 import { formatBytes } from "../../lib/formatBytes";
-import { phase2AutomationEventsAtom, type Phase2Command } from "../phase2UiState";
+import {
+  phase2AutomationEventsAtom,
+  type Phase2Command,
+  type Phase2ReadJobMemoryInput,
+} from "../phase2UiState";
 
 export interface TriggerBadgeCommands {
-  readonly readJobMemory: Phase2Command<ReadJobMemoryInput, JobMemorySpec>;
+  readonly readJobMemory: Phase2Command<Phase2ReadJobMemoryInput, JobMemorySpec>;
 }
 
 export function TriggerBadgeSlot(props: {
@@ -103,7 +106,8 @@ function PermittedJobMemoryBadge(props: {
     void runAtomCommand(
       registry,
       readJobMemory,
-      { environmentId, input: { taskId } },
+      // The badge shows only sizes, so the task's memory text never crosses the wire.
+      { environmentId, input: { taskId, metadataOnly: true } },
       { signal: controller.signal, reportFailure: false },
     ).then((result) => {
       if (!controller.signal.aborted && AsyncResult.isSuccess(result)) setMemory(result.value);
