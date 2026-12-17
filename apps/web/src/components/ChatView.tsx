@@ -111,6 +111,8 @@ import {
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
+  AccountEpoch,
+  type OrchestrationV2Run,
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
@@ -591,6 +593,23 @@ function createPromptHistoryReader(input: {
           : null,
     };
   };
+}
+
+/** The server's resume message names the limited run and the epoch it rotated to. */
+function failoverResumeOf(
+  threadId: ThreadId,
+  latestRunId: string | undefined,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) {
+  const latest = runs.find((run) => run.id === latestRunId);
+  const prefix = `failover-resume:${threadId}:`;
+  if (latest === undefined || latest.completedAt !== null) return null;
+  if (!latest.userMessageId.startsWith(prefix)) return null;
+  const match = /^(.+):(\d+)$/.exec(latest.userMessageId.slice(prefix.length));
+  const limitedRun = match ? runs.find((run) => run.id === match[1]) : undefined;
+  const epoch = Number(match?.[2]);
+  if (limitedRun === undefined || !Number.isSafeInteger(epoch)) return null;
+  return { limitedRun, epoch: AccountEpoch.make(epoch) };
 }
 
 const selectShellTitle = (shell: EnvironmentThreadShell | null) => shell?.title ?? null;
@@ -3127,16 +3146,33 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
+  const loadedRuns =
+    activeThreadShell !== null && serverProjection?.thread.id === activeThreadShell.id
+      ? serverProjection.runs
+      : [];
+  const failoverResume =
+    limitRecoveryRun === null && activeThreadShell !== null
+      ? failoverResumeOf(activeThreadShell.id, activeThreadShell.latestRun?.runId, loadedRuns)
+      : null;
+  const recoveryRunId = limitRecoveryRun?.runId ?? failoverResume?.limitedRun.id ?? null;
+  // The limited run's own provider, never the composer's draft pick.
+  const recoveryInstanceId = loadedRuns.find((run) => run.id === recoveryRunId)?.providerInstanceId;
+  const recoveryProviderInstances =
+    providerEnvironmentId === environmentId ? providerInstanceEntries : [];
   const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
-    limitRecoveryRun !== null && activeThreadShell !== null
+    recoveryRunId !== null && activeThreadShell !== null
       ? {
-          runId: limitRecoveryRun.runId,
+          runId: recoveryRunId,
           environmentId,
           threadId: activeThreadShell.id,
-          providerDriver: activeProviderStatus?.driver ?? null,
+          providerDriver:
+            recoveryProviderInstances.find((entry) => entry.instanceId === recoveryInstanceId)
+              ?.driverKind ?? null,
+          providerInstances: recoveryProviderInstances,
+          ...(failoverResume ? { resumeEpoch: failoverResume.epoch } : {}),
           errorCode: serverRuntime?.lastErrorCode ?? null,
           resetAt: serverRuntime?.usageLimitResetAt ?? null,
-          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
+          stoppedAt: limitRecoveryRun?.completedAt ?? activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",
           requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
           recovery: activeThreadShell.limitRecovery ?? null,
