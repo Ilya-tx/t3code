@@ -1,47 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-echo "=== [1/5] Hygiene leak grep (zero personal/client/product hardcoding in Agent Chat code) ==="
-TARGETS=(
+cd "$(dirname "$0")/.."
+export PATH="$PWD/node_modules/.bin:$PATH"
+targets=(
   packages/contracts/src/agentChat.ts
   apps/server/src/board
+  apps/server/src/guard/Guard.ts
   apps/server/src/mcp/toolkits/board
-  apps/web/src/state/agentChat.ts
-  apps/web/src/state/agentSeats.ts
+  apps/web/src/state/agent{Chat,Seats}.ts
+  apps/web/src/state/agentChatActions.logic.ts
+  apps/web/src/agentProfileStore.ts
   apps/web/src/components/agentChat
   apps/web/src/routes/_chat.agents.tsx
   apps/web/src/components/agentsMap/AgentsMapSidebarButton.tsx
 )
-EXISTING=()
-for t in "${TARGETS[@]}"; do
-  [ -e "$t" ] && EXISTING+=("$t")
-done
-if [ "${#EXISTING[@]}" -gt 0 ]; then
-  if grep -rnEi "\b(ilya|ilia|iliatx|katie|exidasp|fulcrum|hamrin|hkn|persian|iranian|babul|ab-only)\b|/Users/|/home/ilya|/srv/raid" "${EXISTING[@]}"; then
-    echo "FAIL: Hygiene leak detected in Agent Chat sources!"
-    exit 1
-  fi
+# Keep host-specific names outside the repository. Never echo matched values.
+patterns=(-e '/(home|Users)/[^/[:space:]]+/' -e '([[:digit:]]{1,3}\.){3}[[:digit:]]{1,3}:[[:digit:]]+')
+if [[ -n ${T3_PRIVATE_PATTERNS:-} ]]; then
+  patterns+=(-f "$T3_PRIVATE_PATTERNS")
 fi
-echo "PASS: Hygiene grep clean (0 leaks)."
-
-echo "=== [2/5] Typecheck (workspace) ==="
-pnpm typecheck
-
-echo "=== [3/5] i18n catalog check (11 locales) ==="
-pnpm i18n:check
-
-echo "=== [4/5] Lint ==="
-pnpm exec vp lint --report-unused-disable-directives "${EXISTING[@]}"
-
-echo "=== [5/5] Unit & browser tests ==="
-pnpm --filter t3 exec vp test run src/board/BoardStreamService.test.ts
-if [ -f apps/web/src/components/agentChat/agentChat.logic.test.ts ]; then
-  pnpm --filter @t3tools/web exec vp test run --project unit src/components/agentChat/agentChat.logic.test.ts src/components/agentChat/agentSeats.logic.test.ts
+if grep -rEil "${patterns[@]}" -- "${targets[@]}"; then
+  echo 'Private path or address found.' >&2
+  exit 1
+else
+  status=$?
+  if [[ $status != 1 ]]; then exit "$status"; fi
 fi
-if [ -f apps/web/src/components/agentChat/AgentChat.browser.test.tsx ]; then
-  pnpm --filter @t3tools/web exec vp test run --project browser src/components/agentChat/AgentChat.browser.test.tsx
-fi
-
-echo "=== ALL CHECKS PASSED (EXIT 0) ==="
+effect-tsgo tsrs --noEmit -p apps/server/tsconfig.json
+effect-tsgo tsrs --noEmit -p apps/web/tsconfig.json
+vp run i18n:check
+effect-tsgo vp lint --report-unused-disable-directives "${targets[@]}"
+vp test run apps/server/src/board/ apps/server/src/guard/Guard.test.ts \
+  apps/web/src/agentProfileStore.test.ts apps/web/src/state/agentChat*.test.* \
+  apps/web/src/components/agentChat/ apps/web/src/components/agentsMap/AgentsMapSidebarButton.browser.test.tsx
