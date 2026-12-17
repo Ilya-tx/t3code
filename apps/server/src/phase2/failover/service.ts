@@ -28,6 +28,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -381,6 +382,9 @@ const makeAccountFailover = Effect.gen(function* () {
     return [] as ReadonlyArray<AccountHandleId>;
   });
 
+  const failureKind = (cause: Cause.Cause<unknown>) =>
+    Cause.hasInterrupts(cause) ? "interrupt" : Cause.hasDies(cause) ? "defect" : "failure";
+
   const runDrainStep = (
     warningEvent: string,
     token: { readonly threadId: ThreadId; readonly accountEpoch: AccountEpoch },
@@ -394,7 +398,7 @@ const makeAccountFailover = Effect.gen(function* () {
           Effect.logWarning(warningEvent, {
             threadId: token.threadId,
             accountEpoch: token.accountEpoch,
-            cause,
+            failureKind: failureKind(cause),
           }),
       ),
     );
@@ -825,30 +829,45 @@ const makeAccountFailover = Effect.gen(function* () {
 
           const nextEpoch = AccountEpoch.make(currentEpoch + 1);
           const rollbackModelAndEpoch = Effect.gen(function* () {
-            yield* locked
-              .setModelSelection({
+            const modelRollbackExit = yield* Effect.exit(
+              locked.setModelSelection({
                 commandName: "release-rollback",
                 modelSelection: previousModelSelection,
-              })
-              .pipe(
-                Effect.catchCause((rollbackCause) =>
-                  Effect.logWarning("phase2.failover.live-release-model-rollback-failed", {
-                    threadId: input.threadId,
-                    accountEpoch: currentEpoch,
-                    cause: rollbackCause,
-                  }),
-                ),
-              );
+              }),
+            );
+            let restoredPreviousModel =
+              Exit.isSuccess(modelRollbackExit) && modelRollbackExit.value;
+            if (!restoredPreviousModel) {
+              const verifiedStateExit = yield* Effect.exit(locked.getThreadState);
+              restoredPreviousModel =
+                Exit.isSuccess(verifiedStateExit) &&
+                verifiedStateExit.value !== undefined &&
+                verifiedStateExit.value.modelSelection.instanceId ===
+                  previousModelSelection.instanceId &&
+                verifiedStateExit.value.providerInstanceId === previousModelSelection.instanceId;
+              yield* Effect.logWarning("phase2.failover.live-release-model-rollback-failed", {
+                threadId: input.threadId,
+                accountEpoch: currentEpoch,
+                failureKind: Exit.isFailure(modelRollbackExit)
+                  ? failureKind(modelRollbackExit.cause)
+                  : "rejected",
+                failClosed: !restoredPreviousModel,
+              });
+            }
+
+            const rollbackUpdatedAt = restoredPreviousModel
+              ? row.updated_at
+              : DateTime.formatIso(yield* DateTime.now);
             yield* sql
               .withTransaction(
                 upsertEpochRow({
                   threadId: input.threadId,
                   providerDriver: input.providerDriver,
-                  activeHandleId: previousActiveHandleId,
+                  activeHandleId: restoredPreviousModel ? previousActiveHandleId : null,
                   accountEpoch: currentEpoch,
                   humanFloorEpoch: currentHumanFloorEpoch,
-                  activeRunId: previousActiveRunId,
-                  updatedAt: row.updated_at,
+                  activeRunId: restoredPreviousModel ? previousActiveRunId : null,
+                  updatedAt: rollbackUpdatedAt,
                 }),
               )
               .pipe(
@@ -856,35 +875,60 @@ const makeAccountFailover = Effect.gen(function* () {
                   Effect.logWarning("phase2.failover.live-release-epoch-rollback-failed", {
                     threadId: input.threadId,
                     accountEpoch: currentEpoch,
-                    cause: rollbackCause,
+                    failureKind: failureKind(rollbackCause),
                   }),
                 ),
               );
           });
 
-          return yield* Effect.uninterruptibleMask((restore) => {
-            let modelSwitched = false;
-            let committed = false;
-            return restore(
-              Effect.gen(function* () {
-                const modelSetOk = yield* locked.setModelSelection({
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const modelSetExit = yield* Effect.exit(
+                locked.setModelSelection({
                   commandName: "release",
                   modelSelection: nextModelSelection,
-                });
-                if (!modelSetOk) {
-                  return yield* fail();
-                }
-                modelSwitched = true;
-
-                yield* revokeAndDrainEpoch({
+                }),
+              );
+              if (Exit.isFailure(modelSetExit)) {
+                yield* Effect.logWarning("phase2.failover.live-release-commit-failed", {
                   threadId: input.threadId,
-                  runId: RunId.make("human-switch"),
                   accountEpoch: currentEpoch,
+                  stage: "model_selection",
+                  failureKind: failureKind(modelSetExit.cause),
                 });
+                return yield* fail();
+              }
+              if (!modelSetExit.value) {
+                return yield* fail();
+              }
 
-                const commitUpdatedAt = DateTime.formatIso(yield* DateTime.now);
-                yield* sql
-                  .withTransaction(
+              const drainExit = yield* Effect.exit(
+                restore(
+                  revokeAndDrainEpoch({
+                    threadId: input.threadId,
+                    runId: RunId.make("human-switch"),
+                    accountEpoch: currentEpoch,
+                  }),
+                ),
+              );
+              if (Exit.isFailure(drainExit)) {
+                yield* rollbackModelAndEpoch;
+                if (Cause.hasInterrupts(drainExit.cause)) {
+                  return yield* Effect.interrupt;
+                }
+                yield* Effect.logWarning("phase2.failover.live-release-commit-failed", {
+                  threadId: input.threadId,
+                  accountEpoch: currentEpoch,
+                  stage: "drain",
+                  failureKind: failureKind(drainExit.cause),
+                });
+                return yield* fail();
+              }
+
+              const commitExit = yield* Effect.exit(
+                Effect.gen(function* () {
+                  const commitUpdatedAt = DateTime.formatIso(yield* DateTime.now);
+                  yield* sql.withTransaction(
                     Effect.gen(function* () {
                       yield* sql`
                         DELETE FROM phase2_account_cooldowns
@@ -900,32 +944,29 @@ const makeAccountFailover = Effect.gen(function* () {
                         updatedAt: commitUpdatedAt,
                       });
                     }),
-                  )
-                  .pipe(Effect.mapError(() => fail()));
-                committed = true;
-                chainByThread.delete(input.threadId);
-                return {
+                  );
+                }),
+              );
+              if (Exit.isFailure(commitExit)) {
+                yield* rollbackModelAndEpoch;
+                yield* Effect.logWarning("phase2.failover.live-release-commit-failed", {
                   threadId: input.threadId,
-                  activeHandleId: input.targetHandleId,
-                  accountEpoch: nextEpoch,
-                  humanFloorEpoch: currentHumanFloorEpoch,
-                };
-              }),
-            ).pipe(
-              Effect.onError(() =>
-                modelSwitched && !committed ? rollbackModelAndEpoch : Effect.void,
-              ),
-              Effect.catchCause((cause) =>
-                Cause.hasInterrupts(cause)
-                  ? Effect.interrupt
-                  : Effect.logWarning("phase2.failover.live-release-commit-failed", {
-                      threadId: input.threadId,
-                      accountEpoch: currentEpoch,
-                      cause,
-                    }).pipe(Effect.andThen(Effect.fail(fail()))),
-              ),
-            );
-          });
+                  accountEpoch: currentEpoch,
+                  stage: "epoch_commit",
+                  failureKind: failureKind(commitExit.cause),
+                });
+                return yield* fail();
+              }
+
+              chainByThread.delete(input.threadId);
+              return {
+                threadId: input.threadId,
+                activeHandleId: input.targetHandleId,
+                accountEpoch: nextEpoch,
+                humanFloorEpoch: currentHumanFloorEpoch,
+              };
+            }),
+          );
         }),
       ),
     );
@@ -986,7 +1027,7 @@ const makeAccountFailover = Effect.gen(function* () {
               Effect.logWarning("phase2.failover.explicit-switch-epoch-rollback-failed", {
                 threadId: input.threadId,
                 accountEpoch: currentEpoch,
-                cause: rollbackCause,
+                failureKind: failureKind(rollbackCause),
               }),
             ),
           );

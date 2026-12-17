@@ -107,7 +107,7 @@ const makeReleaseRuntime = (
                   : Effect.logWarning("phase2.failover.live-release-model-dispatch-failed", {
                       threadId,
                       commandName: input.commandName,
-                      cause,
+                      failureKind: Cause.hasDies(cause) ? "defect" : "failure",
                     }).pipe(Effect.as(false)),
               ),
             ),
