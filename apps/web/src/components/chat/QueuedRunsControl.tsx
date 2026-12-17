@@ -147,6 +147,7 @@ export function QueuedRunsControl({
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   const canSendRun = (startsOwnTurn: boolean, stopBlocksPromotion = false) =>
+    props.canOperateThread &&
     !props.workspaceMissing &&
     (workflow?.canSendNow === true ||
       (workflow?.canPromoteToSteer === true &&
@@ -201,10 +202,13 @@ export function QueuedRunsControl({
   ];
 
   const sendQueuedMessage = async (queuedRunId: RunId) => {
-    const startsOwnTurn = queued.some(
-      (entry) => entry.run.id === queuedRunId && entry.startsOwnTurn,
-    );
-    if (!canSendRun(startsOwnTurn) || steerInFlightRef.current) return;
+    const current = queued.find((entry) => entry.run.id === queuedRunId);
+    if (
+      !current ||
+      !canSendRun(current.startsOwnTurn, current.stopBlocksPromotion) ||
+      steerInFlightRef.current
+    )
+      return;
     steerInFlightRef.current = true;
     setBusyRunId(queuedRunId);
     const result = workflow?.canSendNow
@@ -252,6 +256,7 @@ export function QueuedRunsControl({
     editLatest(repeat) {
       const latest = queued.at(-1);
       if (
+        !props.canOperateThread ||
         !latest ||
         latest.context?.guest !== undefined ||
         props.editingRunId !== null ||
@@ -276,6 +281,7 @@ export function QueuedRunsControl({
   if (items.length === 0) return null;
 
   const remove = async (runId: RunId) => {
+    if (!props.canOperateThread) return;
     setBusyRunId(runId);
     await cancel({
       environmentId: props.environmentId,
@@ -288,6 +294,7 @@ export function QueuedRunsControl({
   const visibleItems = collapsible && !showAll ? items.slice(0, QUEUE_VISIBLE_ROWS - 1) : items;
 
   const move = async (runId: RunId, beforeRunId: RunId | null, expand: boolean) => {
+    if (!props.canOperateThread) return;
     if (expand) setShowAll(true);
     setBusyRunId(runId);
     const result = await reorder({
@@ -481,6 +488,7 @@ export function QueuedRunsControl({
                         variant="ghost-muted"
                         aria-label={gt`Edit queued message`}
                         disabled={
+                          !props.canOperateThread ||
                           item.runId === null ||
                           !item.editable ||
                           busyRunId !== null ||
@@ -506,7 +514,9 @@ export function QueuedRunsControl({
                           size="icon-xs"
                           variant="ghost-muted"
                           aria-label={gt`Remove queued message`}
-                          disabled={item.runId === null || busyRunId !== null}
+                          disabled={
+                            !props.canOperateThread || item.runId === null || busyRunId !== null
+                          }
                           onClick={() => {
                             if (item.runId !== null) void remove(item.runId);
                           }}

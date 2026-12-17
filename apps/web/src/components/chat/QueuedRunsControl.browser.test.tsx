@@ -204,6 +204,36 @@ it("keeps the send shortcut without sending while editing the first queued messa
   await expect.element(moveDown).not.toBeInTheDocument();
 });
 
+it("disables queued actions and shortcuts when the thread becomes read-only", async () => {
+  setup();
+  const edit = vi.fn();
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    canPromoteToSteer: true,
+    queuedRuns: [
+      {
+        run: { id: RunId.make("run:queued"), userMessageId: "message:queued" },
+        text: "Keep for later",
+        attachments: [],
+        stopBlocksPromotion: false,
+      },
+    ],
+  };
+  const ref = createRef<QueuedRunsControlHandle>();
+  await using screen = await renderQueue({ ref, onEditQueuedRun: edit });
+  await expect.element(page.getByRole("button", { name: "Send now" })).toBeEnabled();
+  await screen.rerender(
+    <QueuedRunsControl {...baseProps} ref={ref} onEditQueuedRun={edit} canOperateThread={false} />,
+  );
+  await expect.element(page.getByRole("button", { name: "Send now" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Edit queued message" })).toBeDisabled();
+  await expect.element(page.getByRole("button", { name: "Remove queued message" })).toBeDisabled();
+  expect(ref.current?.steerNext(false)).toBe(true);
+  expect(ref.current?.editLatest(false)).toBe(false);
+  expect(edit).not.toHaveBeenCalled();
+  expect(state.commandCalls).toBe(0);
+});
+
 it("shows a queued code fragment with its first line's indentation", async () => {
   setup();
   const fragment = "  retries: 3\n  timeout: 30";
