@@ -19,7 +19,7 @@ import type { ReactNode } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../test/render";
+import { act, render } from "../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
 import { FailoverReconcileBannerSlot } from "./control/FailoverReconcileBannerSlot";
@@ -1012,6 +1012,46 @@ describe("phase 2 inline slots", () => {
         expect(screen.container.textContent).toBe("");
       });
 
+      it("discards a derived pool when read permission is revoked, even after it returns", async () => {
+        using _state = seedPhase2({});
+        const mayRead = Atom.make(true).pipe(Atom.keepAlive);
+        let answer = true;
+        const getStatus = fakeCommand(
+          () =>
+            answer
+              ? Effect.succeed({
+                  threadId,
+                  providerDriver: claude,
+                  activeHandleId: workHandle,
+                  accountEpoch: AccountEpoch.make(2),
+                  humanFloorEpoch: AccountEpoch.make(2),
+                  activeRunId: null,
+                  state: "BOUND" as const,
+                  cooldowns: [],
+                  updatedAt: "2026-12-16T12:00:00.000Z",
+                })
+              : Effect.fail(new FakeRpcError({ reason: "offline" })),
+          mayRead,
+        );
+        await using screen = await renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+            threadId={threadId}
+            commands={{ getStatus: getStatus.command, switchHumanAccount: rejectSwitch().command }}
+          />,
+        );
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+
+        await act(() => appAtomRegistry.set(mayRead, false));
+        expect(screen.container.textContent).toBe("");
+        answer = false;
+        await act(() => appAtomRegistry.set(mayRead, true));
+        await expect.poll(() => getStatus.calls).toHaveLength(2);
+        expect(screen.container.textContent).toBe("");
+      });
+
       it("renders nothing from the settings slot without an explicit thread", async () => {
         using _state = seedPhase2({});
         await using screen = await renderSlot(
@@ -1061,6 +1101,53 @@ describe("phase 2 inline slots", () => {
       expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId: webhookTaskId } }]);
       expect(appAtomRegistry.get(phase2AutomationEventsAtom)).toEqual([]);
       expect(screen.getByText(/^On /).elements()).toHaveLength(0);
+    });
+
+    it("drops a webhook memory badge when its environment or permission changes", async () => {
+      using _state = seedPhase2({});
+      const taskId = ScheduledTaskId.make("task:webhook");
+      const otherEnvironmentId = EnvironmentId.make("environment:phase2-other");
+      const mayRead = Atom.make(true).pipe(Atom.keepAlive);
+      let answer = true;
+      const readJobMemory = fakeCommand(
+        (input: { readonly taskId: ScheduledTaskId }) =>
+          answer
+            ? Effect.succeed({
+                taskId: input.taskId,
+                contentMd: "last delivery: ok",
+                byteLen: 1_024,
+                maxBytes: 32_768,
+                updatedAt: "2026-12-16T12:00:00.000Z",
+              })
+            : Effect.fail(new FakeRpcError({ reason: "offline" })),
+        mayRead,
+      );
+      const badge = (target: EnvironmentId) => (
+        <ScheduledTaskMemoryBadge
+          environmentId={target}
+          task={{ id: taskId, schedule: { type: "webhook", signature: null } }}
+          commands={{ readJobMemory: readJobMemory.command }}
+        />
+      );
+      await using screen = await renderSlot(badge(environmentId));
+      await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
+      answer = false;
+
+      // The same task id in another environment must not inherit this one's memory.
+      await screen.rerender(
+        <AppAtomRegistryProvider>{badge(otherEnvironmentId)}</AppAtomRegistryProvider>,
+      );
+      await expect.poll(() => readJobMemory.calls).toHaveLength(2);
+      expect(screen.container.textContent).toBe("");
+
+      await screen.rerender(
+        <AppAtomRegistryProvider>{badge(environmentId)}</AppAtomRegistryProvider>,
+      );
+      await expect.poll(() => readJobMemory.calls).toHaveLength(3);
+      await act(() => appAtomRegistry.set(mayRead, false));
+      await act(() => appAtomRegistry.set(mayRead, true));
+      await expect.poll(() => readJobMemory.calls).toHaveLength(4);
+      expect(screen.container.textContent).toBe("");
     });
 
     it("hides a webhook task's memory badge without read permission", async () => {

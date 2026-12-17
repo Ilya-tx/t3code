@@ -91,7 +91,9 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
     if (seededDrivers.has(instance.driver)) continue;
     groups.set(instance.driver, [...(groups.get(instance.driver) ?? []), instance]);
   }
-  const threadId = props.threadId;
+  // Derived rows unmount on revocation so a status read under an old grant is never shown again.
+  const mayRead = useAtomValue(props.commands.getStatus.permissionAtom(props.environmentId));
+  const threadId = mayRead ? props.threadId : undefined;
   const derived =
     threadId === undefined ? [] : [...groups.values()].filter((group) => group.length >= 2);
   if (pools.length === 0 && derived.length === 0) return null;
