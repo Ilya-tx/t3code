@@ -532,6 +532,25 @@ const saveSecretRef = (
 const requireConsumeMany = (service: SecretRequests.SecretRequests["Service"]) =>
   service.consumeMany ?? assert.fail("expected SecretRequests.consumeMany");
 
+/** Overrides wall-clock reads without advancing the layer's background sweep timer. */
+const withClockAt =
+  (nowMs: () => number) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Clock.clockWith((clock) => {
+      const currentNanos = () => BigInt(nowMs()) * 1_000_000n;
+      return effect.pipe(
+        Effect.provideService(Clock.Clock, {
+          currentTimeMillisUnsafe: nowMs,
+          currentTimeMillis: Effect.sync(nowMs),
+          currentTimeNanosUnsafe: currentNanos,
+          currentTimeNanos: Effect.sync(currentNanos),
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          sleep: (duration) => clock.sleep(duration),
+        }),
+      );
+    });
+
 const singleFile = (saved: { readonly file: string } | { readonly files: unknown }) =>
   "file" in saved ? saved.file : assert.fail("expected a single file");
 
@@ -705,16 +724,17 @@ it.effect("consumeMany refuses an expired later ref while leaving earlier fresh 
           turnItemId,
           secret: "ghp_fresh_earlier",
         });
-        yield* TestClock.setTime(SECRET_FILE_TTL_MS + 1);
 
-        const failed = yield* consumeMany({ refs: [freshRef, expiredRef], projectId }).pipe(
-          Effect.flip,
-        );
-        assert.equal(failed.reason, "ref_expired");
+        yield* Effect.gen(function* () {
+          const failed = yield* consumeMany({ refs: [freshRef, expiredRef], projectId }).pipe(
+            Effect.flip,
+          );
+          assert.equal(failed.reason, "ref_expired");
 
-        assert.equal(yield* service.consume({ ref: freshRef, projectId }), "ghp_fresh_earlier");
-        const gone = yield* service.consume({ ref: expiredRef, projectId }).pipe(Effect.flip);
-        assert.equal(gone.reason, "ref_unavailable");
+          assert.equal(yield* service.consume({ ref: freshRef, projectId }), "ghp_fresh_earlier");
+          const gone = yield* service.consume({ ref: expiredRef, projectId }).pipe(Effect.flip);
+          assert.equal(gone.reason, "ref_unavailable");
+        }).pipe(withClockAt(() => SECRET_FILE_TTL_MS + 1));
       }),
     { extraTurnItemIds: [turnItemId2] },
   ),
@@ -955,6 +975,7 @@ it.effect(
     Effect.gen(function* () {
       let expireFailStoreName: string | undefined = undefined;
       let expireFailedOnce = false;
+      let expireNowMs = SECRET_FILE_TTL_MS;
       yield* withService(
         ({ service, storedNames }) =>
           Effect.gen(function* () {
@@ -970,18 +991,20 @@ it.effect(
               turnItemId: turnItemId2,
               secret: "ghp_fresh_second",
             });
-            // Advance to exact TTL first so scheduled hourly sweeps settle before holding consumeLock.
-            yield* TestClock.setTime(SECRET_FILE_TTL_MS);
             expireFailStoreName = storeNameFor(ref2);
 
-            const failed = yield* consumeMany({ refs: [ref1, ref2], projectId }).pipe(Effect.flip);
-            assert.equal(failed.reason, "consume_failed");
-            assert.notInclude(yield* storedNames, storeNameFor(ref1));
-            assert.equal(
-              (yield* service.consume({ ref: ref1, projectId }).pipe(Effect.flip)).reason,
-              "ref_unavailable",
-            );
-            assert.equal(yield* service.consume({ ref: ref2, projectId }), "ghp_fresh_second");
+            yield* Effect.gen(function* () {
+              const failed = yield* consumeMany({ refs: [ref1, ref2], projectId }).pipe(
+                Effect.flip,
+              );
+              assert.equal(failed.reason, "consume_failed");
+              assert.notInclude(yield* storedNames, storeNameFor(ref1));
+              assert.equal(
+                (yield* service.consume({ ref: ref1, projectId }).pipe(Effect.flip)).reason,
+                "ref_unavailable",
+              );
+              assert.equal(yield* service.consume({ ref: ref2, projectId }), "ghp_fresh_second");
+            }).pipe(withClockAt(() => expireNowMs));
           }),
         {
           extraTurnItemIds: [turnItemId2],
@@ -989,13 +1012,15 @@ it.effect(
             ...real,
             remove: (name) =>
               expireFailStoreName === name && !expireFailedOnce
-                ? Effect.gen(function* () {
+                ? Effect.suspend(() => {
                     expireFailedOnce = true;
-                    yield* TestClock.setTime(SECRET_FILE_TTL_MS + 1);
-                    return yield* new ServerSecretStore.SecretStoreRemoveError({
-                      resource: `secret ${name}`,
-                      cause: new Error("EIO after first ref expired"),
-                    });
+                    expireNowMs = SECRET_FILE_TTL_MS + 1;
+                    return Effect.fail(
+                      new ServerSecretStore.SecretStoreRemoveError({
+                        resource: `secret ${name}`,
+                        cause: new Error("EIO after first ref expired"),
+                      }),
+                    );
                   })
                 : real.remove(name),
           }),
