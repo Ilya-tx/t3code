@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import * as Guard from "../../guard/Guard.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../mcp/McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
@@ -205,7 +206,11 @@ const seedEdgeAndThread = Effect.fnUntraced(function* (input: {
   readonly projectId: ProjectId;
   readonly activeGuardPolicy?: "allow" | "ask" | "deny";
   readonly childCeiling?: string;
-  readonly toolOverrides?: { readonly mcpServers?: Record<string, boolean> };
+  readonly runtimeMode?: string;
+  readonly interactionMode?: string;
+  readonly toolOverrides?: unknown;
+  readonly linkOrigin?: unknown;
+  readonly rawPayloadJson?: string;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const nowIso = DateTime.formatIso(yield* DateTime.now);
@@ -237,6 +242,13 @@ const seedEdgeAndThread = Effect.fnUntraced(function* (input: {
       ${nowIso}
     )
   `;
+  const payloadJson =
+    input.rawPayloadJson ??
+    JSON.stringify({
+      worktreePath: "/repo/apps/server",
+      ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
+      ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+    });
   yield* sql`
     INSERT INTO orchestration_v2_projection_threads (
       thread_id,
@@ -256,20 +268,31 @@ const seedEdgeAndThread = Effect.fnUntraced(function* (input: {
       ${input.projectId},
       'Host Secret Child',
       'codex',
-      'auto-accept-edits',
-      'default',
+      ${input.runtimeMode ?? "auto-accept-edits"},
+      ${input.interactionMode ?? "default"},
       NULL,
       ${nowIso},
       ${nowIso},
       NULL,
       NULL,
-      ${JSON.stringify({
-        worktreePath: "/repo/apps/server",
-        ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
-      })}
+      ${payloadJson}
     )
   `;
 });
+
+const makeGuardLayer = (
+  checkMcp: Guard.Guard["Service"]["checkMcp"] = () => Effect.succeed({ verdict: "allow" }),
+) =>
+  Layer.succeed(
+    Guard.Guard,
+    Guard.Guard.of({
+      active: Effect.succeed(true),
+      instructions: () => Effect.succeed(""),
+      check: () => Effect.succeed({ verdict: "allow" }),
+      answered: () => Effect.succeed({ verdict: "allow" }),
+      checkMcp,
+    }),
+  );
 
 const makeInMemorySecretRequests = (
   entries: ReadonlyArray<{
@@ -277,10 +300,30 @@ const makeInMemorySecretRequests = (
     readonly projectId: ProjectId;
     readonly value: string;
   }>,
+  options?: { readonly omitConsumeMany?: boolean },
 ) => {
   const store = new Map<SecretRef, { readonly projectId: ProjectId; readonly value: string }>(
     entries.map((entry) => [entry.ref, { projectId: entry.projectId, value: entry.value }]),
   );
+  const consumeMany: NonNullable<SecretRequests.SecretRequests["Service"]["consumeMany"]> = ({
+    refs,
+    projectId,
+  }) =>
+    Effect.suspend(() => {
+      const uniqueRefs = Array.from(new Set(refs));
+      const resolved = new Map<SecretRef, string>();
+      for (const ref of uniqueRefs) {
+        const entry = store.get(ref);
+        if (entry === undefined || entry.projectId !== projectId || entry.value.length === 0) {
+          return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+        }
+        resolved.set(ref, entry.value);
+      }
+      for (const ref of uniqueRefs) {
+        store.delete(ref);
+      }
+      return Effect.succeed(resolved as ReadonlyMap<SecretRef, string>);
+    });
   const layer = Layer.succeed(
     SecretRequests.SecretRequests,
     SecretRequests.SecretRequests.of({
@@ -295,6 +338,7 @@ const makeInMemorySecretRequests = (
           store.delete(ref);
           return Effect.succeed(entry.value);
         }),
+      ...(options?.omitConsumeMany === true ? {} : { consumeMany }),
       saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
       savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
     }),
@@ -369,6 +413,11 @@ describe("HostStdioSecretMcpExecutor", () => {
           issuedAt: 0,
         });
 
+        const guardCalls: Array<{
+          readonly threadId: ThreadId;
+          readonly server: string;
+          readonly tool: string;
+        }> = [];
         const controlLayer = Phase2Layers.layerControl.pipe(
           Layer.provide(HostStdioSecretMcpExecutor.layer),
           Layer.provideMerge(
@@ -376,6 +425,14 @@ describe("HostStdioSecretMcpExecutor", () => {
               SqlitePersistence.layerMemory,
               settingsLayer,
               secretRequests.layer,
+              makeGuardLayer((input) => {
+                guardCalls.push({
+                  threadId: input.threadId,
+                  server: input.server,
+                  tool: input.tool,
+                });
+                return Effect.succeed({ verdict: "allow" });
+              }),
               canaryEnvLayer,
               NodeServices.layer,
             ),
@@ -408,6 +465,9 @@ describe("HostStdioSecretMcpExecutor", () => {
           assert.isFalse(first.isFailure, JSON.stringify(first));
           assert.strictEqual(yield* readSpawnCount(countPath), 1);
           assert.isFalse(secretRequests.hasRef(secretRef));
+          assert.deepStrictEqual(guardCalls, [
+            { threadId: childId, server: serverName, tool: "read_release_status" },
+          ]);
 
           const pidText = yield* fs.readFileString(pidPath);
           const childPid = Number(pidText.trim());
@@ -625,7 +685,9 @@ describe("HostStdioSecretMcpExecutor", () => {
               ),
             ),
           ),
-          Layer.provideMerge(Layer.mergeAll(SqlitePersistence.layerMemory, secretRequests.layer)),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, secretRequests.layer, makeGuardLayer()),
+          ),
         );
 
         yield* Effect.gen(function* () {
@@ -750,20 +812,23 @@ describe("HostStdioSecretMcpExecutor", () => {
         const projectId = ProjectId.make("project-host-stdio-failures");
         const parentId = ThreadId.make("thread-host-fail-parent");
         const childId = ThreadId.make("thread-host-fail-child");
-        const secretHex = "eeee1111222233334444555566667777";
-        const secretRef = SecretRef.make(`secret-ref:${secretHex}`);
         const syntheticSecret = "synthetic-failure-secret-9944";
 
-        const resolverLayer = Layer.succeed(
-          SecretResolverCore.SecretResolver,
-          SecretResolverCore.SecretResolver.of({
-            read: (refs) =>
-              Effect.succeed(
-                refs.map((r) => (r.reference === secretRef ? syntheticSecret : undefined)),
-              ),
-            invalidate: () => Effect.void,
-            label: (provider) => Effect.succeed(provider),
-          }),
+        const secretRefFor = (index: number) =>
+          SecretRef.make(`secret-ref:eeee111122223333444455556666770${index}`);
+        const failServers = [
+          "rpc-error",
+          "tool-error",
+          "stderr-crash",
+          "hung-server",
+          "oversized-server",
+        ] as const;
+        const secretRequests = makeInMemorySecretRequests(
+          failServers.map((_, index) => ({
+            ref: secretRefFor(index),
+            projectId,
+            value: syntheticSecret,
+          })),
         );
 
         const serverFor = (mode: string) => ({
@@ -793,7 +858,9 @@ describe("HostStdioSecretMcpExecutor", () => {
               maxStdoutBytes: 256 * 1024,
             }).pipe(Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer))),
           ),
-          Layer.provideMerge(Layer.mergeAll(SqlitePersistence.layerMemory, resolverLayer)),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, secretRequests.layer, makeGuardLayer()),
+          ),
         );
 
         yield* Effect.gen(function* () {
@@ -806,20 +873,15 @@ describe("HostStdioSecretMcpExecutor", () => {
             projectId,
           });
 
-          for (const serverName of [
-            "rpc-error",
-            "tool-error",
-            "stderr-crash",
-            "hung-server",
-            "oversized-server",
-          ] as const) {
+          for (const [index, serverName] of failServers.entries()) {
+            const ref = secretRefFor(index);
             const opId = OperationId.make(`op-fail-${serverName}`);
             const err = yield* control
               .execSecretMcp({
                 threadId: childId,
                 serverName,
                 toolName: "read_status",
-                secretRefs: [secretRef],
+                secretRefs: [ref],
                 operationId: opId,
                 effectClass: "READ_ONLY",
               })
@@ -827,7 +889,7 @@ describe("HostStdioSecretMcpExecutor", () => {
 
             assert.strictEqual(err._tag, "AuthorityDeniedError", serverName);
             assert.notInclude(JSON.stringify(err), syntheticSecret, serverName);
-            assert.notInclude(JSON.stringify(err), secretHex, serverName);
+            assert.notInclude(JSON.stringify(err), ref.slice("secret-ref:".length), serverName);
 
             const receiptRows = yield* sql<{ readonly count: number }>`
               SELECT COUNT(*) AS count
@@ -847,5 +909,336 @@ describe("HostStdioSecretMcpExecutor", () => {
           }
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "closes live secret execution blockers: Guard deny/ask/missing, real thread mode/override/absent/linked checks, atomic multi-ref non-burn, and no SecretResolver secret-ref fallback",
+    () =>
+      Effect.gen(function* () {
+        const { scriptPath, countPath, pidPath } = yield* writeFakeStdioServer();
+        const projectId = ProjectId.make("project-host-blockers");
+        const otherProjectId = ProjectId.make("project-host-blockers-other");
+        const parentId = ThreadId.make("thread-blockers-parent");
+        const refA = SecretRef.make("secret-ref:1234567890abcdef1234567890abcdef");
+        const refB = SecretRef.make("secret-ref:abcdef1234567890abcdef1234567890");
+        const refForeign = SecretRef.make("secret-ref:fedcba0987654321fedcba0987654321");
+
+        const settingsLayer = ServerSettings.layerTest({
+          mcpServers: {
+            [McpServerName.make("single-slot")]: {
+              enabled: true,
+              transport: {
+                type: "stdio",
+                command: process.execPath,
+                args: [scriptPath, "ok", countPath, pidPath],
+                env: [{ name: "SYNTHETIC_API_TOKEN", value: "", sensitive: true }],
+              },
+            },
+            [McpServerName.make("pinned-pair")]: {
+              enabled: true,
+              transport: {
+                type: "stdio",
+                command: process.execPath,
+                args: [scriptPath, "ok", countPath, pidPath],
+                env: [
+                  { name: "SYNTHETIC_API_TOKEN", value: refA, sensitive: true },
+                  { name: "SYNTHETIC_SECONDARY_TOKEN", value: refForeign, sensitive: true },
+                ],
+              },
+            },
+          },
+        });
+
+        // 1. Guard deny & ask refuse target without burning secretRefs or spawning.
+        for (const verdict of ["deny", "ask"] as const) {
+          const secretRequests = makeInMemorySecretRequests([
+            { ref: refA, projectId, value: "synthetic-token-alpha-9182" },
+          ]);
+          const seenTargets: Array<string> = [];
+          const layer = ControlService.layer.pipe(
+            Layer.provideMerge(
+              HostStdioSecretMcpExecutor.layer.pipe(
+                Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer)),
+              ),
+            ),
+            Layer.provideMerge(
+              Layer.mergeAll(
+                SqlitePersistence.layerMemory,
+                secretRequests.layer,
+                makeGuardLayer(({ server, tool }) => {
+                  seenTargets.push(`${server}/${tool}`);
+                  return Effect.succeed({
+                    verdict,
+                    ruleId: `rule-${verdict}`,
+                    reason: `blocked by ${verdict}`,
+                  });
+                }),
+              ),
+            ),
+          );
+          yield* Effect.gen(function* () {
+            const control = yield* ControlService.TaskControlService;
+            const childId = ThreadId.make(`thread-guard-${verdict}`);
+            yield* seedEdgeAndThread({
+              edgeId: ParentEdgeId.make(`edge-guard-${verdict}`),
+              parentThreadId: parentId,
+              childThreadId: childId,
+              projectId,
+            });
+            const err = yield* control
+              .execSecretMcp({
+                threadId: childId,
+                serverName: "single-slot",
+                toolName: "read_secret",
+                secretRefs: [refA],
+                operationId: OperationId.make(`op-guard-${verdict}`),
+                effectClass: "READ_ONLY",
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(err._tag, "AuthorityDeniedError", verdict);
+            assert.deepStrictEqual(seenTargets, ["single-slot/read_secret"]);
+            assert.isTrue(secretRequests.hasRef(refA), `${verdict} must not burn secretRef`);
+          }).pipe(Effect.provide(layer));
+        }
+
+        // 2. Missing Guard and missing SecretRequests (even with SecretResolver present!) fail closed.
+        let resolverCalled = false;
+        const unscopedResolverLayer = Layer.succeed(
+          SecretResolverCore.SecretResolver,
+          SecretResolverCore.SecretResolver.of({
+            read: () => {
+              resolverCalled = true;
+              return Effect.succeed(["must-never-be-read"]);
+            },
+            invalidate: () => Effect.void,
+            label: (p) => Effect.succeed(p),
+          }),
+        );
+        const missingServicesLayer = ControlService.layer.pipe(
+          Layer.provideMerge(
+            HostStdioSecretMcpExecutor.layer.pipe(
+              Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer)),
+            ),
+          ),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, makeGuardLayer(), unscopedResolverLayer),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const childId = ThreadId.make("thread-no-secret-requests");
+          yield* seedEdgeAndThread({
+            edgeId: ParentEdgeId.make("edge-no-secret-requests"),
+            parentThreadId: parentId,
+            childThreadId: childId,
+            projectId,
+          });
+          const err = yield* control
+            .execSecretMcp({
+              threadId: childId,
+              serverName: "single-slot",
+              toolName: "read_secret",
+              secretRefs: [refA],
+              operationId: OperationId.make("op-no-secret-requests"),
+              effectClass: "READ_ONLY",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(err._tag, "AuthorityDeniedError");
+          assert.isFalse(resolverCalled, "Must never fall back to generic secret-ref provider");
+        }).pipe(Effect.provide(missingServicesLayer));
+
+        // 2b. Missing Guard service fails closed without burning secretRefs or spawning.
+        const guardMissingRequests = makeInMemorySecretRequests([
+          { ref: refA, projectId, value: "synthetic-token-alpha-9182" },
+        ]);
+        const missingGuardLayer = ControlService.layer.pipe(
+          Layer.provideMerge(
+            HostStdioSecretMcpExecutor.layer.pipe(
+              Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer)),
+            ),
+          ),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, guardMissingRequests.layer),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const childId = ThreadId.make("thread-no-guard");
+          yield* seedEdgeAndThread({
+            edgeId: ParentEdgeId.make("edge-no-guard"),
+            parentThreadId: parentId,
+            childThreadId: childId,
+            projectId,
+          });
+          const err = yield* control
+            .execSecretMcp({
+              threadId: childId,
+              serverName: "single-slot",
+              toolName: "read_secret",
+              secretRefs: [refA],
+              operationId: OperationId.make("op-no-guard"),
+              effectClass: "READ_ONLY",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(err._tag, "AuthorityDeniedError");
+          assert.isTrue(guardMissingRequests.hasRef(refA), "Missing Guard must not burn secretRef");
+        }).pipe(Effect.provide(missingGuardLayer));
+
+        // 3. Multi-ref atomic consumption prevents partial burn when second ref is foreign/missing.
+        const atomicRequests = makeInMemorySecretRequests([
+          { ref: refA, projectId, value: "synthetic-token-alpha-9182" },
+          { ref: refForeign, projectId: otherProjectId, value: "other-project-token" },
+        ]);
+        const atomicLayer = ControlService.layer.pipe(
+          Layer.provideMerge(
+            HostStdioSecretMcpExecutor.layer.pipe(
+              Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer)),
+            ),
+          ),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, atomicRequests.layer, makeGuardLayer()),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const childId = ThreadId.make("thread-atomic-multiref");
+          yield* seedEdgeAndThread({
+            edgeId: ParentEdgeId.make("edge-atomic-multiref"),
+            parentThreadId: parentId,
+            childThreadId: childId,
+            projectId,
+          });
+          const err = yield* control
+            .execSecretMcp({
+              threadId: childId,
+              serverName: "pinned-pair",
+              toolName: "read_pair",
+              secretRefs: [refA, refForeign],
+              operationId: OperationId.make("op-atomic-partial-burn"),
+              effectClass: "READ_ONLY",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(err._tag, "AuthorityDeniedError");
+          assert.isTrue(atomicRequests.hasRef(refA), "First ref must not be partially burned");
+          assert.isTrue(atomicRequests.hasRef(refForeign), "Foreign ref must remain untouched");
+        }).pipe(Effect.provide(atomicLayer));
+
+        // 4. Thread record validation: approval-required, plan, malformed overrides, malformed payload, linked, absent.
+        const modeRequests = makeInMemorySecretRequests([
+          { ref: refB, projectId, value: "synthetic-token-beta-4455" },
+        ]);
+        const modeLayer = ControlService.layer.pipe(
+          Layer.provideMerge(
+            HostStdioSecretMcpExecutor.layer.pipe(
+              Layer.provide(Layer.mergeAll(settingsLayer, NodeServices.layer)),
+            ),
+          ),
+          Layer.provideMerge(
+            Layer.mergeAll(SqlitePersistence.layerMemory, modeRequests.layer, makeGuardLayer()),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const sql = yield* SqlClient.SqlClient;
+          const badThreads: ReadonlyArray<{
+            readonly label: string;
+            readonly childId: ThreadId;
+            readonly seedThread: boolean;
+            readonly runtimeMode?: string;
+            readonly interactionMode?: string;
+            readonly toolOverrides?: unknown;
+            readonly linkOrigin?: unknown;
+            readonly rawPayloadJson?: string;
+          }> = [
+            {
+              label: "approval-required runtime mode",
+              childId: ThreadId.make("thread-bad-approval"),
+              seedThread: true,
+              runtimeMode: "approval-required",
+            },
+            {
+              label: "plan interaction mode",
+              childId: ThreadId.make("thread-bad-plan"),
+              seedThread: true,
+              interactionMode: "plan",
+            },
+            {
+              label: "malformed toolOverrides",
+              childId: ThreadId.make("thread-bad-overrides"),
+              seedThread: true,
+              toolOverrides: { mcpServers: "not-a-record" },
+            },
+            {
+              label: "malformed payload JSON",
+              childId: ThreadId.make("thread-bad-json"),
+              seedThread: true,
+              rawPayloadJson: "{broken-json",
+            },
+            {
+              label: "linked thread origin",
+              childId: ThreadId.make("thread-bad-linked"),
+              seedThread: true,
+              linkOrigin: { sessionId: "link-1", label: "peer", access: "full-access" },
+            },
+            {
+              label: "absent thread row",
+              childId: ThreadId.make("thread-bad-absent"),
+              seedThread: false,
+            },
+          ];
+
+          for (const [idx, tc] of badThreads.entries()) {
+            const edgeId = ParentEdgeId.make(`edge-bad-thread-${idx}`);
+            if (tc.seedThread) {
+              yield* seedEdgeAndThread({
+                edgeId,
+                parentThreadId: parentId,
+                childThreadId: tc.childId,
+                projectId,
+                ...(tc.runtimeMode === undefined ? {} : { runtimeMode: tc.runtimeMode }),
+                ...(tc.interactionMode === undefined
+                  ? {}
+                  : { interactionMode: tc.interactionMode }),
+                ...(tc.toolOverrides === undefined ? {} : { toolOverrides: tc.toolOverrides }),
+                ...(tc.linkOrigin === undefined ? {} : { linkOrigin: tc.linkOrigin }),
+                ...(tc.rawPayloadJson === undefined ? {} : { rawPayloadJson: tc.rawPayloadJson }),
+              });
+            } else {
+              const nowIso = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+                INSERT INTO phase2_parent_edges (
+                  edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
+                ) VALUES (
+                  ${edgeId}, ${parentId}, ${tc.childId}, 1, 'ACTIVE',
+                  ${encodeAuthority({
+                    explicitWorkspaceGrants: ["/repo/apps/server"],
+                    activeGuardPolicy: "allow",
+                    childCeiling: "auto-accept-edits",
+                    worktreeLease: "/repo/apps/server",
+                    leaseGeneration: LeaseGeneration.make(1),
+                    fullAccessNeverGrantsApproval: true,
+                    deniedOwnerOnlyActions: [...ALL_OWNER_ONLY_ACTIONS],
+                  })},
+                  ${nowIso}
+                )
+              `;
+            }
+            const err = yield* control
+              .execSecretMcp({
+                threadId: tc.childId,
+                serverName: "single-slot",
+                toolName: "read_secret",
+                secretRefs: [refB],
+                operationId: OperationId.make(`op-bad-thread-${idx}`),
+                effectClass: "READ_ONLY",
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(err._tag, "AuthorityDeniedError", tc.label);
+            assert.isTrue(modeRequests.hasRef(refB), `${tc.label} must not burn ref`);
+          }
+        }).pipe(Effect.provide(modeLayer));
+
+        assert.strictEqual(yield* readSpawnCount(countPath), 0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

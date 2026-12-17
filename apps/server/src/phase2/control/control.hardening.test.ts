@@ -34,6 +34,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import * as Guard from "../../guard/Guard.ts";
 import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../mcp/OrchestratorMcpService.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
@@ -83,11 +84,53 @@ const makeTestSecretMcpExecutorLayer = (
     }),
   );
 
+const DEFAULT_HARDENING_PROJECT_ID = ProjectId.make("project-harden-control");
+
+const makeAllowGuardLayer = () =>
+  Layer.succeed(
+    Guard.Guard,
+    Guard.Guard.of({
+      active: Effect.succeed(true),
+      instructions: () => Effect.succeed(""),
+      check: () => Effect.succeed({ verdict: "allow" }),
+      answered: () => Effect.succeed({ verdict: "allow" }),
+      checkMcp: () => Effect.succeed({ verdict: "allow" }),
+    }),
+  );
+
+const makeSyntheticSecretRequestsLayer = (
+  projectId: ProjectId = DEFAULT_HARDENING_PROJECT_ID,
+  value = "synthetic-hardening-secret",
+) =>
+  Layer.succeed(
+    SecretRequests.SecretRequests,
+    SecretRequests.SecretRequests.of({
+      answer: () => Effect.void,
+      savedRef: () => Effect.succeedNone,
+      consume: ({ projectId: reqProjectId }) =>
+        reqProjectId === projectId
+          ? Effect.succeed(value)
+          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+      consumeMany: ({ refs, projectId: reqProjectId }) =>
+        reqProjectId === projectId
+          ? Effect.succeed(new Map(refs.map((ref) => [ref, value])))
+          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+      saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+      savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
+    }),
+  );
+
 const makeControlLayerWithExecutor = (
   execute?: ControlService.SecretMcpExecutor["Service"]["execute"],
 ) =>
   ControlService.layer.pipe(
-    Layer.provideMerge(makeTestSecretMcpExecutorLayer(execute)),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        makeTestSecretMcpExecutorLayer(execute),
+        makeAllowGuardLayer(),
+        makeSyntheticSecretRequestsLayer(),
+      ),
+    ),
     Layer.provideMerge(SqlitePersistence.layerMemory),
   );
 
@@ -98,9 +141,11 @@ const seedEdge = Effect.fnUntraced(function* (input: {
   readonly leaseGeneration?: number;
   readonly state?: ParentEdgeState;
   readonly childCeiling?: string;
+  readonly projectId?: ProjectId;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const leaseGeneration = input.leaseGeneration ?? 1;
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
   const authority: EffectiveAuthority = {
     explicitWorkspaceGrants: ["/repo/apps/server"],
     activeGuardPolicy: "allow",
@@ -126,7 +171,36 @@ const seedEdge = Effect.fnUntraced(function* (input: {
       ${leaseGeneration},
       ${input.state ?? "ACTIVE"},
       ${encodeAuthority(authority)},
-      ${DateTime.formatIso(yield* DateTime.now)}
+      ${nowIso}
+    )
+  `;
+  yield* sql`
+    INSERT OR IGNORE INTO orchestration_v2_projection_threads (
+      thread_id,
+      project_id,
+      title,
+      default_provider,
+      runtime_mode,
+      interaction_mode,
+      active_provider_thread_id,
+      created_at,
+      updated_at,
+      archived_at,
+      deleted_at,
+      payload_json
+    ) VALUES (
+      ${input.childThreadId},
+      ${input.projectId ?? DEFAULT_HARDENING_PROJECT_ID},
+      'Hardening Child Thread',
+      'codex',
+      'auto-accept-edits',
+      'default',
+      NULL,
+      ${nowIso},
+      ${nowIso},
+      NULL,
+      NULL,
+      ${JSON.stringify({ worktreePath: "/repo/apps/server" })}
     )
   `;
 });
@@ -710,7 +784,7 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
   );
 
   it.effect(
-    "execSecretMcp resolves secrets via SecretResolver, hashes real executor output, scrubs sensitive provenance, and avoids duplicate execution on replay",
+    "execSecretMcp resolves secrets via project-bound SecretRequests, hashes real executor output, scrubs sensitive provenance, and avoids duplicate execution on replay",
     () =>
       Effect.gen(function* () {
         const secretHex = "00112233445566778899aabbccddeeff";
@@ -726,15 +800,21 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
         let executionCount = 0;
         let receivedSecretValue: string | undefined;
 
-        const resolverLayer = Layer.succeed(
-          SecretResolverCore.SecretResolver,
-          SecretResolverCore.SecretResolver.of({
-            read: (refs) =>
-              Effect.succeed(
-                refs.map((r) => (r.reference === secretRef ? rawSecretValue : undefined)),
-              ),
-            invalidate: () => Effect.void,
-            label: (provider) => Effect.succeed(provider),
+        const secretRequestsLayer = Layer.succeed(
+          SecretRequests.SecretRequests,
+          SecretRequests.SecretRequests.of({
+            answer: () => Effect.void,
+            savedRef: () => Effect.succeedNone,
+            consume: ({ ref, projectId }) =>
+              ref === secretRef && projectId === DEFAULT_HARDENING_PROJECT_ID
+                ? Effect.succeed(rawSecretValue)
+                : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+            consumeMany: ({ refs, projectId }) =>
+              projectId === DEFAULT_HARDENING_PROJECT_ID && refs.every((r) => r === secretRef)
+                ? Effect.succeed(new Map([[secretRef, rawSecretValue]]))
+                : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+            saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+            savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
           }),
         );
 
@@ -749,7 +829,9 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
         });
 
         const layer = ControlService.layer.pipe(
-          Layer.provideMerge(Layer.mergeAll(executorLayer, resolverLayer)),
+          Layer.provideMerge(
+            Layer.mergeAll(executorLayer, secretRequestsLayer, makeAllowGuardLayer()),
+          ),
           Layer.provideMerge(SqlitePersistence.layerMemory),
         );
 
@@ -1681,20 +1763,17 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
                 }),
               ),
             ).pipe(Layer.provide(base));
-            const resolverStubLayer = Layer.succeed(
-              SecretResolverCore.SecretResolver,
-              SecretResolverCore.SecretResolver.of({
-                read: (refs) => Effect.succeed(refs.map(() => "wt-live-secret-token")),
-                invalidate: () => Effect.void,
-                label: (p) => Effect.succeed(p),
-              }),
+            const secretRequestsStubLayer = makeSyntheticSecretRequestsLayer(
+              ProjectId.make("project-worktree-isolation"),
+              "wt-live-secret-token",
             );
             const executorLayer = makeTestSecretMcpExecutorLayer();
             const overriddenBase = Layer.mergeAll(
               base,
               gitStubLayer,
               threadLaunchStubLayer,
-              resolverStubLayer,
+              secretRequestsStubLayer,
+              makeAllowGuardLayer(),
               executorLayer,
             );
             const controlLayer = ControlService.layer.pipe(Layer.provideMerge(overriddenBase));
@@ -2119,7 +2198,7 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
   );
 
   it.effect(
-    "execSecretMcp serializes concurrent calls per operationId (at-most-once execution) and fails closed on missing secrets via SecretResolver and SecretRequests",
+    "execSecretMcp serializes concurrent calls per operationId (at-most-once execution), refuses generic SecretResolver fallback, and enforces atomic project-scoped SecretRequests",
     () =>
       Effect.gen(function* () {
         // Part A: 2 concurrent execSecretMcp calls with the same operationId invoke executor exactly once.
@@ -2142,18 +2221,10 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
                   };
                 }),
               ),
-              Layer.succeed(
-                SecretResolverCore.SecretResolver,
-                SecretResolverCore.SecretResolver.of({
-                  read: (refs) =>
-                    Effect.succeed(
-                      refs.map((r) =>
-                        r.reference === validRef ? "concurrent-live-secret" : undefined,
-                      ),
-                    ),
-                  invalidate: () => Effect.void,
-                  label: (p) => Effect.succeed(p),
-                }),
+              makeAllowGuardLayer(),
+              makeSyntheticSecretRequestsLayer(
+                DEFAULT_HARDENING_PROJECT_ID,
+                "concurrent-live-secret",
               ),
             ),
           ),
@@ -2193,9 +2264,11 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           assert.deepStrictEqual(res1.receipt, res2.receipt);
         }).pipe(Effect.scoped, Effect.provide(concurrentLayer));
 
-        // Part B: Missing/unresolved secret in SecretResolver fails closed with AuthorityDeniedError and 0 executor invocations.
+        // Part B: Missing SecretRequests fails closed even when SecretResolver is provided (no unscoped secret-ref fallback),
+        // and multi-ref without consumeMany fails closed without calling consume on any ref.
         const missingRef = SecretRef.make("secret-ref:ffeeddccbbaa99887766554433221100");
         let missingResolverExecCount = 0;
+        let resolverReadCount = 0;
         const missingResolverLayer = ControlService.layer.pipe(
           Layer.provideMerge(
             Layer.mergeAll(
@@ -2203,13 +2276,16 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
                 missingResolverExecCount += 1;
                 return Effect.succeed({ output: "should-not-run" });
               }),
+              makeAllowGuardLayer(),
               Layer.succeed(
                 SecretResolverCore.SecretResolver,
                 SecretResolverCore.SecretResolver.of({
-                  read: (refs) =>
-                    Effect.succeed(
+                  read: (refs) => {
+                    resolverReadCount += 1;
+                    return Effect.succeed(
                       refs.map((r) => (r.reference === validRef ? "present-secret" : undefined)),
-                    ),
+                    );
+                  },
                   invalidate: () => Effect.void,
                   label: (p) => Effect.succeed(p),
                 }),
@@ -2237,7 +2313,7 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
               threadId: childId,
               serverName: "vault-stdio",
               toolName: "read_release_tag",
-              secretRefs: [validRef, missingRef],
+              secretRefs: [validRef],
               operationId: opMissing,
               effectClass: "READ_ONLY",
             })
@@ -2247,6 +2323,7 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
             assert.strictEqual(err.action, "secrets_access");
           }
           assert.strictEqual(missingResolverExecCount, 0);
+          assert.strictEqual(resolverReadCount, 0);
           const countRows = yield* sql<{ readonly count: number }>`
             SELECT COUNT(*) AS count
             FROM phase2_operation_receipts
@@ -2255,10 +2332,12 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           assert.strictEqual(countRows[0]?.count ?? 0, 0);
         }).pipe(Effect.provide(missingResolverLayer));
 
-        // Part C: SecretRequests seam resolves stored secret refs by thread projectId and fails closed on missing refs.
+        // Part C: SecretRequests seam resolves stored secret refs by thread projectId, fails closed on missing refs,
+        // and refuses multi-ref when consumeMany is unavailable without burning the first ref.
         const projectId = ProjectId.make("project-secret-requests-seam");
         const secretRequestSecret = "consumed-secret-request-value-777";
         let secretRequestsExecCount = 0;
+        let singleConsumeCalls = 0;
         let seenSecretValue: string | undefined;
         const secretRequestsLayer = ControlService.layer.pipe(
           Layer.provideMerge(
@@ -2271,15 +2350,18 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
                   provenance: `leaked:${secretRequestSecret}`,
                 });
               }),
+              makeAllowGuardLayer(),
               Layer.succeed(
                 SecretRequests.SecretRequests,
                 SecretRequests.SecretRequests.of({
                   answer: () => Effect.void,
                   savedRef: () => Effect.succeedNone,
-                  consume: ({ ref, projectId: reqProjectId }) =>
-                    ref === validRef && reqProjectId === projectId
+                  consume: ({ ref, projectId: reqProjectId }) => {
+                    singleConsumeCalls += 1;
+                    return ref === validRef && reqProjectId === projectId
                       ? Effect.succeed(secretRequestSecret)
-                      : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
+                      : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+                  },
                   saveToFile: () =>
                     Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
                   savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
@@ -2292,7 +2374,6 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
 
         yield* Effect.gen(function* () {
           const control = yield* ControlService.TaskControlService;
-          const sql = yield* SqlClient.SqlClient;
           const parentId = ThreadId.make("thread-harden-secreq-parent");
           const childId = ThreadId.make("thread-harden-secreq-child");
 
@@ -2300,17 +2381,22 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
             edgeId: ParentEdgeId.make("edge-harden-secreq"),
             parentThreadId: parentId,
             childThreadId: childId,
+            projectId,
           });
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_threads (
-              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-              active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
-            ) VALUES (
-              ${childId}, ${projectId}, 'SecretReq Child', 'codex', 'auto-accept-edits', 'default',
-              NULL, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', NULL, NULL,
-              ${JSON.stringify({ worktreePath: "/repo/apps/server" })}
-            )
-          `;
+
+          const multiNoAtomicErr = yield* control
+            .execSecretMcp({
+              threadId: childId,
+              serverName: "vault-stdio",
+              toolName: "read_release_tag",
+              secretRefs: [validRef, missingRef],
+              operationId: OperationId.make("op-harden-secreq-multi-no-atomic"),
+              effectClass: "READ_ONLY",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(multiNoAtomicErr._tag, "AuthorityDeniedError");
+          assert.strictEqual(singleConsumeCalls, 0);
+          assert.strictEqual(secretRequestsExecCount, 0);
 
           const missingErr = yield* control
             .execSecretMcp({

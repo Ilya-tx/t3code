@@ -21,9 +21,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  type RuntimeMode,
   RuntimeRequestId,
   ScheduledTaskId,
   SecretRef,
+  SecretRequestError,
   ThreadId,
   WS_METHODS,
   WsRpcGroup,
@@ -52,12 +54,14 @@ import { Headers } from "effect/http";
 import { threadCommand, ThreadToolSessionConnector } from "../cli/thread.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
+import * as Guard from "../guard/Guard.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../mcp/McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../mcp/McpToolExposure.ts";
 import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -158,9 +162,11 @@ const seedThread = Effect.fn("Phase2Soak.seedThread")(function* (input: {
   readonly projectId: ProjectId;
   readonly providerDriver: ProviderDriverKind;
   readonly secondOffset: number;
+  readonly runtimeMode?: RuntimeMode;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const ts = isoAtOffset(input.secondOffset);
+  const runtimeMode = input.runtimeMode ?? "full-access";
   const payloadJson = JSON.stringify({
     id: input.threadId,
     projectId: input.projectId,
@@ -171,7 +177,7 @@ const seedThread = Effect.fn("Phase2Soak.seedThread")(function* (input: {
       instanceId: input.providerDriver,
       model: "test-model",
     },
-    runtimeMode: "full-access",
+    runtimeMode,
     interactionMode: "default",
     createdBy: "user",
     creationSource: "web",
@@ -210,7 +216,7 @@ const seedThread = Effect.fn("Phase2Soak.seedThread")(function* (input: {
       ${`Soak ${input.threadId}`},
       ${input.providerDriver},
       ${input.providerDriver},
-      'full-access',
+      ${runtimeMode},
       'default',
       NULL,
       ${ts},
@@ -334,6 +340,77 @@ const seedScheduledTask = Effect.fn("Phase2Soak.seedScheduledTask")(function* (i
   `;
 });
 
+const makeScopedSecretGuard = (allowed: {
+  readonly threadId: ThreadId;
+  readonly server: string;
+  readonly tool: string;
+}) => {
+  const service = Guard.Guard.of({
+    active: Effect.succeed(true),
+    instructions: () => Effect.succeed(""),
+    check: () =>
+      Effect.succeed({
+        verdict: "deny",
+        ruleId: "soak-guard-default-deny",
+        reason: "Direct guard check is denied by default in soak test.",
+      }),
+    answered: () =>
+      Effect.succeed({
+        verdict: "deny",
+        ruleId: "soak-guard-default-deny",
+        reason: "Guard answered fallback is denied by default in soak test.",
+      }),
+    checkMcp: ({ threadId, server, tool }) =>
+      Effect.succeed(
+        threadId === allowed.threadId && server === allowed.server && tool === allowed.tool
+          ? { verdict: "allow" }
+          : {
+              verdict: "deny",
+              ruleId: "soak-mcp-target-deny",
+              reason: `Guard denied MCP target ${server}/${tool} for thread ${threadId}.`,
+            },
+      ),
+  });
+  return Layer.succeed(Guard.Guard, service);
+};
+
+const makeInMemorySecretRequests = (
+  entries: ReadonlyArray<{
+    readonly ref: SecretRef;
+    readonly projectId: ProjectId;
+    readonly value: string;
+  }>,
+) => {
+  const store = new Map<SecretRef, { readonly projectId: ProjectId; readonly value: string }>(
+    entries.map((entry) => [entry.ref, { projectId: entry.projectId, value: entry.value }]),
+  );
+  let consumeCount = 0;
+  const layer = Layer.succeed(
+    SecretRequests.SecretRequests,
+    SecretRequests.SecretRequests.of({
+      answer: () => Effect.void,
+      savedRef: () => Effect.succeedNone,
+      consume: ({ ref, projectId }) =>
+        Effect.suspend(() => {
+          const entry = store.get(ref);
+          if (entry === undefined || entry.projectId !== projectId || entry.value.length === 0) {
+            return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+          }
+          store.delete(ref);
+          consumeCount += 1;
+          return Effect.succeed(entry.value);
+        }),
+      saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+      savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
+    }),
+  );
+  return {
+    layer,
+    hasRef: (ref: SecretRef) => store.has(ref),
+    consumeCount: () => consumeCount,
+  };
+};
+
 const makeSharedInfraLayer = (prefix: string) =>
   Layer.mergeAll(
     SqlitePersistence.layerMemory,
@@ -351,6 +428,7 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
         const serverConfig = yield* ServerConfig.ServerConfig;
 
         const projectId = ProjectId.make("project-soak-internal");
+        const foreignProjectId = ProjectId.make("project-soak-foreign");
         const parentThreadId = ThreadId.make("thread-soak-parent");
         const childThreadId = ThreadId.make("thread-soak-child");
         const antigravityThreadId = ThreadId.make("thread-soak-antigravity");
@@ -360,6 +438,11 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
         const run1 = RunId.make("run-soak-1");
         const run2 = RunId.make("run-soak-2");
         const secretRef = SecretRef.make("secret-ref:a1b2c3d4e5f60718293a4b5c6d7e8f90");
+        const foreignSecretRef = SecretRef.make("secret-ref:0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+        const unconfiguredExecutorRef = SecretRef.make(
+          "secret-ref:1234567890abcdef1234567890abcdef",
+        );
+        const scopedSecretValue = "soak-scoped-deployment-secret-9042";
         const principalId = "principal-soak-coordinator";
         const queryToken = "soak_chaos-v2/token+1";
         const rawSecretToken = "sk-live-soaksecret1234567890abcdef";
@@ -376,12 +459,14 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
           projectId,
           providerDriver: CODEX_DRIVER,
           secondOffset: 3,
+          runtimeMode: "auto-accept-edits",
         });
         yield* seedThread({
           threadId: antigravityThreadId,
           projectId,
           providerDriver: ANTIGRAVITY_DRIVER,
           secondOffset: 4,
+          runtimeMode: "auto-accept-edits",
         });
         yield* seedMessage({
           messageId: "msg-soak-claude",
@@ -414,6 +499,21 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
         const accountPool = new Map<ProviderDriverKind, ReadonlyArray<AccountHandleId>>([
           [CLAUDE_DRIVER, [ACCT_CLAUDE_A, ACCT_CLAUDE_B]],
         ]);
+        const scopedGuard = makeScopedSecretGuard({
+          threadId: childThreadId,
+          server: "vault-stdio",
+          tool: "read_deployment_tag",
+        });
+        const secretRequests = makeInMemorySecretRequests([
+          { ref: secretRef, projectId, value: scopedSecretValue },
+          { ref: foreignSecretRef, projectId: foreignProjectId, value: "foreign-project-secret" },
+          {
+            ref: unconfiguredExecutorRef,
+            projectId,
+            value: "unconfigured-executor-secret",
+          },
+        ]);
+        let secretExecCount = 0;
 
         const buildPhase2Layer = (includeMidQueryBarrier: boolean) =>
           Phase2Layers.layer.pipe(
@@ -421,17 +521,24 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
               Layer.mergeAll(
                 Layer.succeed(SqlClient.SqlClient, sql),
                 Layer.succeed(ServerConfig.ServerConfig, serverConfig),
+                scopedGuard,
+                secretRequests.layer,
                 Layer.succeed(
                   ControlService.SecretMcpExecutor,
                   ControlService.SecretMcpExecutor.of({
                     execute: (input) =>
-                      Effect.succeed({
-                        output: JSON.stringify({
-                          serverName: input.serverName,
-                          toolName: input.toolName,
-                          status: "ok",
-                        }),
-                        provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
+                      Effect.sync(() => {
+                        assert.strictEqual(input.projectId, projectId);
+                        assert.strictEqual(input.resolvedSecrets.get(secretRef), scopedSecretValue);
+                        secretExecCount += 1;
+                        return {
+                          output: JSON.stringify({
+                            serverName: input.serverName,
+                            toolName: input.toolName,
+                            status: "ok",
+                          }),
+                          provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
+                        };
                       }),
                   }),
                 ),
@@ -568,6 +675,48 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
                   .pipe(Effect.flip);
                 assert.strictEqual(deniedOwnerOnly._tag, "AuthorityDeniedError");
 
+                const deniedTarget = yield* control
+                  .execSecretMcp({
+                    threadId: childThreadId,
+                    serverName: "vault-stdio",
+                    toolName: "unexpected_tool",
+                    secretRefs: [secretRef],
+                    operationId: OperationId.make("op-soak-secret-wrong-tool"),
+                    effectClass: "EXTERNAL_SIDE_EFFECT",
+                  })
+                  .pipe(Effect.flip);
+                assert.strictEqual(deniedTarget._tag, "AuthorityDeniedError");
+                assert.isTrue(secretRequests.hasRef(secretRef));
+                assert.strictEqual(secretExecCount, 0);
+
+                const deniedMissingEdge = yield* control
+                  .execSecretMcp({
+                    threadId: antigravityThreadId,
+                    serverName: "vault-stdio",
+                    toolName: "read_deployment_tag",
+                    secretRefs: [secretRef],
+                    operationId: OperationId.make("op-soak-secret-no-edge"),
+                    effectClass: "EXTERNAL_SIDE_EFFECT",
+                  })
+                  .pipe(Effect.flip);
+                assert.strictEqual(deniedMissingEdge._tag, "AuthorityDeniedError");
+                assert.isTrue(secretRequests.hasRef(secretRef));
+                assert.strictEqual(secretExecCount, 0);
+
+                const deniedForeignSecret = yield* control
+                  .execSecretMcp({
+                    threadId: childThreadId,
+                    serverName: "vault-stdio",
+                    toolName: "read_deployment_tag",
+                    secretRefs: [foreignSecretRef],
+                    operationId: OperationId.make("op-soak-secret-foreign-project"),
+                    effectClass: "EXTERNAL_SIDE_EFFECT",
+                  })
+                  .pipe(Effect.flip);
+                assert.strictEqual(deniedForeignSecret._tag, "AuthorityDeniedError");
+                assert.isTrue(secretRequests.hasRef(foreignSecretRef));
+                assert.strictEqual(secretExecCount, 0);
+
                 const execResult = yield* control.execSecretMcp({
                   threadId: childThreadId,
                   serverName: "vault-stdio",
@@ -576,6 +725,10 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
                   operationId: opId,
                   effectClass: "EXTERNAL_SIDE_EFFECT",
                 });
+                assert.isFalse(secretRequests.hasRef(secretRef));
+                assert.strictEqual(secretRequests.consumeCount(), 1);
+                assert.strictEqual(secretExecCount, 1);
+                assert.notInclude(JSON.stringify(execResult), scopedSecretValue);
 
                 const adopted = yield* control.reconcileEdge({
                   edgeId,
@@ -773,6 +926,22 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
             effectClass: "EXTERNAL_SIDE_EFFECT",
           });
           assert.strictEqual(replaySecret.receipt.outcomeHash, persistedOutcomeHash);
+          assert.isFalse(secretRequests.hasRef(secretRef));
+          assert.strictEqual(secretRequests.consumeCount(), 1);
+          assert.strictEqual(secretExecCount, 1);
+
+          const deniedSpentSecret = yield* control
+            .execSecretMcp({
+              threadId: childThreadId,
+              serverName: "vault-stdio",
+              toolName: "read_deployment_tag",
+              secretRefs: [secretRef],
+              operationId: OperationId.make("op-soak-secret-spent"),
+              effectClass: "EXTERNAL_SIDE_EFFECT",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(deniedSpentSecret._tag, "AuthorityDeniedError");
+          assert.strictEqual(secretExecCount, 1);
 
           // D2 persistence: revoked principal stays suppressed after fresh service instantiation.
           const restartSearch = yield* search.queryScoped({
@@ -819,6 +988,35 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
             .pipe(Effect.flip);
           assert.strictEqual(stillDisabled._tag, "AutomationDisabledError");
         }).pipe(Effect.provide(buildPhase2Layer(false)));
+
+        // Without an explicitly provided SecretMcpExecutor, host secret execution stays disabled and fails closed.
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const deniedWithoutExecutor = yield* control
+            .execSecretMcp({
+              threadId: childThreadId,
+              serverName: "vault-stdio",
+              toolName: "read_deployment_tag",
+              secretRefs: [unconfiguredExecutorRef],
+              operationId: OperationId.make("op-soak-no-executor"),
+              effectClass: "EXTERNAL_SIDE_EFFECT",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(deniedWithoutExecutor._tag, "AuthorityDeniedError");
+          assert.isTrue(secretRequests.hasRef(unconfiguredExecutorRef));
+        }).pipe(
+          Effect.provide(
+            Phase2Layers.layerControl.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(SqlClient.SqlClient, sql),
+                  scopedGuard,
+                  secretRequests.layer,
+                ),
+              ),
+            ),
+          ),
+        );
       }).pipe(Effect.scoped, Effect.provide(makeSharedInfraLayer("t3-phase2-soak-"))),
   );
 

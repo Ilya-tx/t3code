@@ -449,6 +449,35 @@ it.effect("a saved answer becomes a one-use ref, and the thread only learns it w
   ),
 );
 
+it.effect(
+  "consumeMany validates all project-bound refs atomically without burning on failure",
+  () =>
+    withService(({ service }) =>
+      Effect.gen(function* () {
+        yield* service.answer({
+          threadId,
+          turnItemId,
+          answer: { type: "save", secret: "ghp_atomic_secret" },
+        });
+        const validRef = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+        const missingRef = SecretRef.make("secret-ref:deadbeefdeadbeefdeadbeefdeadbeef");
+
+        const failed = yield* service.consumeMany!({
+          refs: [validRef, missingRef],
+          projectId,
+        }).pipe(Effect.flip);
+        assert.equal(failed.reason, "ref_unavailable");
+
+        // Valid ref must still be intact and consumable after failed multi-ref batch.
+        const consumed = yield* service.consumeMany!({
+          refs: [validRef],
+          projectId,
+        });
+        assert.equal(consumed.get(validRef), "ghp_atomic_secret");
+      }),
+    ),
+);
+
 it.effect("a secret provider reference is read once and saved like a typed value", () =>
   withService(({ service, dispatched }) =>
     Effect.gen(function* () {

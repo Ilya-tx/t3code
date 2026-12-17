@@ -27,16 +27,13 @@ import {
   type RecordOperationReceiptInput,
   type RecordOperationReceiptResult,
   type RuntimeRequestId,
-  SecretProviderId,
   type SecretRef,
-  SecretReferencePath,
   StaleLeaseError,
   TaskControlError,
   ThreadId,
   ThreadToolOverrides,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
-import * as SecretResolverCore from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -47,6 +44,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
+import * as Guard from "../../guard/Guard.ts";
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import {
@@ -164,9 +163,14 @@ const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   ),
 );
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-const decodeThreadToolOverridesJson = Schema.decodeUnknownOption(
-  Schema.fromJsonString(ThreadToolOverrides),
-);
+const decodeThreadToolOverrides = Schema.decodeUnknownOption(ThreadToolOverrides);
+
+const ALLOWED_SECRET_EXEC_RUNTIME_MODES = new Set<string>([
+  "auto-accept-edits",
+  "auto",
+  "full-access",
+]);
+const ALLOWED_TOOL_OVERRIDE_KEYS = new Set<string>(["mcpServers", "skills"]);
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -309,7 +313,7 @@ const make = Effect.gen(function* () {
   const makeOrchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
   const makeSecretMcpExecutor = yield* Effect.serviceOption(SecretMcpExecutor);
   const makeSecretRequests = yield* Effect.serviceOption(SecretRequests.SecretRequests);
-  const makeSecretResolver = yield* Effect.serviceOption(SecretResolverCore.SecretResolver);
+  const makeGuard = yield* Effect.serviceOption(Guard.Guard);
   const operationLocks = new Map<
     string,
     { readonly semaphore: Semaphore.Semaphore; waiters: number }
@@ -1333,17 +1337,33 @@ const make = Effect.gen(function* () {
       });
     }
 
+    const invocationOption = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    if (Option.isSome(invocationOption)) {
+      const invocation = invocationOption.value;
+      if (invocation.client?.linked === true || invocation.client?.senderThread !== undefined) {
+        return yield* new AuthorityDeniedError({
+          action: "secrets_access",
+          reason: "Linked callers cannot execute host secret MCP tools.",
+          threadId: input.threadId,
+        });
+      }
+      if (invocation.runtimeModeCeiling === "approval-required") {
+        return yield* new AuthorityDeniedError({
+          action: "secrets_access",
+          reason: "Runtime mode ceiling approval-required prohibits secret MCP execution.",
+          threadId: input.threadId,
+        });
+      }
+    }
+
     const executorOption = Option.orElse(
       yield* Effect.serviceOption(SecretMcpExecutor),
       () => makeSecretMcpExecutor,
     );
+    const guardOption = Option.orElse(yield* Effect.serviceOption(Guard.Guard), () => makeGuard);
     const secretRequestsOption = Option.orElse(
       yield* Effect.serviceOption(SecretRequests.SecretRequests),
       () => makeSecretRequests,
-    );
-    const secretResolverOption = Option.orElse(
-      yield* Effect.serviceOption(SecretResolverCore.SecretResolver),
-      () => makeSecretResolver,
     );
 
     return yield* withOperationLock(
@@ -1388,6 +1408,155 @@ const make = Effect.gen(function* () {
                 threadId: input.threadId,
               });
             }
+            if (Option.isNone(guardOption)) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Guard service is unavailable; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            if (Option.isNone(secretRequestsOption)) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason:
+                  "SecretRequests service is unavailable; refusing project-unbound secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+
+            const threadRows = yield* sql<{
+              readonly project_id: string;
+              readonly runtime_mode: string;
+              readonly interaction_mode: string;
+              readonly archived_at: string | null;
+              readonly deleted_at: string | null;
+              readonly payload_json: string;
+            }>`
+              SELECT
+                project_id,
+                runtime_mode,
+                interaction_mode,
+                archived_at,
+                deleted_at,
+                payload_json
+              FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${input.threadId}
+              LIMIT 1
+            `;
+            const threadRow = threadRows[0];
+            if (threadRow === undefined) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Thread record is absent; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            if (threadRow.deleted_at !== null || threadRow.archived_at !== null) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Deleted or archived thread cannot execute secret MCP tools.",
+                threadId: input.threadId,
+              });
+            }
+            if (
+              typeof threadRow.project_id !== "string" ||
+              threadRow.project_id.trim().length === 0
+            ) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason:
+                  "Thread record is missing a valid projectId; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            const projectId = ProjectId.make(threadRow.project_id.trim());
+
+            if (!ALLOWED_SECRET_EXEC_RUNTIME_MODES.has(threadRow.runtime_mode)) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: `Thread runtime mode ${threadRow.runtime_mode} prohibits secret MCP execution.`,
+                threadId: input.threadId,
+              });
+            }
+            if (threadRow.interaction_mode !== "default") {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: `Thread interaction mode ${threadRow.interaction_mode} prohibits secret MCP execution.`,
+                threadId: input.threadId,
+              });
+            }
+
+            const decodedPayload = decodeUnknownJson(threadRow.payload_json);
+            if (Option.isNone(decodedPayload) || !isPlainRecord(decodedPayload.value)) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Thread record payload is malformed; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            const payload = decodedPayload.value;
+            if (
+              payload["projectId"] !== undefined &&
+              payload["projectId"] !== threadRow.project_id
+            ) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Thread record projectId is inconsistent; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            if (
+              payload["runtimeMode"] !== undefined &&
+              payload["runtimeMode"] !== threadRow.runtime_mode
+            ) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Thread record runtimeMode is inconsistent; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            if (
+              payload["interactionMode"] !== undefined &&
+              payload["interactionMode"] !== threadRow.interaction_mode
+            ) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason:
+                  "Thread record interactionMode is inconsistent; refusing secret MCP execution.",
+                threadId: input.threadId,
+              });
+            }
+            if (payload["linkOrigin"] !== undefined && payload["linkOrigin"] !== null) {
+              return yield* new AuthorityDeniedError({
+                action: "secrets_access",
+                reason: "Linked threads cannot execute host secret MCP tools.",
+                threadId: input.threadId,
+              });
+            }
+
+            let toolOverrides: ThreadToolOverrides | undefined;
+            if ("toolOverrides" in payload && payload["toolOverrides"] !== undefined) {
+              const rawOverrides = payload["toolOverrides"];
+              if (
+                !isPlainRecord(rawOverrides) ||
+                Object.keys(rawOverrides).some((key) => !ALLOWED_TOOL_OVERRIDE_KEYS.has(key))
+              ) {
+                return yield* new AuthorityDeniedError({
+                  action: "secrets_access",
+                  reason: "Thread toolOverrides are malformed; refusing secret MCP execution.",
+                  threadId: input.threadId,
+                });
+              }
+              const decodedOverrides = decodeThreadToolOverrides(rawOverrides);
+              if (Option.isNone(decodedOverrides)) {
+                return yield* new AuthorityDeniedError({
+                  action: "secrets_access",
+                  reason: "Thread toolOverrides are malformed; refusing secret MCP execution.",
+                  threadId: input.threadId,
+                });
+              }
+              toolOverrides = decodedOverrides.value;
+            }
 
             const existingRow = yield* findReceiptByOperationId(input.operationId);
             if (existingRow !== undefined) {
@@ -1410,40 +1579,19 @@ const make = Effect.gen(function* () {
                 leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
                 existingReceipt: decoded.value,
                 executor: executorOption.value,
-                projectId: undefined as ProjectId | undefined,
-                toolOverrides: undefined as ThreadToolOverrides | undefined,
+                guard: guardOption.value,
+                secretRequests: secretRequestsOption.value,
+                projectId,
+                toolOverrides,
               };
-            }
-
-            let projectId: ProjectId | undefined;
-            let toolOverrides: ThreadToolOverrides | undefined;
-            const threadRows = yield* sql<{
-              readonly project_id: string;
-              readonly tool_overrides_json: string | null;
-            }>`
-              SELECT
-                project_id,
-                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.toolOverrides') END AS tool_overrides_json
-              FROM orchestration_v2_projection_threads
-              WHERE thread_id = ${input.threadId}
-              LIMIT 1
-            `;
-            const rawProjectId = threadRows[0]?.project_id;
-            if (typeof rawProjectId === "string" && rawProjectId.trim().length > 0) {
-              projectId = ProjectId.make(rawProjectId);
-            }
-            const rawToolOverrides = threadRows[0]?.tool_overrides_json;
-            if (typeof rawToolOverrides === "string") {
-              const decodedOverrides = decodeThreadToolOverridesJson(rawToolOverrides);
-              if (Option.isSome(decodedOverrides)) {
-                toolOverrides = decodedOverrides.value;
-              }
             }
 
             return {
               leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
               existingReceipt: undefined,
               executor: executorOption.value,
+              guard: guardOption.value,
+              secretRequests: secretRequestsOption.value,
               projectId,
               toolOverrides,
             };
@@ -1461,7 +1609,7 @@ const make = Effect.gen(function* () {
           yield* precheck.executor
             .validateTarget({
               threadId: input.threadId,
-              ...(precheck.projectId === undefined ? {} : { projectId: precheck.projectId }),
+              projectId: precheck.projectId,
               ...(precheck.toolOverrides === undefined
                 ? {}
                 : { toolOverrides: precheck.toolOverrides }),
@@ -1483,58 +1631,108 @@ const make = Effect.gen(function* () {
             );
         }
 
-        const resolvedSecrets = new Map<SecretRef, string>();
+        const guardDecision = yield* precheck.guard
+          .checkMcp({
+            threadId: input.threadId,
+            server: input.serverName,
+            tool: input.toolName,
+            args: {},
+          })
+          .pipe(
+            Effect.catchDefect(() =>
+              Effect.succeed({
+                verdict: "deny" as const,
+                ruleId: "guard-error",
+                reason: "Guard check failed unexpectedly.",
+              }),
+            ),
+          );
+        if (guardDecision.verdict !== "allow") {
+          const rawReason =
+            "reason" in guardDecision &&
+            typeof guardDecision.reason === "string" &&
+            guardDecision.reason.trim().length > 0
+              ? guardDecision.reason.trim()
+              : "Guard denied target MCP tool execution.";
+          const safeReason = containsSensitiveMaterial(rawReason, input.secretRefs, new Map())
+            ? "Guard denied target MCP tool execution."
+            : rawReason;
+          return yield* new AuthorityDeniedError({
+            action: "secrets_access",
+            reason: safeReason,
+            threadId: input.threadId,
+          });
+        }
+
         const uniqueSecretRefs = Array.from(new Set(input.secretRefs));
-        if (Option.isSome(secretRequestsOption) || Option.isSome(secretResolverOption)) {
-          const unresolvedRefs: Array<SecretRef> = [];
-          if (Option.isSome(secretRequestsOption) && precheck.projectId !== undefined) {
-            for (const ref of uniqueSecretRefs) {
-              const consumed = yield* secretRequestsOption.value
-                .consume({ ref, projectId: precheck.projectId })
-                .pipe(Effect.catchTags({ SecretRequestError: () => Effect.undefined }));
-              if (typeof consumed === "string" && consumed.length > 0) {
-                resolvedSecrets.set(ref, consumed);
-              } else if (Option.isNone(secretResolverOption)) {
-                return yield* new AuthorityDeniedError({
-                  action: "secrets_access",
-                  reason: "Requested secret reference could not be resolved; refusing execution.",
+        let resolvedSecrets: Map<SecretRef, string>;
+        if (precheck.secretRequests.consumeMany !== undefined) {
+          const consumedMap = yield* precheck.secretRequests
+            .consumeMany({ refs: uniqueSecretRefs, projectId: precheck.projectId })
+            .pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("Failed to atomically consume project-bound secretRefs", {
                   threadId: input.threadId,
-                });
-              } else {
-                unresolvedRefs.push(ref);
-              }
-            }
-          } else {
-            unresolvedRefs.push(...uniqueSecretRefs);
-          }
+                  reason: cause.reason,
+                }),
+              ),
+              Effect.mapError(
+                () =>
+                  new AuthorityDeniedError({
+                    action: "secrets_access",
+                    reason: "Requested secret reference could not be resolved; refusing execution.",
+                    threadId: input.threadId,
+                  }),
+              ),
+            );
+          resolvedSecrets = new Map(consumedMap);
+        } else if (uniqueSecretRefs.length === 1) {
+          const singleRef = uniqueSecretRefs[0]!;
+          const consumed = yield* precheck.secretRequests
+            .consume({ ref: singleRef, projectId: precheck.projectId })
+            .pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("Failed to consume project-bound secretRef", {
+                  threadId: input.threadId,
+                  reason: cause.reason,
+                }),
+              ),
+              Effect.mapError(
+                () =>
+                  new AuthorityDeniedError({
+                    action: "secrets_access",
+                    reason: "Requested secret reference could not be resolved; refusing execution.",
+                    threadId: input.threadId,
+                  }),
+              ),
+            );
+          resolvedSecrets = new Map([[singleRef, consumed]]);
+        } else {
+          return yield* new AuthorityDeniedError({
+            action: "secrets_access",
+            reason:
+              "Atomic multi-secret consumption is unavailable; only a single project-bound secret reference is allowed.",
+            threadId: input.threadId,
+          });
+        }
 
-          if (Option.isSome(secretResolverOption) && unresolvedRefs.length > 0) {
-            const references = unresolvedRefs.map((ref) => ({
-              provider: SecretProviderId.make("secret-ref"),
-              reference: SecretReferencePath.make(ref),
-            }));
-            const values = yield* secretResolverOption.value.read(references);
-            unresolvedRefs.forEach((ref, index) => {
-              const value = values[index];
-              if (typeof value === "string" && value.length > 0) {
-                resolvedSecrets.set(ref, value);
-              }
-            });
-          }
-
-          if (uniqueSecretRefs.some((ref) => !resolvedSecrets.has(ref))) {
-            return yield* new AuthorityDeniedError({
-              action: "secrets_access",
-              reason: "Requested secret reference could not be resolved; refusing execution.",
-              threadId: input.threadId,
-            });
-          }
+        if (
+          uniqueSecretRefs.some((ref) => {
+            const value = resolvedSecrets.get(ref);
+            return typeof value !== "string" || value.length === 0;
+          })
+        ) {
+          return yield* new AuthorityDeniedError({
+            action: "secrets_access",
+            reason: "Requested secret reference could not be resolved; refusing execution.",
+            threadId: input.threadId,
+          });
         }
 
         const execution = yield* precheck.executor
           .execute({
             threadId: input.threadId,
-            ...(precheck.projectId === undefined ? {} : { projectId: precheck.projectId }),
+            projectId: precheck.projectId,
             ...(precheck.toolOverrides === undefined
               ? {}
               : { toolOverrides: precheck.toolOverrides }),
