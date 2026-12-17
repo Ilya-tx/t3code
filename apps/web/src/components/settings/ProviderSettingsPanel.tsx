@@ -31,6 +31,7 @@ import {
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import {
@@ -161,6 +162,37 @@ function accountPoolLabel(
   return custom && !custom.includes("@")
     ? custom
     : (providerClients.get(driver)?.label ?? PROVIDER_DISPLAY_NAMES[driver] ?? String(driver));
+}
+
+/** Numbers repeated labels within a driver so two fallback names stay distinguishable. */
+function accountPoolInstances(
+  rows: ReadonlyArray<{
+    readonly instanceId: ProviderInstanceId;
+    readonly explicitInstance: ProviderInstanceConfig | undefined;
+    readonly driver: ProviderDriverKind;
+  }>,
+) {
+  const seen = new Map<string, number>();
+  return rows.map((row) => {
+    const base = accountPoolLabel(row.explicitInstance, row.driver);
+    const key = `${row.driver}\u0000${base}`;
+    const count = (seen.get(key) ?? 0) + 1;
+    seen.set(key, count);
+    return {
+      instanceId: row.instanceId,
+      driver: row.driver,
+      label: count === 1 ? base : `${base} ${count}`,
+    };
+  });
+}
+
+/** The thread an account pool describes; only a present, unarchived, unheld one is passed. */
+export interface AccountPoolThread {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  /** Idle with no active run; otherwise its pool stays read-only. */
+  readonly idle: boolean;
 }
 
 async function confirmProviderInstanceRemoval(
@@ -339,6 +371,7 @@ interface ProviderSettingsTarget {
   readonly scoped?: boolean;
   readonly environmentIds?: readonly EnvironmentId[];
   readonly projectIds?: readonly ProjectId[];
+  readonly poolThread?: AccountPoolThread | undefined;
 }
 
 export function ProviderSettingsPanel(target: ProviderSettingsTarget) {
@@ -499,6 +532,11 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
               : undefined
           }
           projectIds={target.projectIds ?? []}
+          poolThread={
+            target.poolThread?.environmentId === selectedEnvironment.environmentId
+              ? target.poolThread
+              : undefined
+          }
         />
       ) : null}
     </>
@@ -510,11 +548,13 @@ function RemoteSessionGatedProviderSettings({
   deviceTabs,
   targetInstanceId,
   projectIds,
+  poolThread,
 }: {
   readonly environment: EnvironmentPresentation;
   readonly deviceTabs?: ReactNode;
   readonly targetInstanceId?: ProviderInstanceId | undefined;
   readonly projectIds: readonly ProjectId[];
+  readonly poolThread?: AccountPoolThread | undefined;
 }) {
   const sessionState = useEnvironmentSessionState(environment.environmentId);
   const operateAccess = resolveRemoteOperateAccess({
@@ -529,6 +569,7 @@ function RemoteSessionGatedProviderSettings({
       deviceTabs={deviceTabs}
       targetInstanceId={targetInstanceId}
       projectIds={projectIds}
+      poolThread={poolThread}
     />
   );
 }
@@ -539,12 +580,14 @@ function AccessGatedProviderSettings({
   deviceTabs,
   targetInstanceId,
   projectIds,
+  poolThread,
 }: {
   readonly environment: EnvironmentPresentation;
   readonly operateAccess: ProviderOperateAccess;
   readonly deviceTabs?: ReactNode;
   readonly targetInstanceId?: ProviderInstanceId | undefined;
   readonly projectIds: readonly ProjectId[];
+  readonly poolThread?: AccountPoolThread | undefined;
 }) {
   const access = classifyProviderEnvironmentAccess({
     connectionPhase: environment.connection.phase,
@@ -568,6 +611,7 @@ function AccessGatedProviderSettings({
       deviceTabs={deviceTabs}
       targetInstanceId={targetInstanceId}
       projectIds={projectIds}
+      poolThread={poolThread}
     />
   );
 }
@@ -582,6 +626,7 @@ export function EnvironmentProviderSettings({
   deviceTabs,
   targetInstanceId,
   projectIds = NO_PROJECT_IDS,
+  poolThread,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
@@ -589,6 +634,7 @@ export function EnvironmentProviderSettings({
   readonly targetInstanceId?: ProviderInstanceId | undefined;
   readonly projectIds?: readonly ProjectId[];
   readonly readOnly?: boolean;
+  readonly poolThread?: AccountPoolThread | undefined;
 }) {
   const resolveNow = useMessages();
   const searchableSetting = useSearchableSetting();
@@ -1183,17 +1229,18 @@ export function EnvironmentProviderSettings({
       />
       <Phase2ProviderSettingsSlot
         environmentId={environmentId}
-        readOnly={readOnly}
-        instances={rows.flatMap((row) =>
-          resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver })
-            ? [
-                {
-                  instanceId: row.instanceId,
-                  driver: row.driver,
-                  label: accountPoolLabel(row.explicitInstance, row.driver),
-                },
-              ]
-            : [],
+        readOnly={readOnly || poolThread?.idle === false}
+        threadId={poolThread?.threadId}
+        instances={accountPoolInstances(
+          rows.filter((row) =>
+            poolThread === undefined
+              ? resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver })
+              : resolveProjectProviderInstanceEnabled(
+                  settings,
+                  poolThread.projectId,
+                  row.instanceId,
+                ),
+          ),
         )}
       />
 
