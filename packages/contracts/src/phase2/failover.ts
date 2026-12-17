@@ -93,6 +93,8 @@ export const SwitchHumanAccountInput = Schema.Struct({
   providerDriver: ProviderDriverKind,
   targetHandleId: AccountHandleId,
   activeRunId: Schema.NullOr(RunId),
+  expectedEpoch: Schema.optional(AccountEpoch),
+  expectedHandleId: Schema.optional(AccountHandleId),
 });
 export type SwitchHumanAccountInput = typeof SwitchHumanAccountInput.Type;
 

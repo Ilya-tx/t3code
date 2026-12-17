@@ -1,0 +1,1682 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AccountEpoch,
+  AccountHandleId,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  AuthSessionId,
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  RunId,
+  type ServerProvider,
+  type SwitchHumanAccountInput,
+  ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { Headers } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcServer from "effect/rpc/RpcServer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import { makeMessage, messageUpdatedEvent } from "../../../testkit/PersistenceFixtures.ts";
+import * as RpcAuthorization from "../../auth/RpcAuthorization.ts";
+import * as ServerConfig from "../../config.ts";
+import * as RpcInstrumentation from "../../observability/RpcInstrumentation.ts";
+import { ClaudeProviderCapabilities } from "../../orchestration-v2/Adapters/ClaudeAdapter.ts";
+import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as UsageLimitRecoveryWorker from "../../orchestration-v2/UsageLimitRecoveryWorker.ts";
+import { descriptorOf } from "../../peer/PeerLinks.testkit.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import * as TaskScheduler from "../../scheduling/Scheduler.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as Phase2Layers from "../Phase2Layers.ts";
+import * as Phase2WsHandlers from "../Phase2WsHandlers.ts";
+import * as FailoverService from "./service.ts";
+import * as FailoverTestHooks from "./testHooks.ts";
+
+const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
+const CODEX_DRIVER = ProviderDriverKind.make("codex");
+
+const ACCT_CLAUDE_A = AccountHandleId.make("acct-claude-a");
+const ACCT_CLAUDE_B = AccountHandleId.make("acct-claude-b");
+const ACCT_CLAUDE_C = AccountHandleId.make("acct-claude-c");
+const ACCT_CODEX_A = AccountHandleId.make("acct-codex-a");
+
+const INSTANCE_CLAUDE_A = ProviderInstanceId.make(ACCT_CLAUDE_A);
+const INSTANCE_CLAUDE_B = ProviderInstanceId.make(ACCT_CLAUDE_B);
+const INSTANCE_CLAUDE_C = ProviderInstanceId.make(ACCT_CLAUDE_C);
+const INSTANCE_CODEX_A = ProviderInstanceId.make(ACCT_CODEX_A);
+
+const BASE_TIME = DateTime.makeUnsafe("2026-12-16T12:00:00.000Z");
+
+const phase2TagSet = new Set<string>(Phase2WsHandlers.PHASE2_WS_RPC_TAGS);
+const instrumentedGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
+type InstrumentedRpc = RpcGroup.Rpcs<typeof instrumentedGroup>;
+type Phase2WsRpcTag = (typeof Phase2WsHandlers.PHASE2_WS_RPC_TAGS)[number];
+const phase2RpcGroup = RpcGroup.make(
+  ...Array.from(instrumentedGroup.requests.values()).filter(
+    (rpc): rpc is Extract<InstrumentedRpc, { readonly _tag: Phase2WsRpcTag }> =>
+      phase2TagSet.has(rpc._tag),
+  ),
+);
+
+interface RawRpcExit {
+  readonly _tag: "Success" | "Failure";
+  readonly value?: unknown;
+  readonly cause?: {
+    readonly reasons?: ReadonlyArray<{
+      readonly _tag?: string;
+      readonly error?: { readonly _tag?: string; readonly message?: string };
+    }>;
+  };
+}
+
+const makeAdapter = (
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  model: string,
+  cwd: string,
+  turns: Array<McpToolkitSupport.ScriptedStartedTurn>,
+): ProviderAdapter.ProviderAdapter["Service"] => {
+  const base = McpToolkitSupport.makeScriptedProviderAdapter({
+    instanceId,
+    driver,
+    model,
+    cwd,
+    capabilities: ClaudeProviderCapabilities,
+    turns,
+  });
+  return {
+    ...base,
+    openSession: (input) =>
+      base.openSession(input).pipe(
+        Effect.map((runtime) => ({
+          ...runtime,
+          ensureThread: ({ threadId }) =>
+            runtime.ensureThread({ threadId } as never).pipe(
+              Effect.map((pt) => ({
+                ...pt,
+                id: ProviderThreadId.make(`provider-thread:${instanceId}:${threadId}`),
+                nativeThreadRef: {
+                  driver,
+                  nativeId: `native:${instanceId}:${threadId}`,
+                  strength: "strong" as const,
+                },
+              })),
+            ),
+        })),
+      ),
+  };
+};
+
+const makeStaticSnapshot = (snapshot: ServerProvider): ManagedServerProvider => ({
+  resolveMaintenance: () =>
+    Effect.succeed({ provider: snapshot.driver, packageName: null, update: null }),
+  getSnapshot: Effect.succeed(snapshot),
+  refresh: Effect.succeed(snapshot),
+  streamChanges: Stream.empty,
+  applyUsageLimits: () => Effect.void,
+});
+
+const makeProviderInstanceFixture = (input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly adapter: ProviderAdapter.ProviderAdapter["Service"];
+  readonly enabled?: boolean;
+  readonly installed?: boolean;
+  readonly models?: ReadonlyArray<string>;
+}): ProviderInstance => {
+  const enabled = input.enabled ?? true;
+  const installed = input.installed ?? true;
+  const snapshot: ServerProvider = {
+    instanceId: input.instanceId,
+    driver: input.driver,
+    enabled,
+    installed,
+    status: enabled && installed ? "ready" : "disabled",
+    auth: { status: "authenticated" },
+    version: null,
+    checkedAt: "2026-12-16T12:00:00.000Z",
+    models: (input.models ?? []).map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+  };
+  return {
+    instanceId: input.instanceId,
+    driverKind: input.driver,
+    continuationIdentity: { driverKind: input.driver, continuationKey: input.instanceId },
+    displayName: undefined,
+    enabled,
+    snapshot: makeStaticSnapshot(snapshot),
+    orchestrationAdapter: input.adapter,
+    textGeneration: TextGenerationOperations.fromRunner("Test", () => Effect.die("unused")),
+  };
+};
+
+const layerProviderInstances = (instances: ReadonlyArray<ProviderInstance>) =>
+  Layer.effect(
+    ProviderInstanceRegistry.ProviderInstanceRegistry,
+    Effect.map(ProviderInstanceRegistry.ProviderInstanceRegistry, (empty) =>
+      ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+        ...empty,
+        listInstances: Effect.succeed(instances),
+        getInstance: (id) =>
+          Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+      }),
+    ),
+  ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty));
+
+const callPhase2Ws = Effect.fnUntraced(function* (
+  tag: typeof WS_METHODS.phase2FailoverGetStatus | typeof WS_METHODS.phase2FailoverSwitchHumanAccount,
+  payload: unknown,
+  sessionId = AuthSessionId.make("ws-live-release-session"),
+) {
+  const responses = yield* Queue.unbounded<unknown>();
+  const server = yield* RpcServer.makeNoSerialization(phase2RpcGroup, {
+    disableTracing: true,
+    disableFatalDefects: true,
+    onFromServer: (response) => Queue.offer(responses, response),
+  }).pipe(
+    Effect.provide(
+      Phase2WsHandlers.layer({ sessionId }).pipe(
+        Layer.merge(
+          RpcAuthorization.layer([
+            AuthOrchestrationReadScope,
+            AuthProvidersManageScope,
+            AuthOrchestrationOperateScope,
+          ]),
+        ),
+        Layer.merge(
+          RpcInstrumentation.makeRpcInstrumentationLayer({
+            userAgent: undefined,
+            surface: undefined,
+          }),
+        ),
+      ),
+    ),
+  );
+  yield* server.write(0, {
+    _tag: "Request",
+    id: RpcMessage.RequestId(`req-${tag}-${sessionId}`),
+    tag,
+    payload,
+    headers: Headers.empty,
+  });
+  const response = (yield* Queue.take(responses)) as {
+    readonly _tag: string;
+    readonly exit?: RawRpcExit;
+  };
+  assert.strictEqual(response._tag, "Exit", "expected Exit response from Phase 2 WS RPC");
+  return response.exit!;
+});
+
+const firstFailureTag = (exit: RawRpcExit): string | undefined =>
+  exit.cause?.reasons?.find((reason) => reason._tag === "Fail")?.error?._tag;
+
+const makeLiveHarness = (options: {
+  readonly prefix: string;
+  readonly cwd: string;
+  readonly adapters: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly hooks?: FailoverTestHooks.AccountFailoverTestHooks["Service"];
+  readonly providerInstances?: ReadonlyArray<ProviderInstance>;
+}) => {
+  const sharedDb = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+  const preBuiltPreOrchestration = Phase2Layers.layerPreOrchestration.pipe(
+    Layer.provideMerge(sharedDb),
+    Layer.provide(
+      Layer.succeed(
+        FailoverTestHooks.AccountFailoverTestHooks,
+        FailoverTestHooks.AccountFailoverTestHooks.of(options.hooks ?? {}),
+      ),
+    ),
+  );
+  const base = McpToolkitSupport.makeMcpTestBaseLayer({
+    prefix: options.prefix,
+    name: options.prefix,
+    baseDir: options.cwd,
+    databaseLayer: sharedDb,
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters(options.adapters),
+    settings: options.settings,
+    environmentDescriptor: descriptorOf(
+      EnvironmentId.make(`env:${options.prefix}`),
+      options.prefix,
+    ),
+  }).pipe(Layer.provideMerge(preBuiltPreOrchestration));
+
+  const withControl = Phase2Layers.layerControl.pipe(Layer.provideMerge(base));
+  return options.providerInstances === undefined
+    ? withControl
+    : Layer.merge(withControl, layerProviderInstances(options.providerInstances));
+};
+
+describe("Phase 2 Live WS Account Release & Pin Hardening", () => {
+  it.effect(
+    "fails closed when live OrchestratorV2 is absent or CAS fields are missing, and never mutates on getStatus reads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+
+        // Part 1: Without OrchestratorV2 in layer/call context, live WS switch fails closed.
+        const minimalLayer = Phase2Layers.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-live-release-min-" }),
+              NodeCrypto.layerDigest,
+              Layer.succeed(
+                FailoverTestHooks.AccountFailoverTestHooks,
+                FailoverTestHooks.AccountFailoverTestHooks.of({
+                  accountPool: new Map([[CLAUDE_DRIVER, [ACCT_CLAUDE_A, ACCT_CLAUDE_B]]]),
+                }),
+              ),
+            ).pipe(Layer.provideMerge(NodeServices.layer)),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const failover = yield* FailoverService.AccountFailoverService;
+          const sql = yield* SqlClient.SqlClient;
+          const threadId = ThreadId.make("thread-ws-no-orchestrator");
+
+          yield* failover.switchHumanAccount({
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+          });
+
+          const missingDepsExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          } satisfies SwitchHumanAccountInput);
+          assert.strictEqual(missingDepsExit._tag, "Failure");
+          assert.strictEqual(firstFailureTag(missingDepsExit), "StaleAccountFencedError");
+
+          const rows = yield* sql<{
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+          }>`
+            SELECT active_handle_id, account_epoch
+            FROM phase2_account_epochs
+            WHERE thread_id = ${threadId}
+          `;
+          assert.deepStrictEqual(rows, [{ active_handle_id: ACCT_CLAUDE_A, account_epoch: 1 }]);
+        }).pipe(Effect.scoped, Effect.provide(minimalLayer));
+
+        // Part 2: With full live harness, missing expectedEpoch/expectedHandleId reject and getStatus stays read-only.
+        const cwd = yield* checkpointWorkspace("live-release-cas-required");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-cas-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-test", cwd, turnsB),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project:cas-required");
+          const threadId = ThreadId.make("thread-ws-cas-required");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-cas-required"),
+            threadId,
+            projectId,
+            title: "CAS Required",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Read status on an unbound thread must stay strictly read-only (default opt-out preserved).
+          const statusExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverGetStatus, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+          });
+          assert.strictEqual(statusExit._tag, "Success");
+          assert.deepStrictEqual(
+            statusExit.value && {
+              activeHandleId: (statusExit.value as { activeHandleId: unknown }).activeHandleId,
+              accountEpoch: (statusExit.value as { accountEpoch: unknown }).accountEpoch,
+              humanFloorEpoch: (statusExit.value as { humanFloorEpoch: unknown }).humanFloorEpoch,
+              activeRunId: (statusExit.value as { activeRunId: unknown }).activeRunId,
+            },
+            {
+              activeHandleId: null,
+              accountEpoch: AccountEpoch.make(0),
+              humanFloorEpoch: AccountEpoch.make(0),
+              activeRunId: null,
+            },
+          );
+          const rowsAfterRead = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id FROM phase2_account_epochs WHERE thread_id = ${threadId}
+          `;
+          assert.strictEqual(rowsAfterRead.length, 0);
+
+          // Missing expectedEpoch / expectedHandleId must fail closed.
+          const missingBoth = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+          });
+          assert.strictEqual(missingBoth._tag, "Failure");
+          assert.strictEqual(firstFailureTag(missingBoth), "StaleAccountFencedError");
+
+          const missingHandle = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(0),
+          });
+          assert.strictEqual(missingHandle._tag, "Failure");
+          assert.strictEqual(firstFailureTag(missingHandle), "StaleAccountFencedError");
+
+          const missingEpoch = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(missingEpoch._tag, "Failure");
+          assert.strictEqual(firstFailureTag(missingEpoch), "StaleAccountFencedError");
+
+          const rowsAfterRejects = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id FROM phase2_account_epochs WHERE thread_id = ${threadId}
+          `;
+          assert.strictEqual(rowsAfterRejects.length, 0);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "suppresses cross-driver status metadata including epoch, humanFloorEpoch, updatedAt, activeRunId, and cooldowns",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-cross-driver-status");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsCodex: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-cross-driver-status-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CODEX_A, CODEX_DRIVER, "codex-test", cwd, turnsCodex),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CODEX_A]: { driver: CODEX_DRIVER, enabled: true },
+            },
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const failover = yield* FailoverService.AccountFailoverService;
+          const threadId = ThreadId.make("thread-cross-driver-status");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-cross-driver-status"),
+            threadId,
+            projectId: ProjectId.make("project:cross-driver-status"),
+            title: "Cross Driver Status",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          yield* failover.switchHumanAccount({
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+          });
+          yield* failover.recordCooldown({
+            handleId: ACCT_CLAUDE_B,
+            providerDriver: CLAUDE_DRIVER,
+            resetsAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 20 })),
+          });
+
+          const turnRunning = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.threadId === threadId &&
+                event.type === "provider-turn.updated" &&
+                (event.payload as { readonly status?: string }).status === "running",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-cross-driver-turn"),
+            threadId,
+            messageId: MessageId.make("msg-cross-driver-turn"),
+            text: "Run on Claude",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(turnRunning);
+
+          yield* TestClock.adjust("5 minutes");
+          const expectedNowIso = DateTime.formatIso(yield* DateTime.now);
+
+          const claudeStatusExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverGetStatus, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+          });
+          assert.strictEqual(claudeStatusExit._tag, "Success");
+          const claudeStatus = claudeStatusExit.value as {
+            readonly accountEpoch: number;
+            readonly humanFloorEpoch: number;
+            readonly activeHandleId: string | null;
+            readonly activeRunId: string | null;
+            readonly updatedAt: string;
+            readonly cooldowns: ReadonlyArray<{ readonly handleId: string }>;
+          };
+          assert.strictEqual(claudeStatus.accountEpoch, 1);
+          assert.strictEqual(claudeStatus.humanFloorEpoch, 1);
+          assert.strictEqual(claudeStatus.activeHandleId, ACCT_CLAUDE_A);
+          assert.isNotNull(claudeStatus.activeRunId);
+          assert.notStrictEqual(claudeStatus.updatedAt, expectedNowIso);
+
+          const codexStatusExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverGetStatus, {
+            threadId,
+            providerDriver: CODEX_DRIVER,
+          });
+          assert.strictEqual(codexStatusExit._tag, "Success");
+          const codexStatus = codexStatusExit.value as {
+            readonly accountEpoch: number;
+            readonly humanFloorEpoch: number;
+            readonly activeHandleId: string | null;
+            readonly activeRunId: string | null;
+            readonly state: string;
+            readonly updatedAt: string;
+            readonly cooldowns: ReadonlyArray<unknown>;
+          };
+          assert.strictEqual(codexStatus.activeHandleId, null);
+          assert.strictEqual(codexStatus.accountEpoch, 0);
+          assert.strictEqual(codexStatus.humanFloorEpoch, 0);
+          assert.strictEqual(codexStatus.activeRunId, null);
+          assert.strictEqual(codexStatus.state, "BOUND");
+          assert.deepStrictEqual(codexStatus.cooldowns, []);
+          assert.strictEqual(codexStatus.updatedAt, expectedNowIso);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "allows explicit human pin on an unbound thread at epoch 0 only for its current selected handle, then accepts Release into live model, next fence, non-pinned status, duplicate rejection, and automatic same-provider recovery",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-full-lifecycle");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const sweeps = new Map<string, Effect.Effect<void>>();
+
+        const baseHarness = makeLiveHarness({
+          prefix: "t3-live-release-lifecycle-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-opus-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-opus-test", cwd, turnsB),
+          ],
+          settings: {
+            autoResumeLimitedThreads: true,
+            snoozeLimitedThreads: true,
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+            },
+          },
+          hooks: {
+            accountPool: new Map([[CLAUDE_DRIVER, [ACCT_CLAUDE_A, ACCT_CLAUDE_B]]]),
+          },
+        });
+        const testLayer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.succeed(TaskScheduler.Scheduler, {
+              register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+                Effect.gen(function* () {
+                  const context = yield* Effect.context<R>();
+                  sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+                }),
+            }),
+          ),
+          Layer.provideMerge(baseHarness),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const sink = yield* EventSink.EventSinkV2;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project:live-release-lifecycle");
+          const threadId = ThreadId.make("thread-live-release-lifecycle");
+
+          const watch = (
+            predicate: (event: {
+              readonly type: string;
+              readonly threadId: ThreadId;
+              readonly payload: unknown;
+            }) => boolean,
+          ) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter((event) => predicate(event)),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-lifecycle"),
+            threadId,
+            projectId,
+            title: "Release Lifecycle",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Unbound thread cannot be implicitly switched to a different account at epoch 0.
+          const switchOnUnbound = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(0),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(switchOnUnbound._tag, "Failure");
+          assert.strictEqual(firstFailureTag(switchOnUnbound), "StaleAccountFencedError");
+
+          // Explicit human pin on the unbound thread's actual selected handle succeeds at epoch 0 -> 1.
+          const pinnedExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: RunId.make("forged-caller-run-id"),
+            expectedEpoch: AccountEpoch.make(0),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(pinnedExit._tag, "Success", "expected explicit pin at epoch 0 to succeed");
+          assert.deepStrictEqual(pinnedExit.value, {
+            threadId,
+            activeHandleId: ACCT_CLAUDE_A,
+            accountEpoch: AccountEpoch.make(1),
+            humanFloorEpoch: AccountEpoch.make(1),
+          });
+
+          // Release from pinned A -> B commits live modelSelection.instanceId AND epoch 2 with humanFloorEpoch 1.
+          const releasedExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: RunId.make("forged-release-run-id"),
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(releasedExit._tag, "Success", "expected live Release to succeed");
+          assert.deepStrictEqual(releasedExit.value, {
+            threadId,
+            activeHandleId: ACCT_CLAUDE_B,
+            accountEpoch: AccountEpoch.make(2),
+            humanFloorEpoch: AccountEpoch.make(1),
+          });
+
+          // Live thread projection reflects Account B and preserves the authoritative model.
+          const projAfterRelease = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projAfterRelease.thread.providerInstanceId, INSTANCE_CLAUDE_B);
+          assert.strictEqual(projAfterRelease.thread.modelSelection.instanceId, INSTANCE_CLAUDE_B);
+          assert.strictEqual(projAfterRelease.thread.modelSelection.model, "claude-opus-test");
+
+          // Persisted row ignores caller activeRunId and leaves human_floor_epoch < account_epoch.
+          const epochRows = yield* sql<{
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+            readonly human_floor_epoch: number;
+            readonly active_run_id: string | null;
+          }>`
+            SELECT active_handle_id, account_epoch, human_floor_epoch, active_run_id
+            FROM phase2_account_epochs
+            WHERE thread_id = ${threadId}
+          `;
+          assert.deepStrictEqual(epochRows, [
+            {
+              active_handle_id: ACCT_CLAUDE_B,
+              account_epoch: 2,
+              human_floor_epoch: 1,
+              active_run_id: null,
+            },
+          ]);
+
+          // Status is ROTATED (not "pinned by you") with live activeRunId = null.
+          const statusAfterRelease = yield* callPhase2Ws(WS_METHODS.phase2FailoverGetStatus, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+          });
+          assert.strictEqual(statusAfterRelease._tag, "Success");
+          const parsedStatus = statusAfterRelease.value as {
+            readonly state: string;
+            readonly activeHandleId: string | null;
+            readonly accountEpoch: number;
+            readonly humanFloorEpoch: number;
+            readonly activeRunId: string | null;
+          };
+          assert.strictEqual(parsedStatus.state, "ROTATED");
+          assert.strictEqual(parsedStatus.activeHandleId, ACCT_CLAUDE_B);
+          assert.strictEqual(parsedStatus.accountEpoch, 2);
+          assert.strictEqual(parsedStatus.humanFloorEpoch, 1);
+          assert.strictEqual(parsedStatus.activeRunId, null);
+
+          // Duplicate/stale Release at epoch 1 is rejected.
+          const duplicateExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(duplicateExit._tag, "Failure");
+          assert.strictEqual(firstFailureTag(duplicateExit), "StaleAccountFencedError");
+
+          // Re-releasing an already released (non-pinned) thread at epoch 2 is rejected.
+          const unpinnedReleaseExit = yield* callPhase2Ws(
+            WS_METHODS.phase2FailoverSwitchHumanAccount,
+            {
+              threadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_A,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(2),
+              expectedHandleId: ACCT_CLAUDE_B,
+            },
+          );
+          assert.strictEqual(unpinnedReleaseExit._tag, "Failure");
+          assert.strictEqual(firstFailureTag(unpinnedReleaseExit), "StaleAccountFencedError");
+
+          // Next fence rejects stale Account A writes and lets Account B run cleanly.
+          assert.strictEqual(yield* fenceGuard.activeEpoch(threadId), AccountEpoch.make(2));
+          const now = yield* DateTime.now;
+          const staleWriteErr = yield* sink
+            .write({
+              events: [
+                {
+                  ...messageUpdatedEvent(
+                    "evt-stale-a-after-release",
+                    makeMessage(threadId, MessageId.make("msg-stale-a"), now, {
+                      role: "assistant",
+                      text: "stale account A write",
+                    }),
+                    now,
+                  ),
+                  providerInstanceId: INSTANCE_CLAUDE_A,
+                },
+              ],
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(staleWriteErr._tag, "EventSinkWriteError");
+          assert.strictEqual(
+            (staleWriteErr.cause as { readonly _tag?: string })?._tag,
+            "StaleAccountFencedError",
+          );
+
+          // Start a turn on Account B, hit a usage limit, and verify automatic same-provider recovery rotates B -> A!
+          const turnBRunning = yield* watch(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-turn-on-b"),
+            threadId,
+            messageId: MessageId.make("msg-turn-on-b"),
+            text: "Continue on replacement account B",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(turnBRunning);
+
+          const turnB = turnsB.find((entry) => entry.turn.threadId === threadId)!;
+          const providerTurnB = (yield* orchestrator.getThreadProjection(threadId)).providerTurns.find(
+            (pt) => pt.status === "running",
+          )!;
+          const resetAt = DateTime.formatIso(DateTime.add(now, { minutes: 30 }));
+          const failedRunB = yield* watch(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "run.updated" &&
+              (event.payload as { readonly id?: string; readonly status?: string }).id ===
+                turnB.turn.runId &&
+              (event.payload as { readonly status?: string }).status === "failed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver: CLAUDE_DRIVER,
+                providerTurn: { ...providerTurnB, status: "failed", completedAt: now },
+              },
+              {
+                type: "turn.terminal",
+                driver: CLAUDE_DRIVER,
+                providerThreadId: providerTurnB.providerThreadId,
+                providerTurnId: providerTurnB.id,
+                runOrdinal: turnB.turn.runOrdinal,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: {
+                  class: "usage_limit",
+                  message: "Usage limit on B.",
+                  code: null,
+                  retryable: null,
+                  resetAt,
+                },
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(turnB.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(failedRunB);
+          yield* worker.drain();
+
+          const turnARunning = yield* watch(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* sweeps.get("usage-limit-recovery")!;
+          yield* worker.drain();
+          yield* Fiber.join(turnARunning);
+
+          const projAfterAutoRecovery = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projAfterAutoRecovery.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+          assert.strictEqual(yield* fenceGuard.activeEpoch(threadId), AccountEpoch.make(3));
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "rejects Release while a turn is actually running even if caller sends activeRunId: null, without draining or fencing the running turn",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-running-reject");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        let drainCalls = 0;
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-running-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-test", cwd, turnsB),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+            },
+          },
+          hooks: {
+            onEpochDrain: () =>
+              Effect.sync(() => {
+                drainCalls += 1;
+              }),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const threadId = ThreadId.make("thread-live-running-reject");
+
+          const watch = (
+            predicate: (event: {
+              readonly type: string;
+              readonly threadId: ThreadId;
+              readonly payload: unknown;
+            }) => boolean,
+          ) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter((event) => predicate(event)),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-running-reject"),
+            threadId,
+            projectId: ProjectId.make("project:running-reject"),
+            title: "Running Reject",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const pinExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(0),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(pinExit._tag, "Success");
+
+          const turnARunning = yield* watch(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "provider-turn.updated" &&
+              (event.payload as { readonly status?: string }).status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-running-a"),
+            threadId,
+            messageId: MessageId.make("msg-running-a"),
+            text: "Active turn on A",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(turnARunning);
+
+          const turnA = turnsA.find((entry) => entry.turn.threadId === threadId)!;
+
+          // Caller lies and claims activeRunId: null while turn A is running -> must reject without draining.
+          const runningRejectExit = yield* callPhase2Ws(
+            WS_METHODS.phase2FailoverSwitchHumanAccount,
+            {
+              threadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(1),
+              expectedHandleId: ACCT_CLAUDE_A,
+            },
+          );
+          assert.strictEqual(runningRejectExit._tag, "Failure");
+          assert.strictEqual(firstFailureTag(runningRejectExit), "StaleAccountFencedError");
+          assert.strictEqual(drainCalls, 0);
+          assert.strictEqual(yield* fenceGuard.activeEpoch(threadId), AccountEpoch.make(1));
+
+          // Active turn A completes cleanly without being fenced or drained.
+          const projBeforeComplete = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projBeforeComplete.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+          const providerTurnA = projBeforeComplete.providerTurns.find(
+            (pt) => pt.status === "running",
+          )!;
+          const now = yield* DateTime.now;
+          const runACompleted = yield* watch(
+            (event) =>
+              event.threadId === threadId &&
+              event.type === "run.updated" &&
+              (event.payload as { readonly id?: string; readonly status?: string }).id ===
+                turnA.turn.runId &&
+              (event.payload as { readonly status?: string }).status === "completed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver: CLAUDE_DRIVER,
+                providerTurn: { ...providerTurnA, status: "completed", completedAt: now },
+              },
+              {
+                type: "turn.terminal",
+                driver: CLAUDE_DRIVER,
+                providerThreadId: providerTurnA.providerThreadId,
+                providerTurnId: providerTurnA.id,
+                runOrdinal: turnA.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(turnA.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(runACompleted);
+
+          const finalProj = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(
+            finalProj.runs.find((run) => run.id === turnA.turn.runId)?.status,
+            "completed",
+          );
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "rejects invalid targets (same handle, cooling, cross-driver, project-disabled, stale disabled settings, incompatible model, archived/missing threads) with zero side effects",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-invalid-targets");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapterA = makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-opus-4", cwd, turns);
+        const adapterB = makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-opus-4", cwd, turns);
+        const adapterC = makeAdapter(INSTANCE_CLAUDE_C, CLAUDE_DRIVER, "claude-opus-4", cwd, turns);
+        const adapterDisabled = makeAdapter(
+          ProviderInstanceId.make("acct-claude-disabled"),
+          CLAUDE_DRIVER,
+          "claude-opus-4",
+          cwd,
+          turns,
+        );
+        const adapterWrongModel = makeAdapter(
+          ProviderInstanceId.make("acct-claude-incompat"),
+          CLAUDE_DRIVER,
+          "claude-haiku-only",
+          cwd,
+          turns,
+        );
+        const adapterCodex = makeAdapter(INSTANCE_CODEX_A, CODEX_DRIVER, "codex-test", cwd, turns);
+
+        const projectId = ProjectId.make("project:invalid-targets");
+        const disabledInstanceId = ProviderInstanceId.make("acct-claude-disabled");
+        const incompatInstanceId = ProviderInstanceId.make("acct-claude-incompat");
+        let drainCalls = 0;
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-invalid-",
+          cwd,
+          adapters: [adapterA, adapterB, adapterC, adapterDisabled, adapterWrongModel, adapterCodex],
+          providerInstances: [
+            makeProviderInstanceFixture({
+              instanceId: INSTANCE_CLAUDE_A,
+              driver: CLAUDE_DRIVER,
+              adapter: adapterA,
+              models: ["claude-opus-4", "claude-sonnet-4"],
+            }),
+            makeProviderInstanceFixture({
+              instanceId: INSTANCE_CLAUDE_B,
+              driver: CLAUDE_DRIVER,
+              adapter: adapterB,
+              models: ["claude-opus-4"],
+            }),
+            makeProviderInstanceFixture({
+              instanceId: INSTANCE_CLAUDE_C,
+              driver: CLAUDE_DRIVER,
+              adapter: adapterC,
+              models: ["claude-opus-4"],
+            }),
+            // Stale registry still thinks disabledInstanceId is enabled, while ServerSettings disabled it.
+            makeProviderInstanceFixture({
+              instanceId: disabledInstanceId,
+              driver: CLAUDE_DRIVER,
+              adapter: adapterDisabled,
+              enabled: true,
+              models: ["claude-opus-4"],
+            }),
+            makeProviderInstanceFixture({
+              instanceId: incompatInstanceId,
+              driver: CLAUDE_DRIVER,
+              adapter: adapterWrongModel,
+              models: ["claude-haiku-only"],
+            }),
+            makeProviderInstanceFixture({
+              instanceId: INSTANCE_CODEX_A,
+              driver: CODEX_DRIVER,
+              adapter: adapterCodex,
+              models: ["codex-test"],
+            }),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_C]: { driver: CLAUDE_DRIVER, enabled: true },
+              [disabledInstanceId]: { driver: CLAUDE_DRIVER, enabled: false },
+              [incompatInstanceId]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CODEX_A]: { driver: CODEX_DRIVER, enabled: true },
+            },
+            projectSettingsOverrides: {
+              [projectId]: {
+                providerInstances: {
+                  [INSTANCE_CLAUDE_C]: { enabled: false },
+                },
+              },
+            },
+          },
+          hooks: {
+            onEpochDrain: () =>
+              Effect.sync(() => {
+                drainCalls += 1;
+              }),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const failover = yield* FailoverService.AccountFailoverService;
+          const fenceGuard = yield* FailoverService.AdapterFenceGuard;
+          const threadId = ThreadId.make("thread-invalid-targets");
+          const archivedThreadId = ThreadId.make("thread-invalid-archived");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-invalid-main"),
+            threadId,
+            projectId,
+            title: "Invalid Targets",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-invalid-archived"),
+            threadId: archivedThreadId,
+            projectId,
+            title: "Archived Thread",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          // Pin both threads first.
+          assert.strictEqual(
+            (
+              yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              })
+            )._tag,
+            "Success",
+          );
+          assert.strictEqual(
+            (
+              yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+                threadId: archivedThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              })
+            )._tag,
+            "Success",
+          );
+
+          // Archive archivedThreadId and mark ACCT_CLAUDE_B cooling down.
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("archive-invalid-thread"),
+            threadId: archivedThreadId,
+          });
+          yield* failover.recordCooldown({
+            handleId: ACCT_CLAUDE_B,
+            providerDriver: CLAUDE_DRIVER,
+            resetsAt: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 20 })),
+          });
+
+          const cases: ReadonlyArray<{
+            readonly name: string;
+            readonly input: SwitchHumanAccountInput;
+          }> = [
+            {
+              name: "same handle",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "cooling target",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "project-disabled target",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_C,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "globally disabled in settings (stale registry)",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: AccountHandleId.make(disabledInstanceId),
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "incompatible model target",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: AccountHandleId.make(incompatInstanceId),
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "cross-driver target",
+              input: {
+                threadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CODEX_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "archived thread",
+              input: {
+                threadId: archivedThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(1),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+            {
+              name: "non-existent thread",
+              input: {
+                threadId: ThreadId.make("thread-does-not-exist"),
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_B,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              },
+            },
+          ];
+
+          for (const testCase of cases) {
+            const exit = yield* callPhase2Ws(
+              WS_METHODS.phase2FailoverSwitchHumanAccount,
+              testCase.input,
+            );
+            assert.strictEqual(exit._tag, "Failure", `expected failure for ${testCase.name}`);
+            assert.strictEqual(
+              firstFailureTag(exit),
+              "StaleAccountFencedError",
+              `expected StaleAccountFencedError for ${testCase.name}`,
+            );
+          }
+
+          assert.strictEqual(drainCalls, 0);
+          assert.strictEqual(yield* fenceGuard.activeEpoch(threadId), AccountEpoch.make(1));
+          const finalProj = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(finalProj.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "rolls back both modelSelection and epoch safely when drain fails after dispatch, leaving no stale fence and allowing a clean retry",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-rollback");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        let shouldFailDrain = true;
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-rollback-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-test", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-test", cwd, turnsB),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+            },
+          },
+          hooks: {
+            onEpochDrain: () =>
+              shouldFailDrain ? Effect.die("simulated drain failure") : Effect.void,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sql = yield* SqlClient.SqlClient;
+          const threadId = ThreadId.make("thread-live-rollback");
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-rollback"),
+            threadId,
+            projectId: ProjectId.make("project:rollback"),
+            title: "Rollback Safety",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+          const pinExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_A,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(0),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(pinExit._tag, "Success");
+
+          // Trigger drain failure after model-selection dispatch -> must roll back both modelSelection and epoch!
+          const failedRelease = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(failedRelease._tag, "Failure");
+          assert.strictEqual(firstFailureTag(failedRelease), "StaleAccountFencedError");
+
+          const projAfterFailure = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projAfterFailure.thread.providerInstanceId, INSTANCE_CLAUDE_A);
+          assert.strictEqual(projAfterFailure.thread.modelSelection.instanceId, INSTANCE_CLAUDE_A);
+
+          const rowsAfterFailure = yield* sql<{
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+            readonly human_floor_epoch: number;
+          }>`
+            SELECT active_handle_id, account_epoch, human_floor_epoch
+            FROM phase2_account_epochs
+            WHERE thread_id = ${threadId}
+          `;
+          assert.deepStrictEqual(rowsAfterFailure, [
+            { active_handle_id: ACCT_CLAUDE_A, account_epoch: 1, human_floor_epoch: 1 },
+          ]);
+
+          // Retry once drain is healthy -> succeeds cleanly on Account B at epoch 2.
+          shouldFailDrain = false;
+          const retryExit = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          });
+          assert.strictEqual(retryExit._tag, "Success", "expected Release retry after rollback to succeed");
+          assert.deepStrictEqual(retryExit.value, {
+            threadId,
+            activeHandleId: ACCT_CLAUDE_B,
+            accountEpoch: AccountEpoch.make(2),
+            humanFloorEpoch: AccountEpoch.make(1),
+          });
+          const projAfterRetry = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projAfterRetry.thread.providerInstanceId, INSTANCE_CLAUDE_B);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "serializes safely against concurrent ordinary model-selection changes and newly started runs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const cwd = yield* checkpointWorkspace("live-release-races");
+        const turnsA: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsB: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const turnsCodex: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+
+        const drainEntered = yield* Deferred.make<void>();
+        const releaseDrain = yield* Deferred.make<void>();
+        let gateDrain = false;
+
+        const testLayer = makeLiveHarness({
+          prefix: "t3-live-release-races-",
+          cwd,
+          adapters: [
+            makeAdapter(INSTANCE_CLAUDE_A, CLAUDE_DRIVER, "claude-opus-4", cwd, turnsA),
+            makeAdapter(INSTANCE_CLAUDE_B, CLAUDE_DRIVER, "claude-opus-4", cwd, turnsB),
+            makeAdapter(INSTANCE_CODEX_A, CODEX_DRIVER, "codex-test", cwd, turnsCodex),
+          ],
+          settings: {
+            providerInstances: {
+              [INSTANCE_CLAUDE_A]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CLAUDE_B]: { driver: CLAUDE_DRIVER, enabled: true },
+              [INSTANCE_CODEX_A]: { driver: CODEX_DRIVER, enabled: true },
+            },
+          },
+          hooks: {
+            onEpochDrain: () =>
+              gateDrain
+                ? Deferred.succeed(drainEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseDrain)),
+                  )
+                : Effect.void,
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const sql = yield* SqlClient.SqlClient;
+          const projectId = ProjectId.make("project:races");
+
+          // Race 1: Concurrent message.dispatch waits until Release commits BOTH model and epoch,
+          // so the newly started turn runs cleanly on Account B without hitting a stale fence!
+          const raceRunThreadId = ThreadId.make("thread-race-start-run");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-race-run"),
+            threadId: raceRunThreadId,
+            projectId,
+            title: "Race Run",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(
+            (
+              yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+                threadId: raceRunThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              })
+            )._tag,
+            "Success",
+          );
+
+          gateDrain = true;
+          const releaseFiber = yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+            threadId: raceRunThreadId,
+            providerDriver: CLAUDE_DRIVER,
+            targetHandleId: ACCT_CLAUDE_B,
+            activeRunId: null,
+            expectedEpoch: AccountEpoch.make(1),
+            expectedHandleId: ACCT_CLAUDE_A,
+          }).pipe(Effect.forkChild);
+
+          yield* Deferred.await(drainEntered);
+
+          // Concurrent message.dispatch must block on Orchestrator's thread lock until Release commits epoch 2.
+          const concurrentSendFiber = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("race-concurrent-send"),
+              threadId: raceRunThreadId,
+              messageId: MessageId.make("msg-race-concurrent-send"),
+              text: "Start turn racing Release",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.succeed(releaseDrain, undefined);
+          const releaseOutcome = yield* Fiber.join(releaseFiber);
+          assert.strictEqual(releaseOutcome._tag, "Success");
+          yield* Fiber.join(concurrentSendFiber);
+          yield* worker.drain();
+
+          const raceRunProj = yield* orchestrator.getThreadProjection(raceRunThreadId);
+          assert.strictEqual(raceRunProj.thread.providerInstanceId, INSTANCE_CLAUDE_B);
+          assert.strictEqual(raceRunProj.runs[0]?.providerInstanceId, INSTANCE_CLAUDE_B);
+
+          // Race 2: Concurrent ordinary model-selection switch to Codex vs Release to Claude B
+          // leaves thread modelSelection and failover epoch completely consistent.
+          gateDrain = false;
+          const raceModelThreadId = ThreadId.make("thread-race-model-switch");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-race-model"),
+            threadId: raceModelThreadId,
+            projectId,
+            title: "Race Model",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(
+            (
+              yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+                threadId: raceModelThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              })
+            )._tag,
+            "Success",
+          );
+
+          // First switch to Codex, then attempt stale Release to Claude B -> must reject!
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("switch-to-codex-before-release"),
+            threadId: raceModelThreadId,
+            modelSelection: { instanceId: INSTANCE_CODEX_A, model: "codex-test" },
+          });
+          const staleAfterModelChange = yield* callPhase2Ws(
+            WS_METHODS.phase2FailoverSwitchHumanAccount,
+            {
+              threadId: raceModelThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(1),
+              expectedHandleId: ACCT_CLAUDE_A,
+            },
+          );
+          assert.strictEqual(staleAfterModelChange._tag, "Failure");
+          assert.strictEqual(firstFailureTag(staleAfterModelChange), "StaleAccountFencedError");
+
+          const modelRaceProj = yield* orchestrator.getThreadProjection(raceModelThreadId);
+          assert.strictEqual(modelRaceProj.thread.providerInstanceId, INSTANCE_CODEX_A);
+          const modelRaceEpoch = yield* sql<{
+            readonly active_handle_id: string | null;
+            readonly account_epoch: number;
+          }>`
+            SELECT active_handle_id, account_epoch
+            FROM phase2_account_epochs
+            WHERE thread_id = ${raceModelThreadId}
+          `;
+          assert.deepStrictEqual(modelRaceEpoch, [
+            { active_handle_id: ACCT_CLAUDE_A, account_epoch: 1 },
+          ]);
+
+          // Race 3: Ordinary same-account model update before Release is preserved onto replacement handle B.
+          const sameAccountModelThreadId = ThreadId.make("thread-race-same-account-model");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-race-same-account-model"),
+            threadId: sameAccountModelThreadId,
+            projectId,
+            title: "Same Account Model Update",
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-opus-4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          assert.strictEqual(
+            (
+              yield* callPhase2Ws(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+                threadId: sameAccountModelThreadId,
+                providerDriver: CLAUDE_DRIVER,
+                targetHandleId: ACCT_CLAUDE_A,
+                activeRunId: null,
+                expectedEpoch: AccountEpoch.make(0),
+                expectedHandleId: ACCT_CLAUDE_A,
+              })
+            )._tag,
+            "Success",
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: CommandId.make("update-model-on-a-before-release"),
+            threadId: sameAccountModelThreadId,
+            modelSelection: { instanceId: INSTANCE_CLAUDE_A, model: "claude-sonnet-4" },
+          });
+          const releasedWithUpdatedModel = yield* callPhase2Ws(
+            WS_METHODS.phase2FailoverSwitchHumanAccount,
+            {
+              threadId: sameAccountModelThreadId,
+              providerDriver: CLAUDE_DRIVER,
+              targetHandleId: ACCT_CLAUDE_B,
+              activeRunId: null,
+              expectedEpoch: AccountEpoch.make(1),
+              expectedHandleId: ACCT_CLAUDE_A,
+            },
+          );
+          assert.strictEqual(releasedWithUpdatedModel._tag, "Success");
+          const updatedModelProj = yield* orchestrator.getThreadProjection(sameAccountModelThreadId);
+          assert.strictEqual(updatedModelProj.thread.modelSelection.instanceId, INSTANCE_CLAUDE_B);
+          assert.strictEqual(updatedModelProj.thread.modelSelection.model, "claude-sonnet-4");
+        }).pipe(
+          Effect.ensuring(Deferred.succeed(releaseDrain, undefined).pipe(Effect.ignore)),
+          Effect.scoped,
+          Effect.provide(testLayer),
+        );
+      }),
+  );
+});
