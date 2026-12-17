@@ -14597,15 +14597,32 @@
     " −",
     ["deletions"]
   ],
+  "bf26b75a0ab83725": ["Brak · ", ["path"]],
+  "2f324e8524f58104": ["To nie jest repozytorium Git · ", ["path"]],
+  "3864a6c328945b28": ["Usuń ", ["name"], " z tego wątku"],
   "dc702d4d869058ac": ["Nie udało się dodać ", ["name"]],
   "649cf2b56d20bc6c": "Repozytoria pojawią się tutaj, gdy ten wątek je zmieni.",
   "712008dc3d24f18f": "Ten wątek nie ma jeszcze worktree repozytoriów.",
   "c40dd083ef2241c1": "Pokaż mniej",
+  "ac741458ae982f1c": "Ukryj nieaktywne foldery",
+  "184a32a344bac2fd": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [["count"], " nieaktywne foldery"],
+        "many": [["count"], " nieaktywnych folderów"],
+        "one": [["count"], " nieaktywny folder"],
+        "other": [["count"], " nieaktywnego folderu"]
+      }
+    ]
+  ],
   "97979066245a093e": ["Pokaż jeszcze ", ["count"]],
   "969c326dfa29e816": "Inne repozytoria…",
   "81b1680c7d256484": ["Dodawanie worktree repozytorium ", ["name"], "…"],
   "391e76391af3a049": "Dodaj śledzone repozytorium do tego wątku",
   "303cd42c8d9bc7e3": "Dodaj worktree śledzonego repozytorium",
+  "546cc8739334a7a9": "Usuń",
   "562eeedc0de805fe": "Brak innych repozytoriów",
   "e290137d462c8040": "Pchnąć w tę łódź jeża lub ośm skrzyń fig.",
   "db6e935f737ae3c0": "Wiadomości, etykiety i nagłówki skalują się z tym rozmiarem.",

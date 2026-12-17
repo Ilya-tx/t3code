@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { mSource, useMessages, T, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
@@ -13,7 +14,7 @@ import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
-import { GaugeIcon } from "lucide-react";
+import { ArrowRightLeftIcon, GaugeIcon } from "lucide-react";
 import { useState } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { OpenAI } from "../Icons";
@@ -23,6 +24,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { renderPhase2UsageLimitBannerSlot } from "../../phase2/Phase2UiSlots";
+import { phase2BannerNoticesAtom, type Phase2BannerNotice } from "../../phase2/phase2UiState";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
 type RecoveryProps = {
@@ -82,15 +84,40 @@ export function useUsageLimitRecoveryBannerItem(
   const displayAt = props === null ? null : limitRecoveryScheduleState(props).displayAt;
   const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
   const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
+  const phase2Notices = useAtomValue(phase2BannerNoticesAtom);
   if (props === null) return null;
-  return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, resolve);
+  const runNotices = phase2Notices.filter((notice) => notice.runId === props.runId);
+  return usageLimitRecoveryBannerItem(
+    { ...props, resetPassed, displayPassed },
+    runNotices,
+    resolve,
+  );
 }
 
 function usageLimitRecoveryBannerItem(
   props: RecoveryProps,
+  phase2Notices: readonly Phase2BannerNotice[],
   resolve: MessageResolver = mSource,
 ): ComposerBannerStackItem {
   const { runId, errorCode, resetAt, timestampFormat } = props;
+  // The slot renders only the reconcile row here; a failover notice replaces the whole item.
+  const phase2BannerSlot = phase2Notices.some((notice) => notice.kind === "reconcile")
+    ? renderPhase2UsageLimitBannerSlot({ runId, errorCode })
+    : null;
+  const failover = phase2Notices.find((notice) => notice.kind === "failover");
+  if (failover !== undefined) {
+    return {
+      id: `usage-limit-recovery:${runId}`,
+      variant: "info",
+      group: "environment",
+      icon: <ArrowRightLeftIcon />,
+      title: resolve(msg("Switched to another account")),
+      description: resolve(
+        msg`Continuing on ${{ accountLabel: failover.accountLabel }} after a usage limit.`,
+      ),
+      ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
+    };
+  }
   const { canSchedule, resumes, displayAt } = limitRecoveryScheduleState(props);
   const resetAtMs = parseEpochMs(resetAt);
   const displayAtMs = parseEpochMs(displayAt);
@@ -114,7 +141,6 @@ function usageLimitRecoveryBannerItem(
           ? resolve(msg`Reset ${{ time: formattedTime }}`)
           : resolve(msg`Resets ${{ time: formattedTime }}`)
       : resolve(msg("Reset time unavailable; retry manually"));
-  const phase2BannerSlot = renderPhase2UsageLimitBannerSlot({ runId, errorCode });
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,

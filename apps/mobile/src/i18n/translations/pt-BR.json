@@ -13527,15 +13527,27 @@
     " −",
     ["deletions"]
   ],
+  "bf26b75a0ab83725": ["Ausente · ", ["path"]],
+  "2f324e8524f58104": ["Não é um repositório Git · ", ["path"]],
+  "3864a6c328945b28": ["Remover ", ["name"], " desta thread"],
   "dc702d4d869058ac": ["Não foi possível adicionar ", ["name"]],
   "649cf2b56d20bc6c": "Os repositórios aparecem aqui quando esta thread os altera.",
   "712008dc3d24f18f": "Esta thread ainda não tem worktrees de repositório.",
   "c40dd083ef2241c1": "Mostrar menos",
+  "ac741458ae982f1c": "Ocultar pastas inativas",
+  "184a32a344bac2fd": [
+    [
+      "count",
+      "plural",
+      { "one": [["count"], " pasta inativa"], "other": [["count"], " pastas inativas"] }
+    ]
+  ],
   "97979066245a093e": ["Mostrar mais ", ["count"]],
   "969c326dfa29e816": "Outros repositórios…",
   "81b1680c7d256484": ["Adicionando um worktree de ", ["name"], "…"],
   "391e76391af3a049": "Adicionar um repositório rastreado a esta thread",
   "303cd42c8d9bc7e3": "Adicionar um worktree de um repositório rastreado",
+  "546cc8739334a7a9": "Remover",
   "562eeedc0de805fe": "Nenhum outro repositório",
   "e290137d462c8040": "Um pequeno jabuti xereta viu dez cegonhas felizes.",
   "db6e935f737ae3c0": "Mensagens, rótulos e títulos acompanham este tamanho.",

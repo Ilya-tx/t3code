@@ -13314,15 +13314,27 @@
     " −",
     ["deletions"]
   ],
+  "bf26b75a0ab83725": ["Missing · ", ["path"]],
+  "2f324e8524f58104": ["Not a Git repository · ", ["path"]],
+  "3864a6c328945b28": ["Remove ", ["name"], " from this thread"],
   "dc702d4d869058ac": ["Could not add ", ["name"]],
   "649cf2b56d20bc6c": "Repositories appear here once this thread changes them.",
   "712008dc3d24f18f": "This thread has no repository worktrees yet.",
   "c40dd083ef2241c1": "Show fewer",
+  "ac741458ae982f1c": "Hide inactive folders",
+  "184a32a344bac2fd": [
+    [
+      "count",
+      "plural",
+      { "one": [["count"], " inactive folder"], "other": [["count"], " inactive folders"] }
+    ]
+  ],
   "97979066245a093e": ["Show ", ["count"], " more"],
   "969c326dfa29e816": "Other repositories…",
   "81b1680c7d256484": ["Adding a worktree of ", ["name"], "…"],
   "391e76391af3a049": "Add a tracked repository to this thread",
   "303cd42c8d9bc7e3": "Add a worktree of a tracked repository",
+  "546cc8739334a7a9": "Remove",
   "562eeedc0de805fe": "No other repositories",
   "e290137d462c8040": "The quick brown fox jumps over the lazy dog.",
   "db6e935f737ae3c0": "Messages, labels, and headings scale with this size.",

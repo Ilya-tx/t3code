@@ -3824,7 +3824,6 @@ function OpenCommandPaletteDialog(props: {
         </div>
       ) : null}
       <CommandPaletteThreadQueryContext value={threadSearchQuery}>
-        <Phase2CommandPaletteSlot query={query} />
         <CommandPaletteVirtualizedResults
           rows={resultRows.rows}
           listRef={resultListRef}
@@ -3855,6 +3854,9 @@ function OpenCommandPaletteDialog(props: {
                         ? { emptyStateMessage: gt`Couldn't search thread messages.` }
                         : {})}
         />
+        {paletteMode === "root" && threadSearchQuery.length > 0 ? (
+          <Phase2CommandPaletteSlot query={threadSearchQuery} />
+        ) : null}
       </CommandPaletteThreadQueryContext>
     </CommandPaletteContent>
   );

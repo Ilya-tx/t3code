@@ -13580,15 +13580,27 @@
     " −",
     ["deletions"]
   ],
+  "bf26b75a0ab83725": ["Introuvable · ", ["path"]],
+  "2f324e8524f58104": ["Pas un dépôt Git · ", ["path"]],
+  "3864a6c328945b28": ["Retirer ", ["name"], " de ce fil"],
   "dc702d4d869058ac": ["Impossible d’ajouter ", ["name"]],
   "649cf2b56d20bc6c": "Les dépôts apparaissent ici dès que ce fil les modifie.",
   "712008dc3d24f18f": "Ce fil n’a pas encore de worktrees de dépôt.",
   "c40dd083ef2241c1": "Afficher moins",
+  "ac741458ae982f1c": "Masquer les dossiers inactifs",
+  "184a32a344bac2fd": [
+    [
+      "count",
+      "plural",
+      { "one": [["count"], " dossier inactif"], "other": [["count"], " dossiers inactifs"] }
+    ]
+  ],
   "97979066245a093e": ["Afficher ", ["count"], " de plus"],
   "969c326dfa29e816": "Autres dépôts…",
   "81b1680c7d256484": ["Ajout d’un worktree de ", ["name"], "…"],
   "391e76391af3a049": "Ajouter un dépôt suivi à ce fil",
   "303cd42c8d9bc7e3": "Ajouter un worktree d’un dépôt suivi",
+  "546cc8739334a7a9": "Retirer",
   "562eeedc0de805fe": "Aucun autre dépôt",
   "e290137d462c8040": "Portez ce vieux whisky au juge blond qui fume.",
   "db6e935f737ae3c0": "Les messages, libellés et titres s’adaptent à cette taille.",

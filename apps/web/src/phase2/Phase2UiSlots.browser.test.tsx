@@ -65,6 +65,7 @@ function UsageLimitBannerSlot(props: Phase2UsageLimitBannerSlotProps) {
   return renderPhase2UsageLimitBannerSlot(props);
 }
 
+// The slots read no route and render no links, so they mount without a router.
 const renderSlot = (ui: ReactNode) =>
   render(<AppAtomRegistryProvider>{ui}</AppAtomRegistryProvider>, { router: false });
 
