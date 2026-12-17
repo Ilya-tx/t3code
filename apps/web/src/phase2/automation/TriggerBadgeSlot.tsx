@@ -3,6 +3,7 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   JobMemorySpec,
+  ReadJobMemoryInput,
   ScheduledTask,
   ScheduledTaskId,
 } from "@t3tools/contracts";
@@ -12,14 +13,10 @@ import { useContext, useEffect, useState } from "react";
 
 import { Badge } from "../../components/ui/badge";
 import { formatBytes } from "../../lib/formatBytes";
-import {
-  phase2AutomationEventsAtom,
-  type Phase2Command,
-  type Phase2ReadJobMemoryInput,
-} from "../phase2UiState";
+import { phase2AutomationEventsAtom, type Phase2Command } from "../phase2UiState";
 
 export interface TriggerBadgeCommands {
-  readonly readJobMemory: Phase2Command<Phase2ReadJobMemoryInput, JobMemorySpec>;
+  readonly readJobMemory: Phase2Command<ReadJobMemoryInput, JobMemorySpec>;
 }
 
 export function TriggerBadgeSlot(props: {

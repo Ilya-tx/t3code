@@ -10,7 +10,6 @@ import type {
   LeaseGeneration,
   ParentEdgeId,
   ProviderDriverKind,
-  ReadJobMemoryInput,
   RunId,
   ScheduledTaskId,
   ScopedSearchHit,
@@ -35,11 +34,6 @@ export interface Phase2Command<Input, Success> extends AtomCommand<
 export interface Phase2SwitchHumanAccountInput extends SwitchHumanAccountInput {
   readonly expectedEpoch?: AccountEpoch;
   readonly expectedHandleId?: AccountHandleId;
-}
-
-/** Badges read sizes only; the server answers with empty contentMd (contract pending). */
-export interface Phase2ReadJobMemoryInput extends ReadJobMemoryInput {
-  readonly metadataOnly?: boolean;
 }
 
 export interface Phase2PastSessionHit extends ScopedSearchHit {
