@@ -3855,7 +3855,10 @@ function OpenCommandPaletteDialog(props: {
                         : {})}
         />
         {paletteMode === "root" && threadSearchQuery.length > 0 ? (
-          <Phase2CommandPaletteSlot query={threadSearchQuery} />
+          <Phase2CommandPaletteSlot
+            query={threadSearchQuery}
+            environmentId={activeThread?.environmentId ?? primaryEnvironmentId}
+          />
         ) : null}
       </CommandPaletteThreadQueryContext>
     </CommandPaletteContent>

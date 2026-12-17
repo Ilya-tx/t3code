@@ -1,19 +1,32 @@
+import type { AtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type {
   AccountHandleId,
+  EffectClass,
   EnvironmentId,
   EventTriggerRule,
   FailoverState,
   IsoDateTime,
+  LeaseGeneration,
   ParentEdgeId,
   ProviderDriverKind,
   RunId,
   ScheduledTaskId,
   ScopedSearchHit,
   ScopedSearchResult,
+  ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 // Every atom defaults to empty, so each slot renders nothing until its pod feeds it data.
+
+/** The slice of an environment RPC command a slot calls; tests pass plain fakes. */
+export interface Phase2Command<Input, Success> extends AtomCommand<
+  { readonly environmentId: EnvironmentId; readonly input: Input },
+  Success,
+  unknown
+> {
+  readonly permissionAtom: (environmentId: EnvironmentId | null) => Atom.Atom<boolean>;
+}
 
 export interface Phase2PastSessionHit extends ScopedSearchHit {
   readonly title: string;
@@ -22,6 +35,8 @@ export interface Phase2PastSessionHit extends ScopedSearchHit {
 
 export interface Phase2PastSessions extends Omit<ScopedSearchResult, "hits"> {
   readonly query: string;
+  /** The environment that answered; hits from any other environment never render. */
+  readonly environmentId?: EnvironmentId;
   readonly hits: readonly Phase2PastSessionHit[];
 }
 
@@ -45,6 +60,11 @@ export interface Phase2AccountPool {
   readonly accounts: readonly Phase2PoolAccount[];
   readonly pinnedHandleId: AccountHandleId | null;
   readonly pausedUntil: IsoDateTime | null;
+  /** The thread the pool serves; Release and live status need it. */
+  readonly threadId?: ThreadId;
+  readonly activeRunId?: RunId | null;
+  /** Where Release hands the thread; defaults to the first other ready account. */
+  readonly fallbackHandleId?: AccountHandleId;
 }
 
 export const phase2FailoverPoolsAtom = Atom.make<readonly Phase2AccountPool[]>([]).pipe(
@@ -73,7 +93,15 @@ export const phase2AutomationEventsAtom = Atom.make<readonly Phase2TaskTrigger[]
 
 export type Phase2BannerNotice =
   | { readonly kind: "failover"; readonly runId: RunId; readonly accountLabel: string }
-  | { readonly kind: "reconcile"; readonly runId: RunId; readonly edgeId: ParentEdgeId };
+  | {
+      readonly kind: "reconcile";
+      readonly runId: RunId;
+      readonly edgeId: ParentEdgeId;
+      /** Review stays disabled without the environment that owns the edge. */
+      readonly environmentId?: EnvironmentId;
+      readonly expectedLeaseGeneration?: LeaseGeneration;
+      readonly effectClass?: EffectClass;
+    };
 
 export const phase2BannerNoticesAtom = Atom.make<readonly Phase2BannerNotice[]>([]).pipe(
   Atom.keepAlive,

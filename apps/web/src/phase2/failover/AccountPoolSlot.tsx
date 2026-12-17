@@ -1,27 +1,69 @@
-import { useAtomValue } from "@effect/atom-react";
-import { PROVIDER_DISPLAY_NAMES, type EnvironmentId } from "@t3tools/contracts";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  PROVIDER_DISPLAY_NAMES,
+  type EnvironmentId,
+  type FailoverStatus,
+  type FailoverStatusInput,
+  type SwitchHumanAccountInput,
+  type SwitchHumanAccountResult,
+} from "@t3tools/contracts";
+import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
-import { useState } from "react";
+import { useContext, useEffect, useState } from "react";
 
 import { SettingsGroup } from "../../components/settings/SettingsGroup";
 import { SettingsRow } from "../../components/settings/settingsLayout";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { useClientSettings } from "../../hooks/useSettings";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import {
   phase2FailoverPoolsAtom,
   type Phase2AccountPool,
+  type Phase2Command,
   type Phase2PoolAccount,
 } from "../phase2UiState";
+
+export interface AccountPoolCommands {
+  readonly getStatus: Phase2Command<FailoverStatusInput, FailoverStatus>;
+  readonly switchHumanAccount: Phase2Command<SwitchHumanAccountInput, SwitchHumanAccountResult>;
+}
 
 interface AccountPoolSlotProps {
   readonly environmentId: EnvironmentId;
   readonly readOnly: boolean;
-  /** Hands the pinned account back to automatic rotation; Release stays disabled without it. */
-  readonly onRelease?: (pool: Phase2AccountPool, account: Phase2PoolAccount) => void;
+  readonly commands: AccountPoolCommands;
+}
+
+function updatePool(
+  registry: AtomRegistry.AtomRegistry,
+  key: Pick<Phase2AccountPool, "environmentId" | "providerDriver">,
+  patch: Partial<Phase2AccountPool>,
+) {
+  registry.set(
+    phase2FailoverPoolsAtom,
+    registry
+      .get(phase2FailoverPoolsAtom)
+      .map((pool) =>
+        pool.environmentId === key.environmentId && pool.providerDriver === key.providerDriver
+          ? { ...pool, ...patch }
+          : pool,
+      ),
+  );
+}
+
+/** The account Release hands the thread to: the chosen fallback, else the first other ready one. */
+function releaseTarget(pool: Phase2AccountPool) {
+  return (
+    pool.fallbackHandleId ??
+    pool.accounts.find(
+      (account) => account.status === "active" && account.handleId !== pool.pinnedHandleId,
+    )?.handleId
+  );
 }
 
 export function AccountPoolSlot(props: AccountPoolSlotProps) {
@@ -35,7 +77,7 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
       key={pool.providerDriver}
       pool={pool}
       readOnly={props.readOnly}
-      {...(props.onRelease ? { onRelease: props.onRelease } : {})}
+      commands={props.commands}
     />
   ));
 }
@@ -43,13 +85,76 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
 function AccountPoolRow(props: {
   readonly pool: Phase2AccountPool;
   readonly readOnly: boolean;
-  readonly onRelease?: (pool: Phase2AccountPool, account: Phase2PoolAccount) => void;
+  readonly commands: AccountPoolCommands;
 }) {
   const gt = useGT();
   const resolve = useMessages();
+  const registry = useContext(RegistryContext);
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const [expanded, setExpanded] = useState(false);
-  const { pool, onRelease } = props;
+  const [releasing, setReleasing] = useState(false);
+  const { pool, commands } = props;
+  const switchHumanAccount = useAtomCommand(commands.switchHumanAccount, { reportFailure: false });
+  const mayRead = useAtomValue(commands.getStatus.permissionAtom(pool.environmentId));
+  const maySwitch = useAtomValue(commands.switchHumanAccount.permissionAtom(pool.environmentId));
+  const threadId = pool.threadId;
+  const target = releaseTarget(pool);
+  const canRelease =
+    !props.readOnly && maySwitch && threadId !== undefined && target !== undefined && !releasing;
+
+  const statusThreadId = mayRead ? threadId : undefined;
+  const getStatus = commands.getStatus;
+  const environmentId = pool.environmentId;
+  const providerDriver = pool.providerDriver;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refresh the pool from the external failover RPC
+  useEffect(() => {
+    if (statusThreadId === undefined) return;
+    const controller = new AbortController();
+    void runAtomCommand(
+      registry,
+      getStatus,
+      { environmentId, input: { threadId: statusThreadId, providerDriver } },
+      { signal: controller.signal, reportFailure: false },
+    ).then((result) => {
+      if (controller.signal.aborted || !AsyncResult.isSuccess(result)) return;
+      updatePool(
+        registry,
+        { environmentId, providerDriver },
+        {
+          state: result.value.state,
+          activeRunId: result.value.activeRunId,
+        },
+      );
+    });
+    return () => controller.abort();
+  }, [environmentId, getStatus, providerDriver, registry, statusThreadId]);
+
+  const release = async () => {
+    if (threadId === undefined || target === undefined) return;
+    setReleasing(true);
+    const result = await switchHumanAccount({
+      environmentId: pool.environmentId,
+      input: {
+        threadId,
+        providerDriver: pool.providerDriver,
+        targetHandleId: target,
+        activeRunId: pool.activeRunId ?? null,
+      },
+    });
+    setReleasing(false);
+    if (!AsyncResult.isSuccess(result)) return;
+    // The server binds the thread to the target as the new human pin, so mirror that.
+    const { activeHandleId } = result.value;
+    updatePool(registry, pool, {
+      state: "BOUND",
+      pinnedHandleId: activeHandleId,
+      accounts: pool.accounts.map((account) =>
+        account.handleId === activeHandleId
+          ? { ...account, status: "active" as const, resetsAt: null }
+          : account,
+      ),
+    });
+  };
   const formatReset = (iso: string) =>
     formatUpcomingTimestamp(iso, timestampFormat, undefined, undefined, resolve);
 
@@ -118,8 +223,8 @@ function AccountPoolRow(props: {
                     <Button
                       size="xs"
                       variant="outline"
-                      disabled={props.readOnly || onRelease === undefined}
-                      onClick={() => onRelease?.(pool, account)}
+                      disabled={!canRelease}
+                      onClick={() => void release()}
                     >
                       <T>Release</T>
                     </Button>

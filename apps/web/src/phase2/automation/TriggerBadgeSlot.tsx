@@ -1,11 +1,27 @@
-import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type {
+  EnvironmentId,
+  JobMemorySpec,
+  ReadJobMemoryInput,
+  ScheduledTaskId,
+} from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
+import { useContext, useEffect, useState } from "react";
 
 import { Badge } from "../../components/ui/badge";
-import { phase2AutomationEventsAtom } from "../phase2UiState";
+import { formatBytes } from "../../lib/formatBytes";
+import { phase2AutomationEventsAtom, type Phase2Command } from "../phase2UiState";
 
-export function TriggerBadgeSlot(props: { readonly environmentIds: readonly EnvironmentId[] }) {
+export interface TriggerBadgeCommands {
+  readonly readJobMemory: Phase2Command<ReadJobMemoryInput, JobMemorySpec>;
+}
+
+export function TriggerBadgeSlot(props: {
+  readonly environmentIds: readonly EnvironmentId[];
+  readonly commands: TriggerBadgeCommands;
+}) {
   const gt = useGT();
   const triggers = useAtomValue(phase2AutomationEventsAtom).filter((trigger) =>
     props.environmentIds.includes(trigger.environmentId),
@@ -28,8 +44,50 @@ export function TriggerBadgeSlot(props: { readonly environmentIds: readonly Envi
               <T>Trigger unavailable</T>
             )}
           </Badge>
+          {trigger.kind === "event" ? (
+            <JobMemoryBadge
+              environmentId={trigger.environmentId}
+              taskId={trigger.rule.taskId}
+              readJobMemory={props.commands.readJobMemory}
+            />
+          ) : null}
         </li>
       ))}
     </ul>
+  );
+}
+
+/** What the task remembers between runs; hidden while empty, unreadable or not permitted. */
+function JobMemoryBadge(props: {
+  readonly environmentId: EnvironmentId;
+  readonly taskId: ScheduledTaskId;
+  readonly readJobMemory: TriggerBadgeCommands["readJobMemory"];
+}) {
+  const gt = useGT();
+  const registry = useContext(RegistryContext);
+  const [memory, setMemory] = useState<JobMemorySpec | null>(null);
+  const { environmentId, taskId, readJobMemory } = props;
+  const allowed = useAtomValue(readJobMemory.permissionAtom(environmentId));
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- read the task's memory from the external automation RPC
+  useEffect(() => {
+    if (!allowed) return;
+    const controller = new AbortController();
+    void runAtomCommand(
+      registry,
+      readJobMemory,
+      { environmentId, input: { taskId } },
+      { signal: controller.signal, reportFailure: false },
+    ).then((result) => {
+      if (!controller.signal.aborted && AsyncResult.isSuccess(result)) setMemory(result.value);
+    });
+    return () => controller.abort();
+  }, [allowed, environmentId, readJobMemory, registry, taskId]);
+
+  if (!allowed || memory === null || memory.taskId !== taskId || memory.byteLen === 0) return null;
+  return (
+    <Badge variant="outline">
+      {gt`Memory ${{ used: formatBytes(memory.byteLen) }} of ${{ max: formatBytes(memory.maxBytes) }}`}
+    </Badge>
   );
 }

@@ -1,7 +1,9 @@
 import {
+  AccountEpoch,
   AccountHandleId,
   EnvironmentId,
   GrantEpoch,
+  LeaseGeneration,
   ParentEdgeId,
   ProjectId,
   ProviderDriverKind,
@@ -9,12 +11,19 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
+import { TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
+import { FailoverReconcileBannerSlot } from "./control/FailoverReconcileBannerSlot";
+import { AccountPoolSlot } from "./failover/AccountPoolSlot";
+import { PaletteSearchSlot } from "./search/PaletteSearchSlot";
 import {
   Phase2CommandPaletteSlot,
   Phase2ProviderSettingsSlot,
@@ -29,6 +38,7 @@ import {
   phase2SearchResultsAtom,
   type Phase2AccountPool,
   type Phase2BannerNotice,
+  type Phase2Command,
   type Phase2PastSessionHit,
   type Phase2PastSessions,
   type Phase2TaskTrigger,
@@ -59,6 +69,30 @@ function seedPhase2(seed: Phase2Seed): Disposable {
       appAtomRegistry.set(phase2BannerNoticesAtom, []);
     },
   };
+}
+
+const permittedAtom = Atom.make(true);
+
+class FakeRpcError extends Schema.TaggedError<FakeRpcError>()("FakeRpcError", {
+  reason: Schema.String,
+}) {}
+
+/** A stand-in environment command that records each call and answers with `respond`. */
+function fakeCommand<Input, Success>(
+  respond: (input: Input) => Effect.Effect<Success, FakeRpcError>,
+  permission: Atom.Atom<boolean> = permittedAtom,
+) {
+  const calls: Array<{ readonly environmentId: EnvironmentId; readonly input: Input }> = [];
+  const command: Phase2Command<Input, Success> = {
+    label: "phase2:fake-command",
+    run: (_registry, target) =>
+      Effect.suspend(() => {
+        calls.push(target);
+        return respond(target.input);
+      }),
+    permissionAtom: () => permission,
+  };
+  return { command, calls };
 }
 
 function UsageLimitBannerSlot(props: Phase2UsageLimitBannerSlotProps) {
@@ -378,6 +412,407 @@ describe("phase 2 inline slots", () => {
       );
 
       expect(screen.container.innerHTML).toBe("");
+    });
+  });
+  describe("live commands", () => {
+    it("searches past sessions live as the palette query changes", async () => {
+      using _state = seedPhase2({});
+      const search = fakeCommand((input: { readonly query: string }) =>
+        Effect.succeed({
+          grantEpoch: GrantEpoch.make(7),
+          verificationState: "EMIT" as const,
+          totalCount: 1,
+          hits: [providerHits[0]!].filter(() => input.query === query),
+        }),
+      );
+      await using screen = await renderSlot(
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />,
+      );
+
+      await expect.element(screen.getByText("Past sessions")).toBeVisible();
+      await expect.element(screen.getByText(providerHits[0]!.snippet)).toBeVisible();
+      await expect.element(screen.getByText(/\bClaude\b/)).toBeVisible();
+      expect(search.calls).toHaveLength(1);
+      expect(search.calls[0]).toMatchObject({ environmentId, input: { query } });
+    });
+
+    it("hides hits cached for another environment and re-asks the active one", async () => {
+      const otherEnvironmentId = EnvironmentId.make("environment:phase2-other");
+      using _state = seedPhase2({
+        search: pastSessions({ environmentId: otherEnvironmentId }),
+      });
+      const search = fakeCommand(() =>
+        Effect.succeed({
+          grantEpoch: GrantEpoch.make(9),
+          verificationState: "EMIT" as const,
+          totalCount: 1,
+          hits: [providerHits[1]!],
+        }),
+      );
+      await using screen = await renderSlot(
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />,
+      );
+
+      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
+      await expect.element(screen.getByText(providerHits[1]!.snippet)).toBeVisible();
+      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
+      expect(search.calls).toEqual([{ environmentId, input: { query, limit: 8 } }]);
+      expect(appAtomRegistry.get(phase2SearchResultsAtom)?.environmentId).toBe(environmentId);
+    });
+
+    it("re-asks on reopen even when the same query is cached, so a revoked grant collapses", async () => {
+      using _state = seedPhase2({});
+      let grantRevoked = false;
+      const search = fakeCommand(() =>
+        Effect.succeed({
+          grantEpoch: GrantEpoch.make(grantRevoked ? 10 : 7),
+          verificationState: grantRevoked ? ("SUPPRESS_ALL" as const) : ("EMIT" as const),
+          totalCount: grantRevoked ? 0 : 1,
+          hits: grantRevoked ? [] : [providerHits[0]!],
+        }),
+      );
+      const slot = (
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />
+      );
+      {
+        await using first = await renderSlot(slot);
+        await expect.element(first.getByText(providerHits[0]!.snippet)).toBeVisible();
+      }
+
+      grantRevoked = true;
+      await using reopened = await renderSlot(slot);
+
+      await expect.element(reopened.getByText("Search unavailable for this scope")).toBeVisible();
+      expect(textOf(reopened)).not.toContain(providerHits[0]!.snippet);
+      expect(search.calls).toHaveLength(2);
+    });
+
+    it("shows no cached hits on reopen until this open's live search answers", async () => {
+      using _state = seedPhase2({ search: pastSessions({ environmentId }) });
+      let answer: (() => void) | undefined;
+      const search = fakeCommand(() =>
+        Effect.callback<{
+          grantEpoch: GrantEpoch;
+          verificationState: "SUPPRESS_ALL";
+          totalCount: number;
+          hits: never[];
+        }>((resume) => {
+          answer = () =>
+            resume(
+              Effect.succeed({
+                grantEpoch: GrantEpoch.make(10),
+                verificationState: "SUPPRESS_ALL" as const,
+                totalCount: 0,
+                hits: [],
+              }),
+            );
+        }),
+      );
+      await using screen = await renderSlot(
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />,
+      );
+
+      expect(textOf(screen)).toBe("");
+      await expect.poll(() => search.calls.length).toBe(1);
+      expect(textOf(screen)).toBe("");
+      answer!();
+      await expect.element(screen.getByText("Search unavailable for this scope")).toBeVisible();
+      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
+    });
+
+    it("hides verified hits as soon as search permission is revoked", async () => {
+      using _state = seedPhase2({});
+      const permission = Atom.make(true);
+      const search = fakeCommand(
+        () =>
+          Effect.succeed({
+            grantEpoch: GrantEpoch.make(7),
+            verificationState: "EMIT" as const,
+            totalCount: 1,
+            hits: [providerHits[0]!],
+          }),
+        permission,
+      );
+      await using screen = await renderSlot(
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />,
+      );
+      await expect.element(screen.getByText(providerHits[0]!.snippet)).toBeVisible();
+
+      appAtomRegistry.set(permission, false);
+
+      await expect.poll(() => textOf(screen)).toBe("");
+      expect(search.calls).toHaveLength(1);
+    });
+
+    it("never renders unstamped cached hits for an active environment", async () => {
+      using _state = seedPhase2({ search: pastSessions() });
+      await using screen = await renderSlot(
+        <PaletteSearchSlot query={query} environmentId={environmentId} />,
+      );
+
+      expect(textOf(screen)).toBe("");
+    });
+
+    it.each([
+      [
+        "the scope is suppressed",
+        () =>
+          Effect.succeed({
+            grantEpoch: GrantEpoch.make(8),
+            verificationState: "SUPPRESS_ALL" as const,
+            totalCount: 3,
+            hits: providerHits,
+          }),
+      ],
+      ["the request fails", () => Effect.fail(new FakeRpcError({ reason: "socket closed" }))],
+    ])("collapses a live search when %s", async (_name, respond) => {
+      using _state = seedPhase2({});
+      const search = fakeCommand(respond);
+      await using screen = await renderSlot(
+        <PaletteSearchSlot
+          query={query}
+          environmentId={environmentId}
+          commands={{ queryScoped: search.command }}
+        />,
+      );
+
+      await expect.element(screen.getByText("Search unavailable for this scope")).toBeVisible();
+      expect(search.calls).toHaveLength(1);
+      expect(textOf(screen)).not.toMatch(/\d|socket/);
+    });
+
+    it("releases a pinned account by switching the thread to a ready one", async () => {
+      const threadId = ThreadId.make("thread:pinned");
+      using _state = seedPhase2({ pools: [accountPool({ threadId })] });
+      const getStatus = fakeCommand(() =>
+        Effect.succeed({
+          threadId,
+          providerDriver: ProviderDriverKind.make("claudeAgent"),
+          activeHandleId: handle("Work"),
+          accountEpoch: AccountEpoch.make(3),
+          humanFloorEpoch: AccountEpoch.make(3),
+          activeRunId: runId,
+          state: "BOUND" as const,
+          cooldowns: [],
+          updatedAt: "2026-12-16T12:00:00.000Z",
+        }),
+      );
+      const switchHumanAccount = fakeCommand(() =>
+        Effect.succeed({
+          threadId,
+          activeHandleId: handle("Personal"),
+          accountEpoch: AccountEpoch.make(4),
+          humanFloorEpoch: AccountEpoch.make(4),
+        }),
+      );
+      await using screen = await renderSlot(
+        <AccountPoolSlot
+          environmentId={environmentId}
+          readOnly={false}
+          commands={{
+            getStatus: getStatus.command,
+            switchHumanAccount: switchHumanAccount.command,
+          }}
+        />,
+      );
+
+      await userEvent.click(screen.getByRole("button", { expanded: false }));
+      const release = screen.getByRole("button", { name: "Release" });
+      await expect.element(release).toBeEnabled();
+      expect(getStatus.calls[0]?.input).toEqual({
+        threadId,
+        providerDriver: ProviderDriverKind.make("claudeAgent"),
+      });
+      await expect
+        .poll(() => appAtomRegistry.get(phase2FailoverPoolsAtom)[0]?.activeRunId)
+        .toBe(runId);
+
+      await userEvent.click(release);
+
+      await expect
+        .poll(() => appAtomRegistry.get(phase2FailoverPoolsAtom)[0]?.pinnedHandleId)
+        .toBe(handle("Personal"));
+      expect(appAtomRegistry.get(phase2FailoverPoolsAtom)[0]).toMatchObject({
+        state: "BOUND",
+        pinnedHandleId: handle("Personal"),
+      });
+      expect(
+        appAtomRegistry
+          .get(phase2FailoverPoolsAtom)[0]
+          ?.accounts.find((account) => account.handleId === handle("Personal"))?.status,
+      ).toBe("active");
+      await expect
+        .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
+        .toContain("Personal");
+      expect(switchHumanAccount.calls).toEqual([
+        {
+          environmentId,
+          input: {
+            threadId,
+            providerDriver: ProviderDriverKind.make("claudeAgent"),
+            targetHandleId: handle("Personal"),
+            activeRunId: runId,
+          },
+        },
+      ]);
+    });
+
+    it("keeps Release disabled for a read-only viewer", async () => {
+      using _state = seedPhase2({
+        pools: [accountPool({ threadId: ThreadId.make("thread:pinned") })],
+      });
+      const getStatus = fakeCommand(() => Effect.fail(new FakeRpcError({ reason: "offline" })));
+      const switchHumanAccount = fakeCommand(() =>
+        Effect.fail(new FakeRpcError({ reason: "unreachable" })),
+      );
+      await using screen = await renderSlot(
+        <AccountPoolSlot
+          environmentId={environmentId}
+          readOnly
+          commands={{
+            getStatus: getStatus.command,
+            switchHumanAccount: switchHumanAccount.command,
+          }}
+        />,
+      );
+
+      await userEvent.click(screen.getByRole("button", { expanded: false }));
+      await expect.element(screen.getByRole("button", { name: "Release" })).toBeDisabled();
+      expect(switchHumanAccount.calls).toHaveLength(0);
+    });
+
+    it("reconciles the edge from Review and clears the settled notice", async () => {
+      const edgeId = ParentEdgeId.make("edge:phase2-ui");
+      using _state = seedPhase2({
+        notices: [
+          {
+            kind: "reconcile",
+            runId,
+            edgeId,
+            environmentId,
+            expectedLeaseGeneration: LeaseGeneration.make(3),
+            effectClass: "EXTERNAL_SIDE_EFFECT",
+          },
+        ],
+      });
+      const reconcileEdge = fakeCommand(() =>
+        Effect.succeed({
+          edgeId,
+          state: "ADOPTED" as const,
+          leaseGeneration: LeaseGeneration.make(1),
+          adoptedReceipt: null,
+        }),
+      );
+      await using screen = await renderSlot(
+        <FailoverReconcileBannerSlot
+          runId={runId}
+          controlCommands={{ reconcileEdge: reconcileEdge.command }}
+        />,
+      );
+
+      const review = screen.getByRole("button", { name: "Review" });
+      await expect.element(review).toBeEnabled();
+      await userEvent.click(review);
+
+      await expect.element(screen.getByText("Needs your check")).not.toBeInTheDocument();
+      expect(reconcileEdge.calls).toEqual([
+        {
+          environmentId,
+          input: {
+            edgeId,
+            expectedLeaseGeneration: LeaseGeneration.make(3),
+            effectClass: "EXTERNAL_SIDE_EFFECT",
+          },
+        },
+      ]);
+      expect(appAtomRegistry.get(phase2BannerNoticesAtom)).toEqual([]);
+    });
+
+    it("keeps Review disabled for a notice without the lease generation it fences on", async () => {
+      using _state = seedPhase2({
+        notices: [
+          { kind: "reconcile", runId, edgeId: ParentEdgeId.make("edge:no-lease"), environmentId },
+        ],
+      });
+      const reconcileEdge = fakeCommand(() =>
+        Effect.fail(new FakeRpcError({ reason: "must not be called" })),
+      );
+      await using screen = await renderSlot(
+        <FailoverReconcileBannerSlot
+          runId={runId}
+          controlCommands={{ reconcileEdge: reconcileEdge.command }}
+        />,
+      );
+
+      await expect.element(screen.getByRole("button", { name: "Review" })).toBeDisabled();
+      expect(reconcileEdge.calls).toHaveLength(0);
+    });
+
+    it("shows a live job memory badge for event triggers and nothing when empty", async () => {
+      const taskId = ScheduledTaskId.make("task:on-push");
+      const readJobMemory = fakeCommand(() =>
+        Effect.succeed({
+          taskId,
+          contentMd: "last seen push: main",
+          byteLen: 2_048,
+          maxBytes: 32_768,
+          updatedAt: "2026-12-16T12:00:00.000Z",
+        }),
+      );
+      const commands = { readJobMemory: readJobMemory.command };
+      {
+        using _state = seedPhase2({});
+        await using empty = await renderSlot(
+          <TriggerBadgeSlot environmentIds={[environmentId]} commands={commands} />,
+        );
+        expect(empty.container.innerHTML).toBe("");
+        expect(readJobMemory.calls).toHaveLength(0);
+      }
+
+      using _state = seedPhase2({
+        triggers: [
+          {
+            kind: "event",
+            environmentId,
+            taskTitle: "Review pushes",
+            rule: {
+              taskId,
+              source: "push",
+              coalesceWindowSeconds: 30,
+              dedupeTtlSeconds: 600,
+              missedRunPolicy: { graceMs: 0, spreadMs: 0, coalescePolicy: "latest" },
+              enabled: true,
+            },
+          },
+        ],
+      });
+      await using screen = await renderSlot(
+        <TriggerBadgeSlot environmentIds={[environmentId]} commands={commands} />,
+      );
+
+      await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
+      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId } }]);
+      expect(screen.getByRole("switch").elements()).toHaveLength(0);
     });
   });
 });

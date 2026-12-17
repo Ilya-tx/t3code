@@ -28,6 +28,8 @@ const phase2Commands = {
 
 export interface Phase2CommandPaletteSlotProps {
   readonly query: string;
+  /** Past sessions search runs live only with an environment to ask. */
+  readonly environmentId?: EnvironmentId | null;
 }
 
 export interface Phase2ProviderSettingsSlotProps {
@@ -70,16 +72,20 @@ interface Phase2SlotRenderers {
 
 // Pods plug inline renderers into these slots without adding top-level tabs or touching hubs.
 const phase2SlotRenderers: Phase2SlotRenderers = {
-  commandPalette: ({ query }) => <PaletteSearchSlot query={query} />,
-  providerSettings: ({ environmentId, readOnly }) => (
+  commandPalette: ({ query, environmentId, commands }) => (
+    <PaletteSearchSlot query={query} environmentId={environmentId ?? null} commands={commands} />
+  ),
+  providerSettings: ({ environmentId, readOnly, commands }) => (
     <Suspense fallback={null}>
-      <AccountPoolSlot environmentId={environmentId} readOnly={readOnly} />
+      <AccountPoolSlot environmentId={environmentId} readOnly={readOnly} commands={commands} />
     </Suspense>
   ),
-  scheduledTasks: ({ environmentIds }) => <TriggerBadgeSlot environmentIds={environmentIds} />,
-  usageLimitBanner: ({ runId }) => (
+  scheduledTasks: ({ environmentIds, commands }) => (
+    <TriggerBadgeSlot environmentIds={environmentIds} commands={commands} />
+  ),
+  usageLimitBanner: ({ runId, controlCommands }) => (
     <Suspense fallback={null}>
-      <FailoverReconcileBannerSlot runId={runId} />
+      <FailoverReconcileBannerSlot runId={runId} controlCommands={controlCommands} />
     </Suspense>
   ),
 };
