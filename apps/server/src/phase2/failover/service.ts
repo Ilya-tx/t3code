@@ -8,10 +8,16 @@ import {
   type FailoverStatus,
   type FailoverStatusInput,
   HumanFloorBlockedError,
+  type ModelSelection,
   NonNegativeInt,
+  type ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   type RecordAccountCooldownInput,
+  resolveProjectProviderInstanceEnabled,
+  resolveProviderInstanceEnabled,
   RunId,
+  type ServerSettings,
   StaleAccountFencedError,
   type SwitchHumanAccountInput,
   type SwitchHumanAccountResult,
@@ -25,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -51,6 +58,57 @@ export interface ThreadAccountBinding {
   readonly poolHandleIds: ReadonlyArray<AccountHandleId>;
 }
 
+export interface LiveHumanAccountReleaseRuntime {
+  readonly withThreadLock: <A, E, R>(
+    threadId: ThreadId,
+    run: (locked: {
+      readonly getThreadState: Effect.Effect<
+        | {
+            readonly projectId: ProjectId;
+            readonly modelSelection: ModelSelection;
+            readonly providerInstanceId: ProviderInstanceId;
+            readonly isEligible: boolean;
+            readonly isIdle: boolean;
+          }
+        | undefined
+      >;
+      readonly getProviderInstanceInfo: (instanceId: ProviderInstanceId) => Effect.Effect<
+        | {
+            readonly driver: ProviderDriverKind;
+            readonly enabled: boolean;
+          }
+        | undefined
+      >;
+      readonly setModelSelection: (input: {
+        readonly commandName: string;
+        readonly modelSelection: ModelSelection;
+      }) => Effect.Effect<boolean>;
+    }) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
+  readonly getServerSettings: Effect.Effect<
+    Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides"> | undefined
+  >;
+  readonly getLiveProviderInstance?: (instanceId: ProviderInstanceId) => Effect.Effect<
+    | {
+        readonly driverKind: ProviderDriverKind;
+        readonly enabled: boolean;
+        readonly snapshot:
+          | {
+              readonly driver: ProviderDriverKind;
+              readonly enabled: boolean;
+              readonly installed: boolean;
+              readonly authStatus: string;
+              readonly availability?: "available" | "unavailable" | undefined;
+              readonly models: ReadonlyArray<{ readonly slug: string }>;
+              readonly modelsIncomplete?: boolean | undefined;
+            }
+          | undefined;
+      }
+    | undefined
+  >;
+  readonly hasLiveProviderInstances?: Effect.Effect<boolean>;
+}
+
 export class AccountFailoverService extends Context.Service<
   AccountFailoverService,
   {
@@ -70,6 +128,10 @@ export class AccountFailoverService extends Context.Service<
     ) => Effect.Effect<FailoverBetweenTurnsResult, AccountFailoverError>;
     readonly switchHumanAccount: (
       input: SwitchHumanAccountInput,
+    ) => Effect.Effect<SwitchHumanAccountResult, AccountFailoverError>;
+    readonly releaseHumanAccount: (
+      input: SwitchHumanAccountInput,
+      runtime: LiveHumanAccountReleaseRuntime | undefined,
     ) => Effect.Effect<SwitchHumanAccountResult, AccountFailoverError>;
     readonly recordCooldown: (
       input: RecordAccountCooldownInput,
@@ -488,12 +550,12 @@ const makeAccountFailover = Effect.gen(function* () {
         threadId: input.threadId,
         providerDriver: input.providerDriver,
         activeHandleId: null,
-        accountEpoch: AccountEpoch.make(row?.account_epoch ?? 0),
-        humanFloorEpoch: AccountEpoch.make(row?.human_floor_epoch ?? 0),
+        accountEpoch: AccountEpoch.make(0),
+        humanFloorEpoch: AccountEpoch.make(0),
         activeRunId: null,
         state: "BOUND" as const,
         cooldowns: activeCooldowns,
-        updatedAt: row?.updated_at ?? DateTime.formatIso(now),
+        updatedAt: DateTime.formatIso(now),
       };
     }
 
@@ -542,6 +604,325 @@ const makeAccountFailover = Effect.gen(function* () {
       ...(handleId === undefined ? {} : { handleId }),
     });
   };
+
+  const decodeProviderInstanceId = Schema.decodeEffect(ProviderInstanceId);
+
+  const releaseHumanAccount = Effect.fn("Phase2Failover.releaseHumanAccount")(function* (
+    input: SwitchHumanAccountInput,
+    runtime: LiveHumanAccountReleaseRuntime | undefined,
+  ) {
+    if (
+      runtime === undefined ||
+      input.expectedEpoch === undefined ||
+      input.expectedHandleId === undefined
+    ) {
+      return yield* staleFenceError(
+        undefined,
+        input.threadId,
+        RunId.make("human-switch"),
+        input.expectedEpoch ?? AccountEpoch.make(0),
+      );
+    }
+
+    const expectedEpoch = input.expectedEpoch;
+    const expectedHandleId = input.expectedHandleId;
+    const targetInstanceIdOption = yield* decodeProviderInstanceId(input.targetHandleId).pipe(
+      Effect.option,
+    );
+    const expectedInstanceIdOption = yield* decodeProviderInstanceId(expectedHandleId).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(targetInstanceIdOption) || Option.isNone(expectedInstanceIdOption)) {
+      return yield* staleFenceError(
+        undefined,
+        input.threadId,
+        RunId.make("human-switch"),
+        expectedEpoch,
+      );
+    }
+    const targetInstanceId = targetInstanceIdOption.value;
+
+    return yield* queue.withThreadLock(
+      input.threadId,
+      runtime.withThreadLock(
+        input.threadId,
+        Effect.fnUntraced(function* (locked) {
+          const row = yield* readEpochRow(sql, input.threadId);
+          const currentEpoch = AccountEpoch.make(row?.account_epoch ?? 0);
+          const currentHumanFloorEpoch = AccountEpoch.make(row?.human_floor_epoch ?? 0);
+          const fail = () =>
+            staleFenceError(row, input.threadId, RunId.make("human-switch"), expectedEpoch);
+
+          const threadState = yield* locked.getThreadState;
+          if (
+            threadState === undefined ||
+            !threadState.isEligible ||
+            !threadState.isIdle ||
+            threadState.providerInstanceId !== threadState.modelSelection.instanceId
+          ) {
+            return yield* fail();
+          }
+
+          const currentInstanceId = threadState.modelSelection.instanceId;
+          const currentHandleId = AccountHandleId.make(currentInstanceId);
+          if (currentHandleId !== expectedHandleId) {
+            return yield* fail();
+          }
+
+          const settings = yield* runtime.getServerSettings;
+          if (settings === undefined) {
+            return yield* fail();
+          }
+
+          const currentInfo = yield* locked.getProviderInstanceInfo(currentInstanceId);
+          if (currentInfo === undefined || currentInfo.driver !== input.providerDriver) {
+            return yield* fail();
+          }
+          const currentConfig = Object.hasOwn(settings.providerInstances, currentInstanceId)
+            ? settings.providerInstances[currentInstanceId]
+            : undefined;
+          if (currentConfig !== undefined && currentConfig.driver !== input.providerDriver) {
+            return yield* fail();
+          }
+
+          const targetInfo = yield* locked.getProviderInstanceInfo(targetInstanceId);
+          if (
+            targetInfo === undefined ||
+            !targetInfo.enabled ||
+            targetInfo.driver !== input.providerDriver
+          ) {
+            return yield* fail();
+          }
+          const targetConfig = Object.hasOwn(settings.providerInstances, targetInstanceId)
+            ? settings.providerInstances[targetInstanceId]
+            : undefined;
+          if (
+            targetConfig !== undefined &&
+            (targetConfig.driver !== input.providerDriver ||
+              !resolveProviderInstanceEnabled(targetConfig))
+          ) {
+            return yield* fail();
+          }
+          if (
+            !resolveProjectProviderInstanceEnabled(
+              settings,
+              threadState.projectId,
+              targetInstanceId,
+            )
+          ) {
+            return yield* fail();
+          }
+
+          if (hooks?.accountPool !== undefined) {
+            const configuredPool = hooks.accountPool.get(input.providerDriver) ?? [];
+            if (!configuredPool.includes(input.targetHandleId)) {
+              return yield* fail();
+            }
+          }
+
+          if (runtime.getLiveProviderInstance !== undefined) {
+            const hasLiveRegistry =
+              runtime.hasLiveProviderInstances === undefined
+                ? false
+                : yield* runtime.hasLiveProviderInstances;
+            const liveCurrent = yield* runtime.getLiveProviderInstance(currentInstanceId);
+            if (liveCurrent !== undefined && liveCurrent.driverKind !== input.providerDriver) {
+              return yield* fail();
+            }
+            const liveTarget = yield* runtime.getLiveProviderInstance(targetInstanceId);
+            if (hasLiveRegistry && liveTarget === undefined) {
+              return yield* fail();
+            }
+            if (liveTarget !== undefined) {
+              if (!liveTarget.enabled || liveTarget.driverKind !== input.providerDriver) {
+                return yield* fail();
+              }
+              const snapshot = liveTarget.snapshot;
+              if (snapshot !== undefined) {
+                if (
+                  !snapshot.enabled ||
+                  !snapshot.installed ||
+                  snapshot.availability === "unavailable" ||
+                  snapshot.authStatus === "unauthenticated" ||
+                  snapshot.driver !== input.providerDriver
+                ) {
+                  return yield* fail();
+                }
+                if (
+                  snapshot.models.length > 0 &&
+                  snapshot.modelsIncomplete !== true &&
+                  !snapshot.models.some((model) => model.slug === threadState.modelSelection.model)
+                ) {
+                  return yield* fail();
+                }
+              }
+            }
+          }
+
+          if (expectedEpoch === 0) {
+            if (row !== undefined || input.targetHandleId !== currentHandleId) {
+              return yield* fail();
+            }
+            const nextEpoch = AccountEpoch.make(1);
+            const updatedAt = DateTime.formatIso(yield* DateTime.now);
+            yield* sql
+              .withTransaction(
+                upsertEpochRow({
+                  threadId: input.threadId,
+                  providerDriver: input.providerDriver,
+                  activeHandleId: currentHandleId,
+                  accountEpoch: nextEpoch,
+                  humanFloorEpoch: nextEpoch,
+                  activeRunId: null,
+                  updatedAt,
+                }),
+              )
+              .pipe(Effect.mapError(() => fail()));
+            chainByThread.delete(input.threadId);
+            return {
+              threadId: input.threadId,
+              activeHandleId: currentHandleId,
+              accountEpoch: nextEpoch,
+              humanFloorEpoch: nextEpoch,
+            };
+          }
+
+          if (
+            row === undefined ||
+            row.provider_driver !== input.providerDriver ||
+            row.active_handle_id === null ||
+            row.active_handle_id !== expectedHandleId ||
+            currentEpoch !== expectedEpoch ||
+            currentHumanFloorEpoch <= 0 ||
+            currentHumanFloorEpoch !== currentEpoch ||
+            input.targetHandleId === currentHandleId
+          ) {
+            return yield* fail();
+          }
+
+          const now = yield* DateTime.now;
+          const nowMs = DateTime.toEpochMillis(now);
+          const targetCooldown = yield* readCooldownByHandle(sql, input.targetHandleId);
+          if (targetCooldown !== undefined && isCooldownActive(targetCooldown.resets_at, nowMs)) {
+            return yield* fail();
+          }
+
+          const previousActiveHandleId = AccountHandleId.make(row.active_handle_id);
+          const previousActiveRunId =
+            row.active_run_id === null ? null : RunId.make(row.active_run_id);
+          const previousModelSelection = threadState.modelSelection;
+          const nextModelSelection: ModelSelection = {
+            ...previousModelSelection,
+            instanceId: targetInstanceId,
+          };
+
+          const nextEpoch = AccountEpoch.make(currentEpoch + 1);
+          const rollbackModelAndEpoch = Effect.gen(function* () {
+            yield* locked
+              .setModelSelection({
+                commandName: "release-rollback",
+                modelSelection: previousModelSelection,
+              })
+              .pipe(
+                Effect.catchCause((rollbackCause) =>
+                  Effect.logWarning("phase2.failover.live-release-model-rollback-failed", {
+                    threadId: input.threadId,
+                    accountEpoch: currentEpoch,
+                    cause: rollbackCause,
+                  }),
+                ),
+              );
+            yield* sql
+              .withTransaction(
+                upsertEpochRow({
+                  threadId: input.threadId,
+                  providerDriver: input.providerDriver,
+                  activeHandleId: previousActiveHandleId,
+                  accountEpoch: currentEpoch,
+                  humanFloorEpoch: currentHumanFloorEpoch,
+                  activeRunId: previousActiveRunId,
+                  updatedAt: row.updated_at,
+                }),
+              )
+              .pipe(
+                Effect.catchCause((rollbackCause) =>
+                  Effect.logWarning("phase2.failover.live-release-epoch-rollback-failed", {
+                    threadId: input.threadId,
+                    accountEpoch: currentEpoch,
+                    cause: rollbackCause,
+                  }),
+                ),
+              );
+          });
+
+          return yield* Effect.uninterruptibleMask((restore) => {
+            let modelSwitched = false;
+            let committed = false;
+            return restore(
+              Effect.gen(function* () {
+                const modelSetOk = yield* locked.setModelSelection({
+                  commandName: "release",
+                  modelSelection: nextModelSelection,
+                });
+                if (!modelSetOk) {
+                  return yield* fail();
+                }
+                modelSwitched = true;
+
+                yield* revokeAndDrainEpoch({
+                  threadId: input.threadId,
+                  runId: RunId.make("human-switch"),
+                  accountEpoch: currentEpoch,
+                });
+
+                const commitUpdatedAt = DateTime.formatIso(yield* DateTime.now);
+                yield* sql
+                  .withTransaction(
+                    Effect.gen(function* () {
+                      yield* sql`
+                        DELETE FROM phase2_account_cooldowns
+                        WHERE handle_id = ${input.targetHandleId}
+                      `;
+                      yield* upsertEpochRow({
+                        threadId: input.threadId,
+                        providerDriver: input.providerDriver,
+                        activeHandleId: input.targetHandleId,
+                        accountEpoch: nextEpoch,
+                        humanFloorEpoch: currentHumanFloorEpoch,
+                        activeRunId: null,
+                        updatedAt: commitUpdatedAt,
+                      });
+                    }),
+                  )
+                  .pipe(Effect.mapError(() => fail()));
+                committed = true;
+                chainByThread.delete(input.threadId);
+                return {
+                  threadId: input.threadId,
+                  activeHandleId: input.targetHandleId,
+                  accountEpoch: nextEpoch,
+                  humanFloorEpoch: currentHumanFloorEpoch,
+                };
+              }),
+            ).pipe(
+              Effect.onError(() =>
+                modelSwitched && !committed ? rollbackModelAndEpoch : Effect.void,
+              ),
+              Effect.catchCause((cause) =>
+                Cause.hasInterrupts(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("phase2.failover.live-release-commit-failed", {
+                      threadId: input.threadId,
+                      accountEpoch: currentEpoch,
+                      cause,
+                    }).pipe(Effect.andThen(Effect.fail(fail()))),
+              ),
+            );
+          });
+        }),
+      ),
+    );
+  });
 
   const switchHumanAccount = Effect.fn("Phase2Failover.switchHumanAccount")(function* (
     input: SwitchHumanAccountInput,
@@ -890,6 +1271,7 @@ const makeAccountFailover = Effect.gen(function* () {
     getThreadBinding,
     failoverBetweenTurns,
     switchHumanAccount,
+    releaseHumanAccount,
     recordCooldown,
     registerSessionStopper,
   });

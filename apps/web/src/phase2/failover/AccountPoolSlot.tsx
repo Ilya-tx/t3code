@@ -7,6 +7,7 @@ import {
   type FailoverStatusInput,
   type ProviderDriverKind,
   type ProviderInstanceId,
+  type SwitchHumanAccountInput,
   type SwitchHumanAccountResult,
   type ThreadId,
   AccountEpoch,
@@ -30,15 +31,11 @@ import {
   type Phase2AccountPool,
   type Phase2Command,
   type Phase2PoolAccount,
-  type Phase2SwitchHumanAccountInput,
 } from "../phase2UiState";
 
 export interface AccountPoolCommands {
   readonly getStatus: Phase2Command<FailoverStatusInput, FailoverStatus>;
-  readonly switchHumanAccount: Phase2Command<
-    Phase2SwitchHumanAccountInput,
-    SwitchHumanAccountResult
-  >;
+  readonly switchHumanAccount: Phase2Command<SwitchHumanAccountInput, SwitchHumanAccountResult>;
 }
 
 /** An enabled provider instance in the slot's environment; its id is the failover handle. */
@@ -51,7 +48,7 @@ export interface AccountPoolInstance {
   readonly active?: boolean;
 }
 
-type ReleaseGuard = Pick<Phase2SwitchHumanAccountInput, "expectedEpoch" | "expectedHandleId">;
+type ReleaseGuard = Pick<SwitchHumanAccountInput, "expectedEpoch" | "expectedHandleId">;
 
 interface AccountPoolSlotProps {
   readonly environmentId: EnvironmentId;
