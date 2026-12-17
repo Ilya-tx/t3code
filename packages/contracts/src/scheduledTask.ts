@@ -18,6 +18,7 @@ import {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
 } from "./orchestrationV2.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
+import { MissedRunPolicy } from "./phase2/automation.ts";
 
 const TimeOfDay = TrimmedNonEmptyString.check(
   Schema.isPattern(/^([01]?\d|2[0-3]):([0-5]\d)$/),
@@ -30,6 +31,7 @@ const ScheduledTaskIntervalMs = Schema.Int.check(Schema.isGreaterThan(0));
 const ScheduledTaskIntervalSchedule = Schema.Struct({
   type: Schema.Literal("interval"),
   everyMs: ScheduledTaskIntervalMs,
+  missedRunPolicy: Schema.optional(MissedRunPolicy),
 });
 
 const ScheduledTaskFixedTimeSchedule = Schema.Struct({
@@ -44,6 +46,7 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
       description: "Default: every day.",
     }),
   ),
+  missedRunPolicy: Schema.optional(MissedRunPolicy),
 });
 
 const ISO_WITH_OFFSET =
@@ -72,6 +75,7 @@ const ScheduledTaskOnceSchedule = Schema.Struct({
       (value) => isIsoWithOffset(value) || "Expected an ISO date and time with an offset.",
     ),
   ),
+  missedRunPolicy: Schema.optional(MissedRunPolicy),
 });
 
 const ScheduledTaskWebhookSignatureFields = {
@@ -213,6 +217,12 @@ export const ScheduledTaskSchedule = Schema.Union([
 ]);
 export type ScheduledTaskSchedule = typeof ScheduledTaskSchedule.Type;
 
+const ScheduledTaskUpsertMissedRunPolicy = Schema.optional(Schema.NullOr(MissedRunPolicy)).annotate(
+  {
+    description: "Optional missed-run policy. Omitted: keep stored. Null clears.",
+  },
+);
+
 export const ScheduledTaskUpsertSchedule = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("interval"),
@@ -221,9 +231,16 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
     ).annotate({
       description: "Min 60000.",
     }),
+    missedRunPolicy: ScheduledTaskUpsertMissedRunPolicy,
   }),
-  ScheduledTaskFixedTimeSchedule,
-  ScheduledTaskOnceSchedule,
+  Schema.Struct({
+    ...ScheduledTaskFixedTimeSchedule.fields,
+    missedRunPolicy: ScheduledTaskUpsertMissedRunPolicy,
+  }),
+  Schema.Struct({
+    ...ScheduledTaskOnceSchedule.fields,
+    missedRunPolicy: ScheduledTaskUpsertMissedRunPolicy,
+  }),
   ScheduledTaskUpsertWebhookSchedule,
 ]);
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;

@@ -25,6 +25,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { evaluateMissedRunSlots } from "../../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import { AutomationTestHooks } from "./testHooks.ts";
 
@@ -103,16 +104,6 @@ function resolveCoalesceWindowMs(scheduleJson: string, dedupeTtlMs: number): num
     // Ignore malformed schedule metadata and use the default burst coalesce window.
   }
   return Math.min(DEFAULT_COALESCE_WINDOW_MS, dedupeTtlMs);
-}
-
-function deterministicSpreadDelayMs(taskId: string, spreadMs: number): number {
-  if (spreadMs <= 0) return 0;
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < taskId.length; index += 1) {
-    hash ^= taskId.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash % (spreadMs + 1);
 }
 
 const make = Effect.gen(function* () {
@@ -322,33 +313,7 @@ const make = Effect.gen(function* () {
     input: EvaluateMissedRunsInput,
   ) {
     yield* Effect.void;
-    const nowMs = Date.parse(input.now);
-    const eligible = input.scheduledSlots
-      .map((iso) => ({ iso, ms: Date.parse(iso) }))
-      .filter(
-        ({ ms }) =>
-          Number.isFinite(ms) &&
-          Number.isFinite(nowMs) &&
-          ms <= nowMs &&
-          nowMs - ms <= input.policy.graceMs,
-      )
-      .toSorted((left, right) => left.ms - right.ms);
-
-    const coalescedCount = eligible.length;
-    let selectedSlot: IsoDateTime | null = null;
-    if (coalescedCount > 0 && input.policy.coalescePolicy !== "skip") {
-      selectedSlot =
-        input.policy.coalescePolicy === "latest"
-          ? eligible[coalescedCount - 1]!.iso
-          : eligible[0]!.iso;
-    }
-
-    return {
-      taskId: input.taskId,
-      coalescedCount,
-      selectedSlot,
-      spreadDelayMs: deterministicSpreadDelayMs(input.taskId, input.policy.spreadMs),
-    };
+    return evaluateMissedRunSlots(input);
   });
 
   const readJobMemory = Effect.fn("Phase2Automation.readJobMemory")(function* (

@@ -1,8 +1,7 @@
 import {
   AutomationEventId,
   type IsoDateTime,
-  MIN_SCHEDULED_TASK_INTERVAL_MS,
-  MissedRunPolicy,
+  type MissedRunPolicy,
   type ScheduledTaskId,
   ScheduledTaskSchedule,
 } from "@t3tools/contracts";
@@ -17,104 +16,36 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { nextScheduledRunAt } from "../../scheduledTasks/Schedule.ts";
+import {
+  computeMissedSlots,
+  nextScheduledRunAt,
+  type NonWebhookScheduledTaskSchedule,
+} from "../../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as AutomationService from "./service.ts";
 
-const MAX_MISSED_SLOTS = 256;
-const DAY_MS = 24 * 60 * 60 * 1000;
-const FIXED_TIME_LOOKBACK_BUFFER_WEEKS = 3;
-const MAX_FIXED_TIME_SCAN = MAX_MISSED_SLOTS + 64;
 const MISSED_RUN_SOURCE = "scheduler.missed_run";
 
-const decodeMissedRunPolicy = Schema.decodeUnknownOption(MissedRunPolicy);
 const decodeSchedule = Schema.decodeUnknownOption(ScheduledTaskSchedule);
-
-type NonWebhookSchedule = Exclude<ScheduledTaskSchedule, { readonly type: "webhook" }>;
 
 function parseOptedInSchedule(
   scheduleJson: string,
-): { readonly schedule: NonWebhookSchedule; readonly policy: MissedRunPolicy } | null {
+): { readonly schedule: NonWebhookScheduledTaskSchedule; readonly policy: MissedRunPolicy } | null {
   try {
     const parsed: unknown = JSON.parse(scheduleJson);
-    if (typeof parsed !== "object" || parsed === null || !("missedRunPolicy" in parsed)) {
-      return null;
-    }
-    const policy = decodeMissedRunPolicy(parsed.missedRunPolicy);
-    if (Option.isNone(policy)) {
-      return null;
-    }
     const schedule = decodeSchedule(parsed);
-    if (Option.isNone(schedule) || schedule.value.type === "webhook") {
+    if (
+      Option.isNone(schedule) ||
+      schedule.value.type === "webhook" ||
+      schedule.value.missedRunPolicy === undefined
+    ) {
       return null;
     }
-    return { schedule: schedule.value, policy: policy.value };
+    return { schedule: schedule.value, policy: schedule.value.missedRunPolicy };
   } catch {
     return null;
   }
-}
-
-function computeMissedSlots(input: {
-  readonly schedule: NonWebhookSchedule;
-  readonly dueAt: DateTime.DateTime;
-  readonly now: DateTime.DateTime;
-  readonly graceMs: number;
-}): ReadonlyArray<IsoDateTime> {
-  const dueAtMs = DateTime.toEpochMillis(input.dueAt);
-  const nowMs = DateTime.toEpochMillis(input.now);
-  if (!Number.isFinite(dueAtMs) || !Number.isFinite(nowMs) || dueAtMs > nowMs) {
-    return [];
-  }
-
-  if (input.schedule.type === "once") {
-    return [DateTime.formatIso(DateTime.toUtc(input.dueAt))];
-  }
-
-  if (input.schedule.type === "interval") {
-    const stepMs = Math.max(input.schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
-    const totalSlots = Math.floor((nowMs - dueAtMs) / stepMs) + 1;
-    const startIndex = Math.max(0, totalSlots - MAX_MISSED_SLOTS);
-    const slots: Array<IsoDateTime> = [];
-    for (let index = startIndex; index < totalSlots; index += 1) {
-      slots.push(DateTime.formatIso(DateTime.makeUnsafe(dueAtMs + index * stepMs)));
-    }
-    return slots;
-  }
-
-  const uniqueWeekdays =
-    input.schedule.weekdays && input.schedule.weekdays.length > 0
-      ? new Set(input.schedule.weekdays)
-      : null;
-  const slotsPerWeek = uniqueWeekdays === null ? 7 : uniqueWeekdays.size;
-  const lookbackWeeks =
-    Math.ceil(MAX_MISSED_SLOTS / slotsPerWeek) + FIXED_TIME_LOOKBACK_BUFFER_WEEKS;
-  const windowStartMs = nowMs - lookbackWeeks * 7 * DAY_MS;
-  const nowZoned = DateTime.setZone(input.now, DateTime.zoneMakeLocal());
-  const earliestRelevantMs = Math.max(dueAtMs, nowMs - input.graceMs, windowStartMs);
-  let cursor: DateTime.DateTime | null =
-    dueAtMs >= earliestRelevantMs
-      ? DateTime.setZone(input.dueAt, nowZoned.zone)
-      : nextScheduledRunAt(
-          input.schedule,
-          DateTime.setZone(DateTime.makeUnsafe(earliestRelevantMs - 1), nowZoned.zone),
-        );
-  const slots: Array<IsoDateTime> = [];
-  let steps = 0;
-  while (
-    cursor !== null &&
-    DateTime.toEpochMillis(cursor) <= nowMs &&
-    steps < MAX_FIXED_TIME_SCAN
-  ) {
-    slots.push(DateTime.formatIso(DateTime.toUtc(cursor)));
-    steps += 1;
-    const next = nextScheduledRunAt(input.schedule, cursor);
-    if (next === null || DateTime.toEpochMillis(next) <= DateTime.toEpochMillis(cursor)) {
-      break;
-    }
-    cursor = next;
-  }
-  return slots.length > MAX_MISSED_SLOTS ? slots.slice(slots.length - MAX_MISSED_SLOTS) : slots;
 }
 
 const makeSweep = Effect.gen(function* () {
@@ -223,14 +154,14 @@ const makeSweep = Effect.gen(function* () {
         const parsed = parseOptedInSchedule(row.schedule_json);
         if (parsed === null) continue;
         const dueAt = DateTime.make(row.next_run_at);
-        if (Option.isNone(dueAt)) continue;
+        if (Option.isNone(dueAt) || DateTime.toEpochMillis(dueAt.value) > DateTime.toEpochMillis(now))
+          continue;
         const scheduledSlots = computeMissedSlots({
           schedule: parsed.schedule,
           dueAt: dueAt.value,
           now,
           graceMs: parsed.policy.graceMs,
         });
-        if (scheduledSlots.length === 0) continue;
 
         const evaluation = yield* automation.evaluateMissedRuns({
           taskId: row.task_id,
@@ -238,7 +169,27 @@ const makeSweep = Effect.gen(function* () {
           scheduledSlots,
           policy: parsed.policy,
         });
-        if (evaluation.selectedSlot === null) continue;
+        if (evaluation.selectedSlot === null) {
+          const nowZoned = DateTime.setZone(now, DateTime.zoneMakeLocal());
+          const next = nextScheduledRunAt(
+            parsed.schedule,
+            nowZoned,
+            parsed.schedule.type === "interval" ? dueAt.value : undefined,
+          );
+          const nextIso =
+            next !== null && Number.isFinite(DateTime.toEpochMillis(next))
+              ? DateTime.formatIso(DateTime.toUtc(next))
+              : null;
+          yield* sql`
+            UPDATE scheduled_tasks
+            SET next_run_at = ${nextIso}, updated_at = ${nowIso}
+            WHERE task_id = ${row.task_id}
+              AND next_run_at = ${row.next_run_at}
+              AND schedule_json = ${row.schedule_json}
+              AND last_run_status <> 'running'
+          `;
+          continue;
+        }
 
         const selectedSlot = evaluation.selectedSlot;
         if (evaluation.spreadDelayMs <= 0) {
