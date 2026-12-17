@@ -130,8 +130,7 @@ const RepositorySection = memo(function RepositorySection(props: {
           aria-hidden
         />
         <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-          {/* One text run: the branch clips before the name does, and the counts never clip. */}
-          <span className="min-w-0 flex-1 truncate">
+          <span className="min-w-0 flex-1 shrink-[999] truncate">
             <span
               dir={textDirection(props.name)}
               className="inline-block max-w-2/3 truncate align-bottom"
@@ -147,7 +146,7 @@ const RepositorySection = memo(function RepositorySection(props: {
             </span>
           </span>
           {summary?.isRepository ? (
-            <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
+            <span className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono tabular-nums">
               {summary.pullRequest ? (
                 <span className="font-sans font-normal text-muted-foreground">
                   #{summary.pullRequest.number}
@@ -157,7 +156,7 @@ const RepositorySection = memo(function RepositorySection(props: {
                 <span
                   role="group"
                   aria-label={gt`${{ additions: summary.insertions }} additions, ${{ deletions: summary.deletions }} deletions`}
-                  className="flex items-baseline gap-2"
+                  className="flex flex-wrap items-baseline justify-end gap-x-2"
                 >
                   <span aria-hidden="true" className="text-diff-addition-foreground">
                     +{formatDiffCount(summary.insertions)}

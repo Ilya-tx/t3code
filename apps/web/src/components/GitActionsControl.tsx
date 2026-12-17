@@ -1800,8 +1800,7 @@ function CheckoutGitActionsControl({
           >
             <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
             <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-              {/* One text run: the base clips before "Changes" does, and the counts never clip. */}
-              <span className="min-w-0 truncate">
+              <span className="min-w-0 shrink-[999] truncate">
                 <T>Changes</T>
                 {changesBaseLabel ? (
                   <SharedTooltipTrigger
@@ -1818,7 +1817,7 @@ function CheckoutGitActionsControl({
               <span
                 role="group"
                 aria-label={gt`${{ additions: changesTotals.insertions }} additions, ${{ deletions: changesTotals.deletions }} deletions`}
-                className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums"
+                className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono tabular-nums"
               >
                 <span
                   aria-hidden="true"
