@@ -1800,24 +1800,24 @@ function CheckoutGitActionsControl({
           >
             <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
             <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-              <span className="shrink-0">
+              <span className="min-w-0 shrink-[999] truncate">
                 <T>Changes</T>
+                {changesBaseLabel ? (
+                  <SharedTooltipTrigger
+                    render={
+                      <span className="pointer-events-auto ms-1.5 font-normal text-muted-foreground" />
+                    }
+                    label={changesBaseLabel}
+                    className="max-w-96 break-words"
+                  >
+                    {changesBaseLabel}
+                  </SharedTooltipTrigger>
+                ) : null}
               </span>
-              {changesBaseLabel ? (
-                <SharedTooltipTrigger
-                  render={
-                    <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
-                  }
-                  label={changesBaseLabel}
-                  className="max-w-96 break-words"
-                >
-                  {changesBaseLabel}
-                </SharedTooltipTrigger>
-              ) : null}
               <span
                 role="group"
                 aria-label={gt`${{ additions: changesTotals.insertions }} additions, ${{ deletions: changesTotals.deletions }} deletions`}
-                className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums"
+                className="ml-auto flex min-w-0 flex-wrap items-baseline justify-end gap-x-2 ps-2 font-mono tabular-nums"
               >
                 <span
                   aria-hidden="true"
