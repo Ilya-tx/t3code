@@ -223,7 +223,7 @@ function makeSubcommandEntries(
     },
     {
       name: "thread",
-      description: "Start, message, and read threads on the running server.",
+      description: "Start, message, search, and read threads on the running server.",
       load: () => import("./cli/thread.ts").then((m) => m.threadCommand),
     },
     {
