@@ -4,6 +4,7 @@ import type {
   EnvironmentId,
   JobMemorySpec,
   ReadJobMemoryInput,
+  ScheduledTask,
   ScheduledTaskId,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
@@ -54,6 +55,22 @@ export function TriggerBadgeSlot(props: {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** A listed webhook task's memory badge for its own row; other schedules render nothing. */
+export function ScheduledTaskMemoryBadge(props: {
+  readonly environmentId: EnvironmentId;
+  readonly task: Pick<ScheduledTask, "id" | "schedule">;
+  readonly commands: TriggerBadgeCommands;
+}) {
+  if (props.task.schedule.type !== "webhook") return null;
+  return (
+    <JobMemoryBadge
+      environmentId={props.environmentId}
+      taskId={props.task.id}
+      readJobMemory={props.commands.readJobMemory}
+    />
   );
 }
 

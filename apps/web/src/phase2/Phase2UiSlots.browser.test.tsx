@@ -7,6 +7,7 @@ import {
   ParentEdgeId,
   ProjectId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -20,9 +21,9 @@ import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
-import { TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
+import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
 import { FailoverReconcileBannerSlot } from "./control/FailoverReconcileBannerSlot";
-import { AccountPoolSlot } from "./failover/AccountPoolSlot";
+import { AccountPoolSlot, type AccountPoolInstance } from "./failover/AccountPoolSlot";
 import { PaletteSearchSlot } from "./search/PaletteSearchSlot";
 import {
   Phase2CommandPaletteSlot,
@@ -813,6 +814,273 @@ describe("phase 2 inline slots", () => {
       await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
       expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId } }]);
       expect(screen.getByRole("switch").elements()).toHaveLength(0);
+    });
+
+    describe("pools derived from enabled instances and live status", () => {
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const threadId = ThreadId.make("thread:explicit");
+      const instances: readonly AccountPoolInstance[] = [
+        { instanceId: ProviderInstanceId.make("claude_work"), driver: claude, label: "Work" },
+        { instanceId: ProviderInstanceId.make("claude_spare"), driver: claude, label: "Spare" },
+        {
+          instanceId: ProviderInstanceId.make("codex"),
+          driver: ProviderDriverKind.make("codex"),
+          label: "Codex",
+        },
+      ];
+      const workHandle = AccountHandleId.make("claude_work");
+      const spareHandle = AccountHandleId.make("claude_spare");
+      const liveStatus = (overrides: { activeRunId?: RunId | null } = {}) =>
+        fakeCommand(() =>
+          Effect.succeed({
+            threadId,
+            providerDriver: claude,
+            activeHandleId: workHandle,
+            accountEpoch: AccountEpoch.make(2),
+            humanFloorEpoch: AccountEpoch.make(2),
+            activeRunId: overrides.activeRunId ?? null,
+            state: "BOUND" as const,
+            cooldowns: [],
+            updatedAt: "2026-12-16T12:00:00.000Z",
+          }),
+        );
+      const rejectSwitch = () =>
+        fakeCommand(() => Effect.fail(new FakeRpcError({ reason: "must not be called" })));
+
+      it("renders a pool from live status without writing the shared pool atom", async () => {
+        using _state = seedPhase2({});
+        const getStatus = fakeCommand(() =>
+          Effect.succeed({
+            threadId,
+            providerDriver: claude,
+            activeHandleId: workHandle,
+            accountEpoch: AccountEpoch.make(2),
+            humanFloorEpoch: AccountEpoch.make(2),
+            activeRunId: null,
+            state: "BOUND" as const,
+            cooldowns: [
+              {
+                handleId: spareHandle,
+                providerDriver: claude,
+                resetsAt,
+                attemptCount: 1,
+                exhaustedUntil: null,
+              },
+            ],
+            updatedAt: "2026-12-16T12:00:00.000Z",
+          }),
+        );
+        const switchHumanAccount = fakeCommand(() =>
+          Effect.succeed({
+            threadId,
+            activeHandleId: spareHandle,
+            accountEpoch: AccountEpoch.make(3),
+            humanFloorEpoch: AccountEpoch.make(3),
+          }),
+        );
+        await using screen = await renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+            threadId={threadId}
+            commands={{
+              getStatus: getStatus.command,
+              switchHumanAccount: switchHumanAccount.command,
+            }}
+          />,
+        );
+
+        await expect.element(screen.getByText("1 of 2 ready")).toBeVisible();
+        // A single-instance driver forms no pool and is never asked about.
+        expect(getStatus.calls).toEqual([
+          { environmentId, input: { threadId, providerDriver: claude } },
+        ]);
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect.element(screen.getByText(/^Cooling down · resets .+/)).toBeVisible();
+        await expect
+          .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
+          .toContain("Work");
+        expect(textOf(screen)).not.toMatch(/claude_|thread:|@/);
+
+        // Only the ready Work pin exists, so Release has no ready target yet.
+        await expect.element(screen.getByRole("button", { name: "Release" })).toBeDisabled();
+        expect(switchHumanAccount.calls).toHaveLength(0);
+        expect(appAtomRegistry.get(phase2FailoverPoolsAtom)).toEqual([]);
+      });
+
+      it("releases a derived pin onto the other enabled instance", async () => {
+        using _state = seedPhase2({});
+        const getStatus = liveStatus();
+        const switchHumanAccount = fakeCommand(() =>
+          Effect.succeed({
+            threadId,
+            activeHandleId: spareHandle,
+            accountEpoch: AccountEpoch.make(3),
+            humanFloorEpoch: AccountEpoch.make(3),
+          }),
+        );
+        await using screen = await renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+            threadId={threadId}
+            commands={{
+              getStatus: getStatus.command,
+              switchHumanAccount: switchHumanAccount.command,
+            }}
+          />,
+        );
+
+        await expect.element(screen.getByText("2 of 2 ready")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await userEvent.click(screen.getByRole("button", { name: "Release" }));
+
+        await expect
+          .poll(() => screen.getByText("Pinned by you").element().closest("li")?.textContent)
+          .toContain("Spare");
+        expect(switchHumanAccount.calls).toEqual([
+          {
+            environmentId,
+            input: {
+              threadId,
+              providerDriver: claude,
+              targetHandleId: spareHandle,
+              activeRunId: null,
+            },
+          },
+        ]);
+        expect(appAtomRegistry.get(phase2FailoverPoolsAtom)).toEqual([]);
+      });
+
+      it("keeps Release disabled while the thread has a running turn", async () => {
+        using _state = seedPhase2({});
+        const switchHumanAccount = rejectSwitch();
+        await using screen = await renderSlot(
+          <AccountPoolSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+            threadId={threadId}
+            commands={{
+              getStatus: liveStatus({ activeRunId: runId }).command,
+              switchHumanAccount: switchHumanAccount.command,
+            }}
+          />,
+        );
+
+        await userEvent.click(screen.getByRole("button", { expanded: false }));
+        await expect.element(screen.getByRole("button", { name: "Release" })).toBeDisabled();
+        expect(switchHumanAccount.calls).toHaveLength(0);
+      });
+
+      it("stays quiet without a thread, without permission, or when status fails", async () => {
+        using _state = seedPhase2({});
+        const denied = liveStatus();
+        const deniedCommand = { ...denied.command, permissionAtom: () => Atom.make(false) };
+        const failing = fakeCommand(() => Effect.fail(new FakeRpcError({ reason: "offline" })));
+        const noThread = liveStatus();
+        await using screen = await renderSlot(
+          <>
+            <AccountPoolSlot
+              environmentId={environmentId}
+              readOnly={false}
+              instances={instances}
+              commands={{ getStatus: noThread.command, switchHumanAccount: rejectSwitch().command }}
+            />
+            <AccountPoolSlot
+              environmentId={environmentId}
+              readOnly={false}
+              instances={instances}
+              threadId={threadId}
+              commands={{ getStatus: deniedCommand, switchHumanAccount: rejectSwitch().command }}
+            />
+            <AccountPoolSlot
+              environmentId={environmentId}
+              readOnly={false}
+              instances={instances}
+              threadId={threadId}
+              commands={{ getStatus: failing.command, switchHumanAccount: rejectSwitch().command }}
+            />
+          </>,
+        );
+
+        await expect.poll(() => failing.calls).toHaveLength(1);
+        expect(noThread.calls).toHaveLength(0);
+        expect(denied.calls).toHaveLength(0);
+        expect(screen.container.textContent).toBe("");
+      });
+
+      it("renders nothing from the settings slot without an explicit thread", async () => {
+        using _state = seedPhase2({});
+        await using screen = await renderSlot(
+          <Phase2ProviderSettingsSlot
+            environmentId={environmentId}
+            readOnly={false}
+            instances={instances}
+          />,
+        );
+        expect(screen.container.textContent).toBe("");
+      });
+    });
+
+    it("badges a listed webhook task's own memory and nothing for other schedules", async () => {
+      using _state = seedPhase2({});
+      const webhookTaskId = ScheduledTaskId.make("task:webhook");
+      const readJobMemory = fakeCommand((input: { readonly taskId: ScheduledTaskId }) =>
+        Effect.succeed({
+          taskId: input.taskId,
+          contentMd: "last delivery: ok",
+          byteLen: 1_024,
+          maxBytes: 32_768,
+          updatedAt: "2026-12-16T12:00:00.000Z",
+        }),
+      );
+      const commands = { readJobMemory: readJobMemory.command };
+      await using screen = await renderSlot(
+        <>
+          <ScheduledTaskMemoryBadge
+            environmentId={environmentId}
+            task={{ id: webhookTaskId, schedule: { type: "webhook", signature: null } }}
+            commands={commands}
+          />
+          <ScheduledTaskMemoryBadge
+            environmentId={environmentId}
+            task={{
+              id: ScheduledTaskId.make("task:interval"),
+              schedule: { type: "interval", everyMs: 60_000 },
+            }}
+            commands={commands}
+          />
+        </>,
+      );
+
+      await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
+      expect(screen.getByText(/^Memory /).elements()).toHaveLength(1);
+      expect(readJobMemory.calls).toEqual([{ environmentId, input: { taskId: webhookTaskId } }]);
+      expect(appAtomRegistry.get(phase2AutomationEventsAtom)).toEqual([]);
+      expect(screen.getByText(/^On /).elements()).toHaveLength(0);
+    });
+
+    it("hides a webhook task's memory badge without read permission", async () => {
+      using _state = seedPhase2({});
+      const readJobMemory = fakeCommand(
+        () => Effect.fail(new FakeRpcError({ reason: "must not be called" })),
+        Atom.make(false),
+      );
+      await using screen = await renderSlot(
+        <ScheduledTaskMemoryBadge
+          environmentId={environmentId}
+          task={{
+            id: ScheduledTaskId.make("task:webhook"),
+            schedule: { type: "webhook", signature: null },
+          }}
+          commands={{ readJobMemory: readJobMemory.command }}
+        />,
+      );
+      expect(screen.container.textContent).toBe("");
+      expect(readJobMemory.calls).toHaveLength(0);
     });
   });
 });

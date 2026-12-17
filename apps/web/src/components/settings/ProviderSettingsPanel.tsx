@@ -152,6 +152,17 @@ function providerInstanceName(instance: ProviderInstanceConfig): string {
   );
 }
 
+/** A pool label never shows an instance id or an email-like custom name. */
+function accountPoolLabel(
+  instance: ProviderInstanceConfig | undefined,
+  driver: ProviderDriverKind,
+) {
+  const custom = instance?.displayName?.trim();
+  return custom && !custom.includes("@")
+    ? custom
+    : (providerClients.get(driver)?.label ?? PROVIDER_DISPLAY_NAMES[driver] ?? String(driver));
+}
+
 async function confirmProviderInstanceRemoval(
   question: string,
   consequence = "",
@@ -1170,7 +1181,21 @@ export function EnvironmentProviderSettings({
         sources={settings.usageLimitSources}
         readOnly={readOnly}
       />
-      <Phase2ProviderSettingsSlot environmentId={environmentId} readOnly={readOnly} />
+      <Phase2ProviderSettingsSlot
+        environmentId={environmentId}
+        readOnly={readOnly}
+        instances={rows.flatMap((row) =>
+          resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver })
+            ? [
+                {
+                  instanceId: row.instanceId,
+                  driver: row.driver,
+                  label: accountPoolLabel(row.explicitInstance, row.driver),
+                },
+              ]
+            : [],
+        )}
+      />
 
       {/* The server drops text generators under a provider allow-list. */}
       {managedPolicy?.limits?.providers?.allowedDrivers === undefined ? (

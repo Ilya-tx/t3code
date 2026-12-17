@@ -5,13 +5,17 @@ import {
   type EnvironmentId,
   type FailoverStatus,
   type FailoverStatusInput,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type SwitchHumanAccountInput,
   type SwitchHumanAccountResult,
+  type ThreadId,
+  AccountHandleId,
 } from "@t3tools/contracts";
 import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useEffectEvent, useState } from "react";
 
 import { SettingsGroup } from "../../components/settings/SettingsGroup";
 import { SettingsRow } from "../../components/settings/settingsLayout";
@@ -33,10 +37,21 @@ export interface AccountPoolCommands {
   readonly switchHumanAccount: Phase2Command<SwitchHumanAccountInput, SwitchHumanAccountResult>;
 }
 
+/** An enabled provider instance in the slot's environment; its id is the failover handle. */
+export interface AccountPoolInstance {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  /** Opaque, user-facing name; never an email or instance id. */
+  readonly label: string;
+}
+
 interface AccountPoolSlotProps {
   readonly environmentId: EnvironmentId;
   readonly readOnly: boolean;
   readonly commands: AccountPoolCommands;
+  readonly instances?: readonly AccountPoolInstance[];
+  /** The explicit thread live status describes; without it derived pools stay quiet. */
+  readonly threadId?: ThreadId | undefined;
 }
 
 function updatePool(
@@ -70,42 +85,54 @@ export function AccountPoolSlot(props: AccountPoolSlotProps) {
   const pools = useAtomValue(phase2FailoverPoolsAtom).filter(
     (pool) => pool.environmentId === props.environmentId && pool.accounts.length > 0,
   );
-  if (pools.length === 0) return null;
+  const seededDrivers = new Set(pools.map((pool) => pool.providerDriver));
+  const groups = new Map<ProviderDriverKind, AccountPoolInstance[]>();
+  for (const instance of props.instances ?? []) {
+    if (seededDrivers.has(instance.driver)) continue;
+    groups.set(instance.driver, [...(groups.get(instance.driver) ?? []), instance]);
+  }
+  const threadId = props.threadId;
+  const derived =
+    threadId === undefined ? [] : [...groups.values()].filter((group) => group.length >= 2);
+  if (pools.length === 0 && derived.length === 0) return null;
 
-  return pools.map((pool) => (
-    <AccountPoolRow
-      key={pool.providerDriver}
-      pool={pool}
-      readOnly={props.readOnly}
-      commands={props.commands}
-    />
-  ));
+  return (
+    <>
+      {pools.map((pool) => (
+        <SeededAccountPoolRow
+          key={pool.providerDriver}
+          pool={pool}
+          readOnly={props.readOnly}
+          commands={props.commands}
+        />
+      ))}
+      {threadId === undefined
+        ? null
+        : derived.map((group) => (
+            <DerivedAccountPoolRow
+              key={`${props.environmentId}:${threadId}:${group[0]!.driver}`}
+              environmentId={props.environmentId}
+              threadId={threadId}
+              instances={group}
+              readOnly={props.readOnly}
+              commands={props.commands}
+            />
+          ))}
+    </>
+  );
 }
 
-function AccountPoolRow(props: {
-  readonly pool: Phase2AccountPool;
-  readonly readOnly: boolean;
-  readonly commands: AccountPoolCommands;
-}) {
-  const gt = useGT();
-  const resolve = useMessages();
+function useFailoverStatus(
+  getStatus: AccountPoolCommands["getStatus"],
+  environmentId: EnvironmentId,
+  threadId: ThreadId | undefined,
+  providerDriver: ProviderDriverKind,
+  onStatus: (status: FailoverStatus) => void,
+) {
   const registry = useContext(RegistryContext);
-  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
-  const [expanded, setExpanded] = useState(false);
-  const [releasing, setReleasing] = useState(false);
-  const { pool, commands } = props;
-  const switchHumanAccount = useAtomCommand(commands.switchHumanAccount, { reportFailure: false });
-  const mayRead = useAtomValue(commands.getStatus.permissionAtom(pool.environmentId));
-  const maySwitch = useAtomValue(commands.switchHumanAccount.permissionAtom(pool.environmentId));
-  const threadId = pool.threadId;
-  const target = releaseTarget(pool);
-  const canRelease =
-    !props.readOnly && maySwitch && threadId !== undefined && target !== undefined && !releasing;
-
+  const mayRead = useAtomValue(getStatus.permissionAtom(environmentId));
   const statusThreadId = mayRead ? threadId : undefined;
-  const getStatus = commands.getStatus;
-  const environmentId = pool.environmentId;
-  const providerDriver = pool.providerDriver;
+  const handleStatus = useEffectEvent(onStatus);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refresh the pool from the external failover RPC
   useEffect(() => {
     if (statusThreadId === undefined) return;
@@ -117,17 +144,142 @@ function AccountPoolRow(props: {
       { signal: controller.signal, reportFailure: false },
     ).then((result) => {
       if (controller.signal.aborted || !AsyncResult.isSuccess(result)) return;
-      updatePool(
-        registry,
-        { environmentId, providerDriver },
-        {
-          state: result.value.state,
-          activeRunId: result.value.activeRunId,
-        },
-      );
+      if (result.value.threadId !== statusThreadId) return;
+      if (result.value.providerDriver !== providerDriver) return;
+      handleStatus(result.value);
     });
     return () => controller.abort();
   }, [environmentId, getStatus, providerDriver, registry, statusThreadId]);
+}
+
+function SeededAccountPoolRow(props: {
+  readonly pool: Phase2AccountPool;
+  readonly readOnly: boolean;
+  readonly commands: AccountPoolCommands;
+}) {
+  const registry = useContext(RegistryContext);
+  const { pool } = props;
+  useFailoverStatus(
+    props.commands.getStatus,
+    pool.environmentId,
+    pool.threadId,
+    pool.providerDriver,
+    (status) =>
+      updatePool(registry, pool, { state: status.state, activeRunId: status.activeRunId }),
+  );
+  return (
+    <AccountPoolRow
+      pool={pool}
+      readOnly={props.readOnly}
+      commands={props.commands}
+      onReleased={(activeHandleId) =>
+        // The server binds the thread to the target as the new human pin, so mirror that.
+        updatePool(registry, pool, {
+          state: "BOUND",
+          pinnedHandleId: activeHandleId,
+          accounts: pool.accounts.map((account) =>
+            account.handleId === activeHandleId
+              ? { ...account, status: "active" as const, resetsAt: null }
+              : account,
+          ),
+        })
+      }
+    />
+  );
+}
+
+/** Builds a pool only from live status and the enabled instance list; nothing renders before it answers. */
+function poolFromStatus(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  instances: readonly AccountPoolInstance[],
+  status: FailoverStatus,
+): Phase2AccountPool {
+  const accounts = instances.map((instance): Phase2PoolAccount => {
+    const handleId = AccountHandleId.make(instance.instanceId);
+    const cooldown = status.cooldowns.find((entry) => entry.handleId === handleId);
+    return cooldown === undefined
+      ? { handleId, label: instance.label, status: "active", resetsAt: null }
+      : cooldown.exhaustedUntil !== null
+        ? {
+            handleId,
+            label: instance.label,
+            status: "exhausted",
+            resetsAt: cooldown.exhaustedUntil,
+          }
+        : { handleId, label: instance.label, status: "cooling_down", resetsAt: cooldown.resetsAt };
+  });
+  const humanPinned =
+    status.state === "BOUND" &&
+    status.humanFloorEpoch > 0 &&
+    status.humanFloorEpoch === status.accountEpoch &&
+    accounts.some((account) => account.handleId === status.activeHandleId);
+  return {
+    environmentId,
+    providerDriver: status.providerDriver,
+    state: status.state,
+    accounts,
+    pinnedHandleId: humanPinned ? status.activeHandleId : null,
+    pausedUntil: null,
+    threadId,
+    activeRunId: status.activeRunId,
+  };
+}
+
+function DerivedAccountPoolRow(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly instances: readonly AccountPoolInstance[];
+  readonly readOnly: boolean;
+  readonly commands: AccountPoolCommands;
+}) {
+  const [status, setStatus] = useState<FailoverStatus | null>(null);
+  useFailoverStatus(
+    props.commands.getStatus,
+    props.environmentId,
+    props.threadId,
+    props.instances[0]!.driver,
+    setStatus,
+  );
+  if (status === null) return null;
+  const pool = poolFromStatus(props.environmentId, props.threadId, props.instances, status);
+  return (
+    <AccountPoolRow
+      pool={pool}
+      // A running turn or a status without a human pin leaves Release disabled.
+      readOnly={props.readOnly || status.activeRunId !== null}
+      commands={props.commands}
+      onReleased={(activeHandleId, result) =>
+        setStatus({
+          ...status,
+          state: "BOUND",
+          activeHandleId,
+          accountEpoch: result.accountEpoch,
+          humanFloorEpoch: result.humanFloorEpoch,
+        })
+      }
+    />
+  );
+}
+
+function AccountPoolRow(props: {
+  readonly pool: Phase2AccountPool;
+  readonly readOnly: boolean;
+  readonly commands: AccountPoolCommands;
+  readonly onReleased: (activeHandleId: AccountHandleId, result: SwitchHumanAccountResult) => void;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
+  const [expanded, setExpanded] = useState(false);
+  const [releasing, setReleasing] = useState(false);
+  const { pool, commands } = props;
+  const switchHumanAccount = useAtomCommand(commands.switchHumanAccount, { reportFailure: false });
+  const maySwitch = useAtomValue(commands.switchHumanAccount.permissionAtom(pool.environmentId));
+  const threadId = pool.threadId;
+  const target = releaseTarget(pool);
+  const canRelease =
+    !props.readOnly && maySwitch && threadId !== undefined && target !== undefined && !releasing;
 
   const release = async () => {
     if (threadId === undefined || target === undefined) return;
@@ -143,17 +295,7 @@ function AccountPoolRow(props: {
     });
     setReleasing(false);
     if (!AsyncResult.isSuccess(result)) return;
-    // The server binds the thread to the target as the new human pin, so mirror that.
-    const { activeHandleId } = result.value;
-    updatePool(registry, pool, {
-      state: "BOUND",
-      pinnedHandleId: activeHandleId,
-      accounts: pool.accounts.map((account) =>
-        account.handleId === activeHandleId
-          ? { ...account, status: "active" as const, resetsAt: null }
-          : account,
-      ),
-    });
+    props.onReleased(result.value.activeHandleId, result.value);
   };
   const formatReset = (iso: string) =>
     formatUpcomingTimestamp(iso, timestampFormat, undefined, undefined, resolve);
