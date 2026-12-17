@@ -181,6 +181,7 @@ function SeededAccountPoolRow(props: {
       pool={pool}
       readOnly={props.readOnly}
       commands={props.commands}
+      currentHandleId={pool.pinnedHandleId}
       onReleased={(_target, { activeHandleId }) =>
         // The server binds the thread to the target as the new human pin, so mirror that.
         updatePool(registry, pool, {
@@ -278,6 +279,7 @@ function DerivedAccountPoolRow(props: {
       // A running turn, or a pin other than the thread's current instance, disables Release.
       readOnly={props.readOnly || status.activeRunId !== null || !pinMatchesThread}
       commands={props.commands}
+      currentHandleId={status.activeHandleId}
       guard={
         pool.pinnedHandleId === null
           ? undefined
@@ -337,6 +339,8 @@ function AccountPoolRow(props: {
   readonly pool: Phase2AccountPool;
   readonly readOnly: boolean;
   readonly commands: AccountPoolCommands;
+  /** The account live status says the thread is bound to; unbound pools mark none. */
+  readonly currentHandleId: AccountHandleId | null;
   /** Live pools fence Release on the pin they showed so a moved pin is never released blind. */
   readonly guard?: ReleaseGuard | undefined;
   readonly onReleased: (target: AccountHandleId, result: SwitchHumanAccountResult) => void;
@@ -453,6 +457,11 @@ function AccountPoolRow(props: {
               return (
                 <li key={account.handleId} className="flex min-w-0 items-center gap-2 py-2 text-sm">
                   <span className="min-w-0 truncate">{account.label}</span>
+                  {account.handleId === props.currentHandleId ? (
+                    <Badge variant="info">
+                      <T>Current</T>
+                    </Badge>
+                  ) : null}
                   {pinned ? (
                     <Badge variant="outline">
                       <T>Pinned by you</T>
