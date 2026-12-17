@@ -14,7 +14,7 @@ const MAX_MISSED_RUN_SLOTS = 256;
 const FIXED_TIME_LOOKBACK_BUFFER_WEEKS = 3;
 const MAX_FIXED_TIME_SCAN = MAX_MISSED_RUN_SLOTS + 64;
 // Covers the 5s scheduler tick plus minor jitter so normal on-time runs bypass missed-run handling.
-const NORMAL_DUE_TOLERANCE_MS = 6_000;
+export const NORMAL_DUE_TOLERANCE_MS = 6_000;
 
 export type NonWebhookScheduledTaskSchedule = Exclude<
   ScheduledTaskSchedule,
@@ -120,14 +120,31 @@ export function isMissedFixedTimeRun(
 export function currentFixedTimeSlot(
   schedule: ScheduledTaskSchedule,
   now: DateTime.DateTime,
+  graceMs = MISSED_FIXED_TIME_GRACE_MS,
 ): DateTime.DateTime | null {
   if (schedule.type !== "fixed_time") return null;
-  // The search starts after `from`, so start just before the earliest slot still on time.
-  const slot = nextScheduledRunAt(
+  const effectiveGraceMs = Number.isFinite(graceMs) ? Math.max(0, graceMs) : 0;
+  const nowMs = DateTime.toEpochMillis(now);
+  if (!Number.isFinite(nowMs)) return null;
+  // A fixed-time schedule recurs at least once every 7 days, so the latest slot <= now
+  // always falls within the last 8 days (even across DST transitions).
+  const lookbackMs = Math.min(effectiveGraceMs, 8 * DAY_MS);
+  let cursor = nextScheduledRunAt(
     schedule,
-    DateTime.subtract(now, { milliseconds: MISSED_FIXED_TIME_GRACE_MS + 1 }),
+    DateTime.subtract(now, { milliseconds: lookbackMs + 1 }),
   );
-  return slot !== null && DateTime.toEpochMillis(slot) <= DateTime.toEpochMillis(now) ? slot : null;
+  let latest: DateTime.DateTime | null = null;
+  for (let steps = 0; steps < 16 && cursor !== null; steps += 1) {
+    const cursorMs = DateTime.toEpochMillis(cursor);
+    if (cursorMs > nowMs) break;
+    if (nowMs - cursorMs <= effectiveGraceMs) {
+      latest = cursor;
+    }
+    const next = nextScheduledRunAt(schedule, cursor);
+    if (next === null || DateTime.toEpochMillis(next) <= cursorMs) break;
+    cursor = next;
+  }
+  return latest;
 }
 
 function deterministicSpreadDelayMs(taskId: string, spreadMs: number): number {
@@ -177,7 +194,11 @@ export function computeMissedSlots(input: {
     Math.ceil(MAX_MISSED_RUN_SLOTS / slotsPerWeek) + FIXED_TIME_LOOKBACK_BUFFER_WEEKS;
   const windowStartMs = nowMs - lookbackWeeks * 7 * DAY_MS;
   const nowZoned = DateTime.setZone(input.now, DateTime.zoneMakeLocal());
-  const earliestRelevantMs = Math.max(dueAtMs, nowMs - input.graceMs, windowStartMs);
+  const earliestRelevantMs = Math.max(
+    dueAtMs,
+    nowMs - Math.max(input.graceMs, NORMAL_DUE_TOLERANCE_MS),
+    windowStartMs,
+  );
   let cursor: DateTime.DateTime | null =
     dueAtMs >= earliestRelevantMs
       ? DateTime.setZone(input.dueAt, nowZoned.zone)
@@ -237,8 +258,11 @@ export function evaluateMissedRunSlots(input: EvaluateMissedRunsInput): Evaluate
 export function isNormalDueRun(
   dueAt: DateTime.DateTime,
   now: DateTime.DateTime,
-  scheduledSlots: ReadonlyArray<IsoDateTime>,
+  scheduledSlots?: ReadonlyArray<IsoDateTime>,
 ): boolean {
   const latenessMs = DateTime.toEpochMillis(now) - DateTime.toEpochMillis(dueAt);
-  return scheduledSlots.length === 1 && latenessMs >= 0 && latenessMs <= NORMAL_DUE_TOLERANCE_MS;
+  if (!Number.isFinite(latenessMs) || latenessMs < 0 || latenessMs > NORMAL_DUE_TOLERANCE_MS) {
+    return false;
+  }
+  return scheduledSlots === undefined || scheduledSlots.length === 1;
 }

@@ -73,6 +73,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  NORMAL_DUE_TOLERANCE_MS,
   computeMissedSlots,
   currentFixedTimeSlot,
   evaluateMissedRunSlots,
@@ -362,8 +363,20 @@ function iso(value: DateTime.DateTime): string {
 }
 
 const RUN_OUTCOME_WAIT_MS = 24 * 60 * 60 * 1_000;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const MISSED_RUN_EXPIRED_ERROR =
+  "Missed a scheduled run because the server was not running at that time.";
 const HELD_OCCURRENCE_ERROR =
   "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
+
+const sleepMillis = Effect.fn("ScheduledTaskService.sleepMillis")(function* (delayMs: number) {
+  let remaining = delayMs;
+  while (remaining > 0) {
+    const chunk = Math.min(remaining, MAX_TIMER_DELAY_MS);
+    yield* Effect.sleep(Duration.millis(chunk));
+    remaining -= chunk;
+  }
+});
 const UNSUCCESSFUL_RUN_ERRORS = {
   failed: "The run failed.",
   interrupted: "The run was stopped.",
@@ -1375,6 +1388,11 @@ export const layer = Layer.effect(
         readonly dispatched: Ref.Ref<boolean>;
       },
       slot?: DateTime.DateTime,
+      expectedMissedRun?: {
+        readonly expectedNextRunAt: string;
+        readonly expectedUpdatedAt: string;
+        readonly expectedSchedule: ScheduledTask["schedule"];
+      },
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
       const startedAt = yield* localNow;
@@ -1417,6 +1435,32 @@ export const layer = Layer.effect(
               DateTime.toEpochMillis(slot) > DateTime.toEpochMillis(startedAt)))
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
+        }
+        if (trigger === "scheduled" && expectedMissedRun !== undefined) {
+          if (
+            active.lastRunStatus === "running" ||
+            active.nextRunAt !== expectedMissedRun.expectedNextRunAt ||
+            active.updatedAt !== expectedMissedRun.expectedUpdatedAt ||
+            active.schedule.type === "webhook" ||
+            active.schedule.missedRunPolicy === undefined ||
+            active.schedule.missedRunPolicy.coalescePolicy === "skip" ||
+            !sameStoredSchedule(active.schedule, expectedMissedRun.expectedSchedule)
+          ) {
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+          if (
+            slot !== undefined &&
+            DateTime.toEpochMillis(startedAt) - DateTime.toEpochMillis(slot) >
+              active.schedule.missedRunPolicy.graceMs
+          ) {
+            yield* rescheduleMissedRun(
+              active,
+              startedAt,
+              "missed_run_policy_expired",
+              MISSED_RUN_EXPIRED_ERROR,
+            );
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
         }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
@@ -1809,6 +1853,15 @@ export const layer = Layer.effect(
       if (task.schedule.type === "webhook" || task.schedule.missedRunPolicy === undefined) {
         return;
       }
+      if ((yield* Ref.get(activeRuns)).has(task.id)) {
+        return;
+      }
+      if (isNormalDueRun(dueAt, now)) {
+        yield* cancelPendingMissedRun(task.id);
+        yield* runTask(task, "scheduled", undefined, dueAt);
+        return;
+      }
+
       const policy = task.schedule.missedRunPolicy;
       const scheduledSlots = computeMissedSlots({
         schedule: task.schedule,
@@ -1816,11 +1869,6 @@ export const layer = Layer.effect(
         now,
         graceMs: policy.graceMs,
       });
-      if (isNormalDueRun(dueAt, now, scheduledSlots)) {
-        yield* cancelPendingMissedRun(task.id);
-        yield* runTask(task, "scheduled", undefined, dueAt);
-        return;
-      }
 
       const evaluation = evaluateMissedRunSlots({
         taskId: task.id,
@@ -1829,15 +1877,18 @@ export const layer = Layer.effect(
         policy,
       });
 
+      const settleSkippedOrExpired = Effect.fn("ScheduledTaskService.settleSkippedOrExpired")(
+        function* (reason: string, runError?: string) {
+          yield* cancelPendingMissedRun(task.id);
+          if ((yield* Ref.get(activeRuns)).has(task.id)) return;
+          yield* rescheduleMissedRun(task, now, reason, runError);
+        },
+      );
+
       if (evaluation.selectedSlot === null) {
-        yield* cancelPendingMissedRun(task.id);
-        yield* rescheduleMissedRun(
-          task,
-          now,
+        yield* settleSkippedOrExpired(
           policy.coalescePolicy === "skip" ? "missed_run_policy_skip" : "missed_run_policy_expired",
-          policy.coalescePolicy === "skip"
-            ? undefined
-            : "Missed a scheduled run because the server was not running at that time.",
+          policy.coalescePolicy === "skip" ? undefined : MISSED_RUN_EXPIRED_ERROR,
         );
         return;
       }
@@ -1845,38 +1896,29 @@ export const layer = Layer.effect(
       const selectedSlot = DateTime.make(evaluation.selectedSlot);
       if (Option.isNone(selectedSlot)) return;
 
-      if (evaluation.spreadDelayMs <= 0) {
-        yield* cancelPendingMissedRun(task.id);
-        yield* runTask(task, "scheduled", undefined, selectedSlot.value);
-        return;
-      }
-
       const expectedNextRunAt = task.nextRunAt;
       if (expectedNextRunAt === null) return;
       const expectedUpdatedAt = task.updatedAt;
+      const expectedMissedRun = {
+        expectedNextRunAt,
+        expectedUpdatedAt,
+        expectedSchedule: task.schedule,
+      };
+
+      if (evaluation.spreadDelayMs <= 0) {
+        yield* cancelPendingMissedRun(task.id);
+        yield* runTask(task, "scheduled", undefined, selectedSlot.value, expectedMissedRun);
+        return;
+      }
+
+      const nowMs = DateTime.toEpochMillis(now);
+      const slotMs = DateTime.toEpochMillis(selectedSlot.value);
+      if (nowMs + evaluation.spreadDelayMs > slotMs + policy.graceMs) {
+        yield* settleSkippedOrExpired("missed_run_policy_expired", MISSED_RUN_EXPIRED_ERROR);
+        return;
+      }
+
       const token = Symbol(task.id);
-
-      const claimed = yield* Ref.modify(pendingMissedRuns, (current) => {
-        const existing = current.get(task.id);
-        if (
-          existing !== undefined &&
-          existing.nextRunAt === expectedNextRunAt &&
-          sameStoredSchedule(existing.schedule, task.schedule) &&
-          existing.updatedAt === expectedUpdatedAt
-        ) {
-          return [false, current] as const;
-        }
-        const next = new Map(current);
-        next.set(task.id, {
-          token,
-          nextRunAt: expectedNextRunAt,
-          schedule: task.schedule,
-          updatedAt: expectedUpdatedAt,
-        });
-        return [true, next] as const;
-      });
-      if (!claimed) return;
-
       const releaseClaim = Ref.update(pendingMissedRuns, (current) => {
         if (current.get(task.id)?.token !== token) return current;
         const next = new Map(current);
@@ -1885,36 +1927,79 @@ export const layer = Layer.effect(
       });
 
       const selectedSlotIso = evaluation.selectedSlot;
-      const delayedDispatch = Effect.sleep(Duration.millis(evaluation.spreadDelayMs)).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            const current = yield* findTask(task.id);
-            if (
-              current === null ||
-              !current.enabled ||
-              current.lastRunStatus === "running" ||
-              current.nextRunAt !== expectedNextRunAt ||
-              current.updatedAt !== expectedUpdatedAt ||
-              current.schedule.type === "webhook" ||
-              current.schedule.missedRunPolicy === undefined ||
-              current.schedule.missedRunPolicy.coalescePolicy === "skip" ||
-              !sameStoredSchedule(current.schedule, task.schedule)
-            ) {
-              return;
-            }
-            const wakeNowMs = yield* Clock.currentTimeMillis;
-            const slotMs = Date.parse(selectedSlotIso);
-            if (
-              !Number.isFinite(slotMs) ||
-              wakeNowMs < slotMs ||
-              wakeNowMs - slotMs > current.schedule.missedRunPolicy.graceMs
-            ) {
-              yield* dueTasks.invalidate;
-              return;
-            }
-            yield* runTask(current, "scheduled", undefined, selectedSlot.value);
-          }),
+      const delayedDispatch = Effect.interruptible(
+        sleepMillis(evaluation.spreadDelayMs).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              if ((yield* Ref.get(activeRuns)).has(task.id)) {
+                return;
+              }
+              const current = yield* findTask(task.id);
+              if (
+                current === null ||
+                !current.enabled ||
+                current.lastRunStatus === "running" ||
+                current.nextRunAt !== expectedNextRunAt ||
+                current.updatedAt !== expectedUpdatedAt ||
+                current.schedule.type === "webhook" ||
+                current.schedule.missedRunPolicy === undefined ||
+                current.schedule.missedRunPolicy.coalescePolicy === "skip" ||
+                !sameStoredSchedule(current.schedule, task.schedule)
+              ) {
+                return;
+              }
+              const wakeNow = yield* localNow;
+              const wakeNowMs = DateTime.toEpochMillis(wakeNow);
+              const parsedSlotMs = Date.parse(selectedSlotIso);
+              if (!Number.isFinite(parsedSlotMs) || wakeNowMs < parsedSlotMs) {
+                yield* dueTasks.invalidate;
+                return;
+              }
+              if (wakeNowMs - parsedSlotMs > current.schedule.missedRunPolicy.graceMs) {
+                if ((yield* Ref.get(activeRuns)).has(task.id)) return;
+                yield* rescheduleMissedRun(
+                  current,
+                  wakeNow,
+                  "missed_run_policy_expired",
+                  MISSED_RUN_EXPIRED_ERROR,
+                );
+                return;
+              }
+              // Transfer live execution out of missedRunTimers so later edits or runNow cannot
+              // interrupt an accepted launch while activeRuns and re-validation stay atomic.
+              yield* Effect.uninterruptible(
+                Effect.gen(function* () {
+                  const stillClaimed = yield* Ref.modify(pendingMissedRuns, (pending) => {
+                    if (pending.get(task.id)?.token !== token) return [false, pending] as const;
+                    const next = new Map(pending);
+                    next.delete(task.id);
+                    return [true, next] as const;
+                  });
+                  if (!stillClaimed) return;
+                  yield* runTask(
+                    current,
+                    "scheduled",
+                    undefined,
+                    selectedSlot.value,
+                    expectedMissedRun,
+                  ).pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.void
+                        : Effect.logWarning("Delayed missed scheduled task run failed", {
+                            taskId: task.id,
+                            cause,
+                          }),
+                    ),
+                    Effect.interruptible,
+                    Effect.forkIn(serviceScope, { startImmediately: true }),
+                  );
+                }),
+              );
+            }),
+          ),
         ),
+      ).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
@@ -1926,7 +2011,34 @@ export const layer = Layer.effect(
         Effect.ensuring(releaseClaim),
       );
 
-      yield* delayedDispatch.pipe(FiberMap.run(missedRunTimers, task.id), Effect.asVoid);
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const claimed = yield* Ref.modify(pendingMissedRuns, (current) => {
+            const existing = current.get(task.id);
+            if (
+              existing !== undefined &&
+              existing.nextRunAt === expectedNextRunAt &&
+              sameStoredSchedule(existing.schedule, task.schedule) &&
+              existing.updatedAt === expectedUpdatedAt
+            ) {
+              return [false, current] as const;
+            }
+            const next = new Map(current);
+            next.set(task.id, {
+              token,
+              nextRunAt: expectedNextRunAt,
+              schedule: task.schedule,
+              updatedAt: expectedUpdatedAt,
+            });
+            return [true, next] as const;
+          });
+          if (!claimed) return;
+
+          yield* restore(
+            delayedDispatch.pipe(FiberMap.run(missedRunTimers, task.id), Effect.asVoid),
+          ).pipe(Effect.onError(() => releaseClaim));
+        }),
+      );
     });
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
@@ -2011,7 +2123,13 @@ export const layer = Layer.effect(
               const recoveryTime = Option.isSome(startedAt)
                 ? DateTime.max(DateTime.setZone(startedAt.value, now.zone), now)
                 : now;
-              const slot = task.enabled ? currentFixedTimeSlot(task.schedule, recoveryTime) : null;
+              const fixedTimeGraceMs =
+                task.schedule.type === "fixed_time" && task.schedule.missedRunPolicy !== undefined
+                  ? Math.max(task.schedule.missedRunPolicy.graceMs, NORMAL_DUE_TOLERANCE_MS)
+                  : undefined;
+              const slot = task.enabled
+                ? currentFixedTimeSlot(task.schedule, recoveryTime, fixedTimeGraceMs)
+                : null;
               const scheduledNext =
                 task.nextRunAt === null ? Option.none() : DateTime.make(task.nextRunAt);
               // A slot still on time that came after the interrupted run started was never sent,

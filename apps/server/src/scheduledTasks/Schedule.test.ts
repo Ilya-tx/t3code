@@ -1,7 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
+import { ScheduledTaskId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
+import {
+  computeMissedSlots,
+  evaluateMissedRunSlots,
+  isNormalDueRun,
+  isSameSchedule,
+  nextScheduledRunAt,
+} from "./Schedule.ts";
 
 describe("scheduled task schedule calculation", () => {
   it("skips to the next matching fixed-time weekday", () => {
@@ -120,5 +127,44 @@ describe("scheduled task schedule calculation", () => {
         { type: "fixed_time", timeOfDay: "09:00" },
       ),
     ).toBe(false);
+  });
+
+  it("treats a fixed-time slot with graceMs 0 due 3s earlier as on time like interval and once", () => {
+    const at = (hour: number, minute: number, second: number) =>
+      DateTime.makeZonedUnsafe(
+        { year: 2026, month: 7, day: 1, hour, minute, second, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+    const dueAt = at(9, 0, 0);
+    const dueIso = DateTime.formatIso(DateTime.toUtc(dueAt));
+    const onTimeNow = at(9, 0, 3);
+    const lateNow = at(9, 0, 7);
+
+    const fixedSchedule = { type: "fixed_time", timeOfDay: "09:00" } as const;
+    const intervalSchedule = { type: "interval", everyMs: 60_000 } as const;
+    const onceSchedule = { type: "once", runAt: dueIso } as const;
+
+    for (const schedule of [fixedSchedule, intervalSchedule, onceSchedule]) {
+      const slots = computeMissedSlots({ schedule, dueAt, now: onTimeNow, graceMs: 0 });
+      expect(slots).toEqual([dueIso]);
+      expect(isNormalDueRun(dueAt, onTimeNow, slots)).toBe(true);
+    }
+
+    // Beyond the 6s on-time tolerance, graceMs 0 still expires the missed slot.
+    const lateFixedSlots = computeMissedSlots({
+      schedule: fixedSchedule,
+      dueAt,
+      now: lateNow,
+      graceMs: 0,
+    });
+    expect(isNormalDueRun(dueAt, lateNow, lateFixedSlots)).toBe(false);
+    expect(
+      evaluateMissedRunSlots({
+        taskId: ScheduledTaskId.make("scheduled-task:fixed-grace-zero"),
+        now: DateTime.formatIso(DateTime.toUtc(lateNow)),
+        scheduledSlots: lateFixedSlots,
+        policy: { graceMs: 0, spreadMs: 0, coalescePolicy: "latest" },
+      }).selectedSlot,
+    ).toBeNull();
   });
 });
