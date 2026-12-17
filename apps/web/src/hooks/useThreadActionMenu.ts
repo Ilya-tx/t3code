@@ -167,6 +167,7 @@ export function useThreadActionMenu(input: {
         canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
         isRegeneratingTitle,
         isRunning: !threadRuntimeCanArchive(thread.runtime),
+        hasRunningSubagents: (thread.runningSubagentCount ?? 0) > 0,
         hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
         supports,
         snoozePresets,
@@ -338,6 +339,9 @@ export function useThreadActionMenu(input: {
           return;
         case "move-workspace":
           openThreadWorkspaceDialog(threadRef, "project");
+          return;
+        case "change-workspace-folder":
+          openThreadWorkspaceDialog(threadRef, "directory");
           return;
         case "continue-elsewhere":
           openThreadHandoffDialog(threadRef);

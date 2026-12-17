@@ -3333,6 +3333,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
                 isRegeneratingTitle,
                 isRunning: !threadRuntimeCanArchive(thread.runtime),
+                hasRunningSubagents: (thread.runningSubagentCount ?? 0) > 0,
                 hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
                 canShareWithGuest: appAtomRegistry.get(
                   canShareWithGuestAtom(threadRef.environmentId),
@@ -3438,6 +3439,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "move-workspace":
             openThreadWorkspaceDialog(threadRef, "project");
+            return;
+          case "change-workspace-folder":
+            openThreadWorkspaceDialog(threadRef, "directory");
             return;
           case "continue-elsewhere":
             openThreadHandoffDialog(threadRef);

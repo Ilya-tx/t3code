@@ -28,6 +28,7 @@ export type ThreadActionMenuId =
   | "hand-off"
   | "share-guest"
   | "move-workspace"
+  | "change-workspace-folder"
   | "continue-elsewhere"
   | "copy"
   | "copy-path"
@@ -123,6 +124,8 @@ export interface ThreadActionMenuState {
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects attached providers, so disable it while running. */
   readonly isRunning: boolean;
+  /** The server refuses a workspace move while the thread's subagents run. */
+  readonly hasRunningSubagents?: boolean;
   /** The server marks unread against the latest run's completion, so in-flight runs cannot be. */
   readonly hasCompletedRun: boolean;
   readonly supports: {
@@ -333,6 +336,36 @@ function submenuOrSingle(
   return [{ ...item, children }];
 }
 
+/** Why the thread cannot move now, or null when it can. */
+export function threadMoveBlockedReason(
+  state: Pick<ThreadActionMenuState, "isRunning" | "hasRunningSubagents">,
+  resolve: MessageResolver = mSource,
+): string | null {
+  if (state.isRunning) return resolve(msg("Stop or finish the current turn to move this thread."));
+  if (state.hasRunningSubagents) {
+    return resolve(msg("Wait for this thread's agents to finish before moving it."));
+  }
+  return null;
+}
+
+/** Move to project… and Change workspace folder…, disabled with the reason while blocked. */
+function moveWorkspaceItems(
+  state: ThreadActionMenuState | SidebarThreadMenuState,
+  resolve: MessageResolver,
+  icon?: string,
+): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
+  if (!state.canMoveWorkspace) return [];
+  const reason = threadMoveBlockedReason(state, resolve);
+  const shared = {
+    ...(icon ? { icon } : {}),
+    ...(reason ? { disabled: true, detail: reason } : {}),
+  };
+  return [
+    { id: "move-workspace", label: resolve(msg("Move to project…")), ...shared },
+    { id: "change-workspace-folder", label: resolve(msg("Change workspace folder…")), ...shared },
+  ];
+}
+
 /** Without the operate scope, disable what needs it. A submenu is disabled when all its entries are. */
 function lockForReadOnly(
   items: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>>,
@@ -422,15 +455,7 @@ export function buildSidebarThreadMenuItems(
             : []),
         ]
       : []),
-    ...(state.canMoveWorkspace
-      ? [
-          {
-            id: "move-workspace" as const,
-            label: resolve(msg("Move to project…")),
-            disabled: state.isRunning,
-          },
-        ]
-      : []),
+    ...moveWorkspaceItems(state, resolve),
     ...(state.canTurnIntoProject
       ? [
           {
@@ -622,16 +647,7 @@ export function buildThreadActionMenuItems(
     ...(state.canShareWithGuest
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest")), icon: "user-plus" }]
       : []),
-    ...(state.canMoveWorkspace
-      ? [
-          {
-            id: "move-workspace" as const,
-            label: resolve(msg("Move to project…")),
-            icon: "folder",
-            disabled: state.isRunning,
-          },
-        ]
-      : []),
+    ...moveWorkspaceItems(state, resolve, "folder"),
     ...(state.canContinueElsewhere
       ? [
           {

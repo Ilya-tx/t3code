@@ -1,9 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
-import { foldSearchText } from "@t3tools/shared/path";
+import { foldSearchText, normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { useMessages, T, useGT } from "gt-react";
 import { FolderXIcon, SearchIcon } from "lucide-react";
 import { useRef, useState } from "react";
@@ -20,6 +21,8 @@ import {
 } from "../../state/threadWorkspace";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { DialogWindow } from "../DialogWindow";
+import { StartTruncatedPath } from "../StartTruncatedPath";
+import { threadMoveBlockedReason } from "../threadActionMenu.logic";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -107,8 +110,19 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
   const m = useMessages();
   const { thread, mode } = request;
   const gt = useGT();
-  const shell = useAtomValue(environmentThreadShells.threadWorkspaceAtom(thread));
+  const shell = useAtomValue(environmentThreadShells.threadShellAtom(thread));
   const current = useProject(shell ? scopeProjectRef(thread.environmentId, shell.projectId) : null);
+  const source = shell?.worktreePath ?? current?.workspaceRoot;
+  const sourceKey = source ? normalizeProjectPathForComparison(source) : null;
+  const blockedReason = shell
+    ? threadMoveBlockedReason(
+        {
+          isRunning: !threadRuntimeCanArchive(shell.runtime),
+          hasRunningSubagents: (shell.runningSubagentCount ?? 0) > 0,
+        },
+        m,
+      )
+    : null;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState("");
   const query = foldSearchText(search.trim());
@@ -118,6 +132,7 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
       !project.archivedAt &&
       !project.isScratch &&
       (project.id !== shell?.projectId || shell.worktreePath !== null) &&
+      normalizeProjectPathForComparison(project.workspaceRoot) !== sourceKey &&
       (query === "" ||
         foldSearchText(project.title).includes(query) ||
         foldSearchText(project.workspaceRoot).includes(query)),
@@ -128,7 +143,6 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
   );
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const source = shell?.worktreePath ?? current?.workspaceRoot;
   const showScratch = query === "" && !current?.isScratch;
   const selectedProject = projects.find((project) => project.id === selection);
   const target =
@@ -140,7 +154,7 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
   const searchLabel = gt`Search projects`;
   const close = () => closeThreadWorkspaceDialog(request);
   const submit = async () => {
-    if (!target || pending) return;
+    if (!target || pending || blockedReason) return;
     setPending(true);
     setError(null);
     const result = await move({
@@ -226,14 +240,6 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
             }}
             className="space-y-4"
           >
-            {mode === "project" && source ? (
-              <div className="space-y-1 text-sm">
-                <div className="font-medium">
-                  <T>Current folder</T>
-                </div>
-                <code className="block break-all text-xs text-muted-foreground">{source}</code>
-              </div>
-            ) : null}
             {mode === "project" && (projects.length > 0 || showScratch) ? (
               <RadioGroup
                 aria-label={gt`Destination project`}
@@ -275,18 +281,52 @@ function ThreadWorkspaceDialog({ request }: { readonly request: ThreadWorkspaceD
                 <T>No matching projects.</T>
               </p>
             ) : null}
-            {error ? (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
-            ) : null}
           </form>
         </DialogPanel>
+        {/* Outside the scrolling list, so the confirm button is always read with what it moves. */}
+        <div className="shrink-0 space-y-3 border-t border-border px-6 py-4 empty:hidden">
+          {(blockedReason ?? error) ? (
+            <p role="alert" className="text-sm text-destructive">
+              {blockedReason ?? error}
+            </p>
+          ) : null}
+          {mode === "project" && source ? (
+            // The spaces keep the pair readable as one sentence to screen readers and copy.
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 text-sm">
+              <dt className="text-muted-foreground">
+                <T context="source folder of a move">From</T>
+              </dt>{" "}
+              <dd className="flex min-w-0 font-mono text-xs text-muted-foreground">
+                <StartTruncatedPath path={source} />
+              </dd>{" "}
+              <dt className="text-muted-foreground">
+                <T context="destination folder of a move">To</T>
+              </dt>{" "}
+              <dd className="flex min-w-0 font-mono text-xs">
+                {target?.type === "scratch" ? (
+                  <span className="font-sans">
+                    <T>No project</T>
+                  </span>
+                ) : selectedProject ? (
+                  <StartTruncatedPath path={selectedProject.workspaceRoot} />
+                ) : (
+                  <span className="font-sans text-muted-foreground">
+                    <T>Choose a destination</T>
+                  </span>
+                )}
+              </dd>
+            </dl>
+          ) : null}
+        </div>
         <DialogFooter className="shrink-0">
           <Button variant="outline" onClick={close} disabled={pending}>
             <T>Cancel</T>
           </Button>
-          <Button type="submit" form="thread-workspace-form" disabled={pending || target === null}>
+          <Button
+            type="submit"
+            form="thread-workspace-form"
+            disabled={pending || target === null || blockedReason !== null}
+          >
             {pending ? <T>Saving…</T> : mode === "scratch" ? <T>Continue</T> : <T>Move thread</T>}
           </Button>
         </DialogFooter>

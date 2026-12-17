@@ -161,6 +161,7 @@ import {
   useThreadHasSubagents,
   waitForProject,
 } from "../state/entities";
+import { readThreadWorkspaceFolder } from "../state/threadWorkspace";
 import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 import {
@@ -181,7 +182,7 @@ import {
   isUnsupportedWindowsProjectPath,
   resolveProjectPathForDispatch,
 } from "@t3tools/client-runtime/state/projects";
-import { resolvePastedPath } from "@t3tools/shared/path";
+import { normalizeProjectPathForComparison, resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
   getCommandPaletteReturnFocus,
@@ -537,6 +538,11 @@ function OpenCommandPaletteDialog(props: {
   const [workspaceFolderPending, setWorkspaceFolderPending] = useState(false);
   const [workspaceFolderError, setWorkspaceFolderError] = useState<string | null>(null);
   const workspaceFolderSubmitting = useRef(false);
+  /** A picked folder waiting for Move here; Escape or typing returns to the picker. */
+  const [workspaceFolderConfirm, setWorkspaceFolderConfirm] = useState<{
+    readonly path: string;
+    readonly source: string | null;
+  } | null>(null);
   const createProject = useAtomCommand(projectEnvironment.create, {
     reportFailure: false,
   });
@@ -1215,6 +1221,10 @@ function OpenCommandPaletteDialog(props: {
   function handleQueryChange(nextQuery: string, source: EventTarget | null): void {
     browseNavigation.invalidate();
     clearTypedHighlight();
+    if (nextQuery !== query) {
+      setWorkspaceFolderConfirm(null);
+      setWorkspaceFolderError(null);
+    }
     if (isRemoteProjectRepositoryStep && nextQuery !== query) {
       cloneLookupGeneration.current += 1;
       setIsRemoteProjectLookingUp(false);
@@ -2532,45 +2542,13 @@ function OpenCommandPaletteDialog(props: {
         browseEnvironmentPlatform,
       );
       if (path.length === 0) return;
-      const close = closeProjectView ?? captureProjectViewClose();
-      const isCurrent = captureProjectViewCurrent();
-      workspaceFolderSubmitting.current = true;
-      setWorkspaceFolderPending(true);
       setWorkspaceFolderError(null);
-      const result = await moveWorkspace({
-        environmentId: workspaceFolder.thread.environmentId,
-        input: {
-          threadId: workspaceFolder.thread.threadId,
-          target: { type: workspaceFolder.mode, path },
-        },
+      setHighlightedItemValue(null);
+      setQuery(path);
+      setWorkspaceFolderConfirm({
+        path,
+        source: readThreadWorkspaceFolder(workspaceFolder.thread),
       });
-      workspaceFolderSubmitting.current = false;
-      setWorkspaceFolderPending(false);
-      if (result._tag === "Failure") {
-        const message =
-          thrownErrorMessage(squashAtomCommandFailure(result), messages) ??
-          gt`Could not change the workspace.`;
-        if (isCurrent()) {
-          setWorkspaceFolderError(message);
-        } else {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: gt`Could not change the workspace.`,
-              description: message,
-            }),
-          );
-        }
-        return;
-      }
-      toastManager.add({
-        type: "success",
-        title:
-          workspaceFolder.mode === "project-directory"
-            ? gt`Project folder updated`
-            : gt`Thread workspace updated`,
-      });
-      close();
       return;
     }
     await handleAddProjectForEnvironment(
@@ -2583,6 +2561,49 @@ function OpenCommandPaletteDialog(props: {
       },
       closeProjectView,
     );
+  };
+
+  const confirmWorkspaceFolder = async (path: string) => {
+    if (workspaceFolder === null || workspaceFolderSubmitting.current) return;
+    const close = captureProjectViewClose();
+    const isCurrent = captureProjectViewCurrent();
+    workspaceFolderSubmitting.current = true;
+    setWorkspaceFolderPending(true);
+    setWorkspaceFolderError(null);
+    const result = await moveWorkspace({
+      environmentId: workspaceFolder.thread.environmentId,
+      input: {
+        threadId: workspaceFolder.thread.threadId,
+        target: { type: workspaceFolder.mode, path },
+      },
+    });
+    workspaceFolderSubmitting.current = false;
+    setWorkspaceFolderPending(false);
+    if (result._tag === "Failure") {
+      const message =
+        thrownErrorMessage(squashAtomCommandFailure(result), messages) ??
+        gt`Could not change the workspace.`;
+      if (isCurrent()) {
+        setWorkspaceFolderError(message);
+      } else {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt`Could not change the workspace.`,
+            description: message,
+          }),
+        );
+      }
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title:
+        workspaceFolder.mode === "project-directory"
+          ? gt`Project folder updated`
+          : gt`Thread workspace updated`,
+    });
+    close();
   };
 
   const newProjectPublishTargets =
@@ -3046,6 +3067,44 @@ function OpenCommandPaletteDialog(props: {
           },
         ];
 
+  // The thread's own folder and the No project folder are never offered as destinations.
+  const workspaceFolderConfirmOffered =
+    workspaceFolderConfirm !== null &&
+    workspaceFolder !== null &&
+    ![
+      workspaceFolderConfirm.source,
+      scratchWorkspaceRootFor(workspaceFolder.thread.environmentId),
+    ].some(
+      (folder) =>
+        folder !== null &&
+        normalizeProjectPathForComparison(folder) ===
+          normalizeProjectPathForComparison(workspaceFolderConfirm.path),
+    );
+  const workspaceFolderConfirmGroups: CommandPaletteView["groups"] =
+    workspaceFolderConfirm !== null && workspaceFolderConfirmOffered
+      ? [
+          {
+            value: "workspace-folder-confirm",
+            label: gt`Change workspace folder`,
+            items: [
+              {
+                kind: "action",
+                value: "workspace-folder-confirm:move",
+                searchTerms: [],
+                title:
+                  workspaceFolderConfirm.source === null
+                    ? gt`Move here · from the current folder`
+                    : gt`Move here · from ${{ source: workspaceFolderConfirm.source }}`,
+                icon: <FolderIcon className={ITEM_ICON_CLASS} />,
+                disabled: workspaceFolderPending,
+                keepOpen: true,
+                run: () => confirmWorkspaceFolder(workspaceFolderConfirm.path),
+              },
+            ],
+          },
+        ]
+      : [];
+
   let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
   if (newProjectFlow !== null) {
     displayedGroups = [
@@ -3057,6 +3116,8 @@ function OpenCommandPaletteDialog(props: {
     displayedGroups = [];
   } else if (addProjectCloneFlow?.step === "confirm") {
     displayedGroups = relativePathNeedsActiveProject ? [] : cloneDestinationBrowseGroups;
+  } else if (workspaceFolderConfirm !== null) {
+    displayedGroups = workspaceFolderConfirmGroups;
   } else if (isBrowsing || workspaceFolder !== null) {
     displayedGroups = isBrowsing && !relativePathNeedsActiveProject ? browseGroups : [];
   }
@@ -3101,15 +3162,17 @@ function OpenCommandPaletteDialog(props: {
   const useMetaForMod = isMacPlatform(navigator.platform);
   const submitModifierLabel = useMetaForMod ? "\u2318" : "Ctrl";
   const submitActionLabel =
-    workspaceFolder !== null
-      ? gt`Use folder`
-      : isCloneDestinationStep
-        ? willCreateProjectPath
-          ? gt`Create & Clone`
-          : gt`Clone`
-        : willCreateProjectPath
-          ? gt`Create & Add`
-          : gt`Add`;
+    workspaceFolderConfirm !== null
+      ? gt`Move here`
+      : workspaceFolder !== null
+        ? gt`Use folder`
+        : isCloneDestinationStep
+          ? willCreateProjectPath
+            ? gt`Create & Clone`
+            : gt`Clone`
+          : willCreateProjectPath
+            ? gt`Create & Add`
+            : gt`Add`;
   const addShortcutLabel = hasHighlightedBrowseItem ? `${submitModifierLabel} Enter` : "Enter";
   const hasHighlightedNewProjectItem = newProjectFlow !== null && highlightedItemValue !== null;
   const createShortcutLabel = hasHighlightedNewProjectItem
@@ -3235,6 +3298,27 @@ function OpenCommandPaletteDialog(props: {
           title: gt`Thread search is unavailable on this server.`,
           description: gt`Update the server to enable it.`,
         });
+      return;
+    }
+
+    // Tab is claimed too: completing it would edit the query under the pending path.
+    if (
+      workspaceFolderConfirm !== null &&
+      (event.key === "Enter" || event.key === "Escape" || event.key === "Tab") &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat || event.key === "Tab") return;
+      if (event.key === "Escape") {
+        if (workspaceFolderPending) return;
+        setWorkspaceFolderConfirm(null);
+        setWorkspaceFolderError(null);
+      } else if (workspaceFolderConfirmOffered) {
+        void confirmWorkspaceFolder(workspaceFolderConfirm.path);
+      }
       return;
     }
 
@@ -3590,7 +3674,8 @@ function OpenCommandPaletteDialog(props: {
           !canCreateProjectInEnvironment(browseEnvironment?.connection.phase) ||
           relativePathNeedsActiveProject ||
           (isCloneDestinationStep && (!canCloneProject || isRemoteProjectPending)) ||
-          (workspaceFolder !== null && !canSubmitBrowsePath)
+          (workspaceFolder !== null && !canSubmitBrowsePath) ||
+          (workspaceFolderConfirm !== null && !workspaceFolderConfirmOffered)
         }
         onSubmit={() => {
           if (relativePathNeedsActiveProject) {
@@ -3598,6 +3683,10 @@ function OpenCommandPaletteDialog(props: {
           }
           if (isCloneDestinationStep) {
             void submitAddProjectCloneFlow(resolvedAddProjectPath);
+          } else if (workspaceFolderConfirm !== null) {
+            if (workspaceFolderConfirmOffered) {
+              void confirmWorkspaceFolder(workspaceFolderConfirm.path);
+            }
           } else {
             void submitBrowseFolder(resolvedAddProjectPath);
           }
@@ -3743,26 +3832,28 @@ function OpenCommandPaletteDialog(props: {
           isActionsOnly={isActionsOnly}
           keybindings={keybindings}
           onExecuteItem={executeItem}
-          {...(addProjectCloneFlow?.step === "repository"
-            ? {
-                emptyStateMessage:
-                  addProjectCloneFlow.source === "url"
-                    ? gt`Enter a Git clone URL and press Enter to continue.`
-                    : gt`Enter a repository path and press Enter to look it up.`,
-              }
-            : addProjectCloneFlow?.step === "confirm"
-              ? { emptyStateMessage: gt`Choose a destination path and press Enter to clone.` }
-              : relativePathNeedsActiveProject
-                ? { emptyStateMessage: gt`Relative paths require an active project.` }
-                : willCreateProjectPath
-                  ? {
-                      emptyStateMessage: gt`Press Enter to create this folder and add it as a project.`,
-                    }
-                  : isThreadSearchPending
-                    ? { emptyStateMessage: gt`Searching thread messages…` }
-                    : isThreadSearchFailed
-                      ? { emptyStateMessage: gt`Couldn't search thread messages.` }
-                      : {})}
+          {...(workspaceFolderConfirm !== null && !workspaceFolderConfirmOffered
+            ? { emptyStateMessage: gt`The thread already works in this folder.` }
+            : addProjectCloneFlow?.step === "repository"
+              ? {
+                  emptyStateMessage:
+                    addProjectCloneFlow.source === "url"
+                      ? gt`Enter a Git clone URL and press Enter to continue.`
+                      : gt`Enter a repository path and press Enter to look it up.`,
+                }
+              : addProjectCloneFlow?.step === "confirm"
+                ? { emptyStateMessage: gt`Choose a destination path and press Enter to clone.` }
+                : relativePathNeedsActiveProject
+                  ? { emptyStateMessage: gt`Relative paths require an active project.` }
+                  : willCreateProjectPath
+                    ? {
+                        emptyStateMessage: gt`Press Enter to create this folder and add it as a project.`,
+                      }
+                    : isThreadSearchPending
+                      ? { emptyStateMessage: gt`Searching thread messages…` }
+                      : isThreadSearchFailed
+                        ? { emptyStateMessage: gt`Couldn't search thread messages.` }
+                        : {})}
         />
       </CommandPaletteThreadQueryContext>
     </CommandPaletteContent>

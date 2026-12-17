@@ -109,9 +109,65 @@ describe("buildSidebarThreadMenuItems", () => {
       "organize",
       "group",
       "move-workspace",
+      "change-workspace-folder",
       "continue-elsewhere",
       "archive",
       "delete",
     ]);
+  });
+});
+
+describe("moving a thread", () => {
+  const MOVE_TO_PROJECT = "Move to project…";
+  const CHANGE_FOLDER = "Change workspace folder…";
+  const flatten = (list: ReadonlyArray<ContextMenuItem>): ContextMenuItem[] =>
+    list.flatMap((item) => [item, ...flatten(item.children ?? [])]);
+  const moveItems = (items: ReadonlyArray<ContextMenuItem>) =>
+    flatten(items).filter((item) => item.label === MOVE_TO_PROJECT || item.label === CHANGE_FOLDER);
+  // Wherever the menu puts it (detail, tooltip), the reason is part of what the item carries.
+  const says = (item: ContextMenuItem, reason: string) => JSON.stringify(item).includes(reason);
+  const sidebarState = { ...baseState, grouped: false, confirmsDelete: true };
+
+  it.each([
+    ["thread header", buildThreadActionMenuItems({ ...baseState, canMoveWorkspace: true })],
+    ["sidebar row", buildSidebarThreadMenuItems({ ...sidebarState, canMoveWorkspace: true })],
+  ])("offers both move verbs in the %s menu", (_menu, items) => {
+    const moves = moveItems(items);
+    expect(moves.map((item) => item.label)).toEqual([MOVE_TO_PROJECT, CHANGE_FOLDER]);
+    expect(moves.every((item) => !item.disabled)).toBe(true);
+  });
+
+  it("offers neither verb where the thread cannot move", () => {
+    expect(moveItems(buildThreadActionMenuItems(baseState))).toEqual([]);
+    expect(moveItems(buildSidebarThreadMenuItems(sidebarState))).toEqual([]);
+  });
+
+  it("disables both verbs while a turn runs and says how to move it", () => {
+    const moves = moveItems(
+      buildThreadActionMenuItems({ ...baseState, canMoveWorkspace: true, isRunning: true }),
+    );
+    expect(moves).toHaveLength(2);
+    for (const item of moves) {
+      expect(item.disabled).toBe(true);
+      expect(says(item, "Stop or finish the current turn to move this thread.")).toBe(true);
+    }
+  });
+
+  it("disables both verbs while the thread's agents run and says to wait for them", () => {
+    const state = { ...baseState, canMoveWorkspace: true, hasRunningSubagents: true };
+    const moves = moveItems(buildThreadActionMenuItems(state));
+    expect(moves).toHaveLength(2);
+    for (const item of moves) {
+      expect(item.disabled).toBe(true);
+      expect(says(item, "Wait for this thread's agents to finish before moving it.")).toBe(true);
+    }
+  });
+
+  it("locks both verbs for a read-only client", () => {
+    const moves = moveItems(
+      buildThreadActionMenuItems({ ...baseState, canOperate: false, canMoveWorkspace: true }),
+    );
+    expect(moves).toHaveLength(2);
+    expect(moves.every((item) => item.disabled)).toBe(true);
   });
 });

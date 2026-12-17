@@ -2,13 +2,14 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { act, render, stubGlobal } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { toastManager } from "./ui/toast";
 import { openCommandPalette } from "../commandPaletteBus";
+import { dispatchCommandPalette } from "../commandPaletteStore";
 import { DraftId } from "../composerDraftStore";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { filesystemEnvironment } from "../state/filesystem";
@@ -283,5 +284,51 @@ it.each([
   );
   expect(scopes.openDraft).toHaveBeenLastCalledWith(
     expect.objectContaining({ environmentId, projectId: opened?.input.projectId }),
+  );
+});
+
+// The thread menu's Change workspace folder… opens this picker for the thread.
+async function pickWorkspaceFolder(path: string) {
+  const thread = scopeThreadRef(environmentId, ThreadId.make("thread-move"));
+  await act(() =>
+    dispatchCommandPalette({ _tag: "OpenWorkspaceFolder", target: { thread, mode: "directory" } }),
+  );
+  const input = page.getByRole("combobox");
+  await expect.element(input).toHaveAttribute("placeholder", "Choose a workspace folder");
+  await input.fill(path);
+  await userEvent.keyboard("{Enter}");
+  return { thread, input, confirm: page.getByRole("option", { name: /^Move here · from / }) };
+}
+
+it("asks to confirm a picked workspace folder, and Escape returns to the picker", async () => {
+  setup();
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  const { input, confirm } = await pickWorkspaceFolder("/workspace/target");
+
+  await expect.element(confirm).toBeVisible();
+  await expect.element(input).toHaveValue("/workspace/target");
+  expect(scopes.moveWorkspace).not.toHaveBeenCalled();
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(confirm).not.toBeInTheDocument();
+  await expect.element(input).toHaveAttribute("placeholder", "Choose a workspace folder");
+  expect(scopes.moveWorkspace).not.toHaveBeenCalled();
+});
+
+it("moves the thread to the picked folder only once Move here is confirmed", async () => {
+  setup();
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  const { thread, confirm } = await pickWorkspaceFolder("/workspace/target");
+  await expect.element(confirm).toBeVisible();
+
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(scopes.moveWorkspace).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: {
+        threadId: thread.threadId,
+        target: { type: "directory", path: "/workspace/target" },
+      },
+    }),
   );
 });

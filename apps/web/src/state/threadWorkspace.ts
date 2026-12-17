@@ -1,4 +1,4 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import type {
@@ -16,6 +16,7 @@ import {
 } from "../commandPaletteStore";
 import { registerThreadOverlay } from "../components/chat/threadOverlayRetention";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { readProject, readThreadShell } from "./entities";
 import { projectEnvironment } from "./projects";
 import { serverEnvironment } from "./server";
 
@@ -95,5 +96,16 @@ export function canMoveThreadWorkspace(
     thread.lineage.relationshipToParent !== "subagent" &&
     threadCanStartHandoff(thread.handoff) &&
     readCanMoveThreadWorkspace(thread.environmentId)
+  );
+}
+
+/** The folder the thread works in now, or null before its shell and project load. */
+export function readThreadWorkspaceFolder(thread: ScopedThreadRef): string | null {
+  const shell = readThreadShell(thread);
+  if (!shell) return null;
+  return (
+    shell.worktreePath ??
+    readProject(scopeProjectRef(thread.environmentId, shell.projectId))?.workspaceRoot ??
+    null
   );
 }
