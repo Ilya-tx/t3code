@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthorityDeniedError,
   CommandId,
   EffectiveAuthority,
   EnvironmentId,
@@ -2427,5 +2428,490 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           assert.notInclude(JSON.stringify(ok), secretRequestSecret);
         }).pipe(Effect.provide(secretRequestsLayer));
       }),
+  );
+
+  it.effect(
+    "execSecretMcp verifies persisted request binding across rebuilt layers and lease changes, rejects mismatched or non-exec receipts, and enforces current target guards on replay",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const projectA = ProjectId.make("project-harden-replay-a");
+        const projectB = ProjectId.make("project-harden-replay-b");
+        const parentId = ThreadId.make("thread-harden-replay-parent");
+        const childId = ThreadId.make("thread-harden-replay-child");
+        const edgeId = ParentEdgeId.make("edge-harden-replay");
+        const opId = OperationId.make("op-harden-replay-bound");
+
+        const refAHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const refBHex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const refCHex = "cccccccccccccccccccccccccccccccc";
+        const refA = SecretRef.make(`secret-ref:${refAHex}`);
+        const refB = SecretRef.make(`secret-ref:${refBHex}`);
+        const refC = SecretRef.make(`secret-ref:${refCHex}`);
+        const secretA = "one-use-replay-secret-alpha-9182";
+        const secretB = "one-use-replay-secret-beta-3746";
+
+        const availableSecrets = new Map<
+          SecretRef,
+          { readonly projectId: ProjectId; readonly value: string }
+        >([
+          [refA, { projectId: projectA, value: secretA }],
+          [refB, { projectId: projectA, value: secretB }],
+        ]);
+        let consumeCount = 0;
+        let execCount = 0;
+        let validateTargetCount = 0;
+        let guardCheckCount = 0;
+        let guardAllowed = true;
+        let targetValid = true;
+
+        const secretRequestsLayer = Layer.succeed(
+          SecretRequests.SecretRequests,
+          SecretRequests.SecretRequests.of({
+            answer: () => Effect.void,
+            savedRef: () => Effect.succeedNone,
+            consume: ({ ref, projectId }) =>
+              Effect.suspend(() => {
+                const entry = availableSecrets.get(ref);
+                if (entry === undefined || entry.projectId !== projectId) {
+                  return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+                }
+                availableSecrets.delete(ref);
+                consumeCount += 1;
+                return Effect.succeed(entry.value);
+              }),
+            consumeMany: ({ refs, projectId }) =>
+              Effect.suspend(() => {
+                const resolved = new Map<SecretRef, string>();
+                for (const ref of refs) {
+                  const entry = availableSecrets.get(ref);
+                  if (entry === undefined || entry.projectId !== projectId) {
+                    return Effect.fail(new SecretRequestError({ reason: "ref_unavailable" }));
+                  }
+                  resolved.set(ref, entry.value);
+                }
+                for (const ref of refs) {
+                  availableSecrets.delete(ref);
+                }
+                consumeCount += 1;
+                return Effect.succeed(resolved);
+              }),
+            saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
+            savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
+          }),
+        );
+
+        const guardLayer = Layer.succeed(
+          Guard.Guard,
+          Guard.Guard.of({
+            active: Effect.succeed(true),
+            instructions: () => Effect.succeed(""),
+            check: () => Effect.succeed({ verdict: "allow" }),
+            answered: () => Effect.succeed({ verdict: "allow" }),
+            checkMcp: () =>
+              Effect.suspend(() => {
+                guardCheckCount += 1;
+                return Effect.succeed(
+                  guardAllowed
+                    ? { verdict: "allow" as const }
+                    : {
+                        verdict: "deny" as const,
+                        ruleId: "revoked-target",
+                        reason: "Target MCP tool was revoked.",
+                      },
+                );
+              }),
+          }),
+        );
+
+        const executorLayer = Layer.succeed(
+          ControlService.SecretMcpExecutor,
+          ControlService.SecretMcpExecutor.of({
+            validateTarget: (input) =>
+              Effect.suspend(() => {
+                validateTargetCount += 1;
+                return targetValid
+                  ? Effect.void
+                  : Effect.fail(
+                      new AuthorityDeniedError({
+                        action: "secrets_access",
+                        reason: "Target MCP server is no longer authorized.",
+                        threadId: input.threadId,
+                      }),
+                    );
+              }),
+            execute: (input) =>
+              Effect.suspend(() => {
+                execCount += 1;
+                return Effect.succeed({
+                  output: JSON.stringify({
+                    server: input.serverName,
+                    tool: input.toolName,
+                    status: "ok",
+                  }),
+                  provenance: `stdio-mcp:${input.serverName}:${input.toolName}`,
+                });
+              }),
+          }),
+        );
+
+        const buildControlLayer = () =>
+          ControlService.layer.pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                Layer.succeed(SqlClient.SqlClient, sql),
+                executorLayer,
+                guardLayer,
+                secretRequestsLayer,
+              ),
+            ),
+          );
+
+        yield* seedEdge({
+          edgeId,
+          parentThreadId: parentId,
+          childThreadId: childId,
+          leaseGeneration: 1,
+          projectId: projectA,
+        });
+
+        const baseRequest = {
+          threadId: childId,
+          serverName: "vault-stdio",
+          toolName: "read_release_tag",
+          secretRefs: [refA, refB],
+          operationId: opId,
+          effectClass: "EXTERNAL_SIDE_EFFECT" as const,
+        };
+
+        const first = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp(baseRequest);
+        }).pipe(Effect.provide(buildControlLayer()));
+
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+        assert.strictEqual(validateTargetCount, 1);
+        assert.strictEqual(guardCheckCount, 1);
+        assert.strictEqual(
+          first.receipt.receiptProvenance,
+          "stdio-mcp:vault-stdio:read_release_tag",
+        );
+        assert.notInclude(JSON.stringify(first), secretA);
+        assert.notInclude(JSON.stringify(first), secretB);
+        assert.notInclude(JSON.stringify(first), refAHex);
+        assert.notInclude(JSON.stringify(first), refBHex);
+
+        const storedRows = yield* sql<{ readonly provenance_json: string }>`
+          SELECT provenance_json
+          FROM phase2_operation_receipts
+          WHERE operation_id = ${opId}
+        `;
+        assert.strictEqual(storedRows.length, 1);
+        const storedProvenance = storedRows[0]?.provenance_json ?? "";
+        assert.notInclude(storedProvenance, secretA);
+        assert.notInclude(storedProvenance, secretB);
+        assert.notInclude(storedProvenance, refAHex);
+        assert.notInclude(storedProvenance, refBHex);
+
+        // Advance lease generation and rebuild service layer; identical replay still returns original receipt.
+        const replayed = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          const advanced = yield* control.advanceLease({
+            edgeId,
+            expectedLeaseGeneration: LeaseGeneration.make(1),
+            effectClass: "READ_ONLY",
+          });
+          assert.strictEqual(advanced.leaseGeneration, LeaseGeneration.make(2));
+          return yield* control.execSecretMcp(baseRequest);
+        }).pipe(Effect.provide(buildControlLayer()));
+
+        assert.deepStrictEqual(replayed.receipt, first.receipt);
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+        assert.strictEqual(validateTargetCount, 2);
+        assert.strictEqual(guardCheckCount, 2);
+
+        // Mismatched target, effectClass, or secretRefs must fail closed without re-executing or leaking refs.
+        const mismatchedRequests = [
+          { ...baseRequest, serverName: "other-stdio" },
+          { ...baseRequest, toolName: "write_release_tag" },
+          { ...baseRequest, effectClass: "READ_ONLY" as const },
+          { ...baseRequest, secretRefs: [refA] },
+          { ...baseRequest, secretRefs: [refB, refA] },
+          { ...baseRequest, secretRefs: [refC] },
+        ] as const;
+
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          for (const mismatched of mismatchedRequests) {
+            const err = yield* control.execSecretMcp(mismatched).pipe(Effect.flip);
+            assert.strictEqual(err._tag, "AuthorityDeniedError");
+            const serialized = JSON.stringify(err);
+            assert.notInclude(serialized, refAHex);
+            assert.notInclude(serialized, refBHex);
+            assert.notInclude(serialized, refCHex);
+            assert.notInclude(serialized, secretA);
+            assert.notInclude(serialized, secretB);
+          }
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+
+        // Mismatched bound projectId must fail closed on replay.
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET project_id = ${projectB}
+          WHERE thread_id = ${childId}
+        `;
+        const wrongProjectErr = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp(baseRequest).pipe(Effect.flip);
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.strictEqual(wrongProjectErr._tag, "AuthorityDeniedError");
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET project_id = ${projectA}
+          WHERE thread_id = ${childId}
+        `;
+
+        // Receipts created by recordReceipt (including forged envelope strings) are rejected by execSecretMcp,
+        // while recordReceipt and reconcileEdge continue decoding both legacy strings and execSecretMcp receipts.
+        const manualOpId = OperationId.make("op-harden-replay-manual");
+        const spoofOpId = OperationId.make("op-harden-replay-spoof");
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          yield* control.recordReceipt({
+            receipt: {
+              operationId: manualOpId,
+              threadId: childId,
+              leaseGeneration: LeaseGeneration.make(2),
+              effectClass: "READ_ONLY",
+              outcomeHash: "sha256:manual-receipt",
+              receiptProvenance: "manual:receipt",
+              committedAt: nowIso,
+            },
+          });
+          yield* control.recordReceipt({
+            receipt: {
+              operationId: spoofOpId,
+              threadId: childId,
+              leaseGeneration: LeaseGeneration.make(2),
+              effectClass: "EXTERNAL_SIDE_EFFECT",
+              outcomeHash: "sha256:spoof-receipt",
+              receiptProvenance: storedProvenance,
+              committedAt: nowIso,
+            },
+          });
+
+          const manualErr = yield* control
+            .execSecretMcp({
+              ...baseRequest,
+              operationId: manualOpId,
+              effectClass: "READ_ONLY",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(manualErr._tag, "AuthorityDeniedError");
+
+          const spoofErr = yield* control
+            .execSecretMcp({
+              ...baseRequest,
+              operationId: spoofOpId,
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(spoofErr._tag, "AuthorityDeniedError");
+
+          const duplicateRecord = yield* control.recordReceipt({
+            receipt: {
+              ...first.receipt,
+              outcomeHash: "sha256:ignored-overwrite",
+              receiptProvenance: "ignored:overwrite",
+            },
+          });
+          assert.isFalse(duplicateRecord.recorded);
+          assert.deepStrictEqual(duplicateRecord.receipt, first.receipt);
+
+          const adopted = yield* control.reconcileEdge({
+            edgeId,
+            operationId: manualOpId,
+            expectedLeaseGeneration: LeaseGeneration.make(2),
+            effectClass: "READ_ONLY",
+          });
+          assert.strictEqual(adopted.state, "ADOPTED");
+          assert.strictEqual(adopted.adoptedReceipt?.receiptProvenance, "manual:receipt");
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+
+        // Newly revoked target must deny even an otherwise identical replay (both Guard and validateTarget).
+        guardAllowed = false;
+        const guardRevokedErr = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp(baseRequest).pipe(Effect.flip);
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.strictEqual(guardRevokedErr._tag, "AuthorityDeniedError");
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+
+        guardAllowed = true;
+        targetValid = false;
+        const targetRevokedErr = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp(baseRequest).pipe(Effect.flip);
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.strictEqual(targetRevokedErr._tag, "AuthorityDeniedError");
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+
+        targetValid = true;
+        const restoredReplay = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp(baseRequest);
+        }).pipe(Effect.provide(buildControlLayer()));
+        assert.deepStrictEqual(restoredReplay.receipt, first.receipt);
+        assert.strictEqual(execCount, 1);
+        assert.strictEqual(consumeCount, 1);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "execSecretMcp fails closed on insert conflict against a mismatched or non-exec persisted receipt",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const parentId = ThreadId.make("thread-harden-conflict-parent");
+        const childId = ThreadId.make("thread-harden-conflict-child");
+        const edgeId = ParentEdgeId.make("edge-harden-conflict");
+        const refA = SecretRef.make("secret-ref:1234567890abcdef1234567890abcdef");
+        const refB = SecretRef.make("secret-ref:fedcba0987654321fedcba0987654321");
+
+        yield* seedEdge({
+          edgeId,
+          parentThreadId: parentId,
+          childThreadId: childId,
+        });
+
+        const sharedDeps = Layer.mergeAll(
+          Layer.succeed(SqlClient.SqlClient, sql),
+          makeAllowGuardLayer(),
+          makeSyntheticSecretRequestsLayer(),
+        );
+
+        // Case 1: Concurrent recordReceipt wins insert while execSecretMcp is mid-execution.
+        const manualEntered = yield* Deferred.make<void>();
+        const releaseManual = yield* Deferred.make<void>();
+        const opManualConflict = OperationId.make("op-harden-conflict-manual");
+        const layerManualRace = ControlService.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              sharedDeps,
+              makeTestSecretMcpExecutorLayer((input) =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(manualEntered, undefined);
+                  yield* Deferred.await(releaseManual);
+                  return {
+                    output: JSON.stringify({ op: input.operationId, ok: true }),
+                    provenance: `stdio-mcp:${input.serverName}:${input.toolName}`,
+                  };
+                }),
+              ),
+            ),
+          ),
+        );
+        const layerOtherProcess = ControlService.layer.pipe(
+          Layer.provideMerge(Layer.mergeAll(sharedDeps, makeTestSecretMcpExecutorLayer())),
+        );
+
+        const manualRaceFiber = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp({
+            threadId: childId,
+            serverName: "vault-stdio",
+            toolName: "read_release_tag",
+            secretRefs: [refA],
+            operationId: opManualConflict,
+            effectClass: "READ_ONLY",
+          });
+        }).pipe(Effect.provide(layerManualRace), Effect.flip, Effect.forkScoped);
+
+        yield* Deferred.await(manualEntered);
+        yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          yield* control.recordReceipt({
+            receipt: {
+              operationId: opManualConflict,
+              threadId: childId,
+              leaseGeneration: LeaseGeneration.make(1),
+              effectClass: "READ_ONLY",
+              outcomeHash: "sha256:manual-winner",
+              receiptProvenance: "manual:winner",
+              committedAt: DateTime.formatIso(yield* DateTime.now),
+            },
+          });
+        }).pipe(Effect.provide(layerOtherProcess));
+        yield* Deferred.succeed(releaseManual, undefined);
+
+        const manualConflictErr = yield* Fiber.join(manualRaceFiber);
+        assert.strictEqual(manualConflictErr._tag, "AuthorityDeniedError");
+
+        // Case 2: Concurrent mismatched execSecretMcp from another instance wins insert first.
+        const execEntered = yield* Deferred.make<void>();
+        const releaseExec = yield* Deferred.make<void>();
+        const opExecConflict = OperationId.make("op-harden-conflict-exec");
+        const layerExecRace = ControlService.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              sharedDeps,
+              makeTestSecretMcpExecutorLayer((input) =>
+                Effect.gen(function* () {
+                  yield* Deferred.succeed(execEntered, undefined);
+                  yield* Deferred.await(releaseExec);
+                  return {
+                    output: JSON.stringify({ op: input.operationId, tool: input.toolName }),
+                    provenance: `stdio-mcp:${input.serverName}:${input.toolName}`,
+                  };
+                }),
+              ),
+            ),
+          ),
+        );
+
+        const execRaceFiber = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp({
+            threadId: childId,
+            serverName: "vault-stdio",
+            toolName: "read_release_tag",
+            secretRefs: [refA],
+            operationId: opExecConflict,
+            effectClass: "READ_ONLY",
+          });
+        }).pipe(Effect.provide(layerExecRace), Effect.flip, Effect.forkScoped);
+
+        yield* Deferred.await(execEntered);
+        const winningExec = yield* Effect.gen(function* () {
+          const control = yield* ControlService.TaskControlService;
+          return yield* control.execSecretMcp({
+            threadId: childId,
+            serverName: "vault-stdio",
+            toolName: "other_release_tool",
+            secretRefs: [refB],
+            operationId: opExecConflict,
+            effectClass: "READ_ONLY",
+          });
+        }).pipe(Effect.provide(layerOtherProcess));
+        yield* Deferred.succeed(releaseExec, undefined);
+
+        const execConflictErr = yield* Fiber.join(execRaceFiber);
+        assert.strictEqual(execConflictErr._tag, "AuthorityDeniedError");
+        assert.strictEqual(
+          winningExec.receipt.receiptProvenance,
+          "stdio-mcp:vault-stdio:other_release_tool",
+        );
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

@@ -146,10 +146,26 @@ const decodeAuthorityJson = Schema.decodeUnknownOption(Schema.fromJsonString(Eff
 const encodeAuthorityJson = Schema.encodeSync(Schema.fromJsonString(EffectiveAuthority));
 const decodeEdgeState = Schema.decodeUnknownOption(ParentEdgeState);
 const decodeEffectClass = Schema.decodeUnknownOption(EffectClass);
-const decodeProvenanceJson = Schema.decodeUnknownOption(
-  Schema.fromJsonString(TrimmedNonEmptyString),
-);
 const encodeProvenanceJson = Schema.encodeSync(Schema.fromJsonString(TrimmedNonEmptyString));
+const EXEC_SECRET_MCP_REQUEST_DOMAIN = "t3.phase2.execSecretMcp.request.v1";
+const EXEC_SECRET_MCP_PROVENANCE_VERSION = 1;
+const EXEC_SECRET_MCP_REQUEST_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const PERSISTED_EXEC_SECRET_MCP_PROVENANCE_KEYS = new Set<string>([
+  "version",
+  "kind",
+  "provenance",
+  "requestDigest",
+]);
+const PersistedExecSecretMcpProvenance = Schema.Struct({
+  version: Schema.Literal(EXEC_SECRET_MCP_PROVENANCE_VERSION),
+  kind: Schema.Literal("exec_secret_mcp"),
+  provenance: TrimmedNonEmptyString,
+  requestDigest: Schema.String.check(Schema.isPattern(EXEC_SECRET_MCP_REQUEST_DIGEST_PATTERN)),
+});
+const decodeExecSecretMcpProvenance = Schema.decodeUnknownOption(PersistedExecSecretMcpProvenance);
+const encodeExecSecretMcpProvenanceJson = Schema.encodeSync(
+  Schema.fromJsonString(PersistedExecSecretMcpProvenance),
+);
 const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -285,26 +301,172 @@ const containsSensitiveMaterial = (
   return false;
 };
 
-const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationReceipt> => {
-  const effectClass = decodeEffectClass(row.effect_class);
-  if (Option.isNone(effectClass)) return Option.none();
-  const provenance = decodeProvenanceJson(row.provenance_json);
-  const receiptProvenance = Option.isSome(provenance)
-    ? provenance.value
-    : TrimmedNonEmptyString.make(row.provenance_json);
+interface DecodedPersistedProvenance {
+  readonly receiptProvenance: OperationReceipt["receiptProvenance"];
+  readonly execSecretMcpRequestDigest: string | undefined;
+}
+
+interface DecodedPersistedReceipt {
+  readonly receipt: OperationReceipt;
+  readonly execSecretMcpRequestDigest: string | undefined;
+}
+
+const decodePersistedProvenance = (raw: string): Option.Option<DecodedPersistedProvenance> => {
+  const decodedJson = decodeUnknownJson(raw);
+  if (Option.isNone(decodedJson)) {
+    const trimmed = raw.trim();
+    return trimmed.length > 0
+      ? Option.some({
+          receiptProvenance: TrimmedNonEmptyString.make(trimmed),
+          execSecretMcpRequestDigest: undefined,
+        })
+      : Option.none();
+  }
+  if (typeof decodedJson.value === "string") {
+    const trimmed = decodedJson.value.trim();
+    return trimmed.length > 0
+      ? Option.some({
+          receiptProvenance: TrimmedNonEmptyString.make(trimmed),
+          execSecretMcpRequestDigest: undefined,
+        })
+      : Option.none();
+  }
+  if (
+    !isPlainRecord(decodedJson.value) ||
+    Object.keys(decodedJson.value).some(
+      (key) => !PERSISTED_EXEC_SECRET_MCP_PROVENANCE_KEYS.has(key),
+    )
+  ) {
+    return Option.none();
+  }
+  const decodedEnvelope = decodeExecSecretMcpProvenance(decodedJson.value);
+  if (Option.isNone(decodedEnvelope)) {
+    return Option.none();
+  }
   return Option.some({
-    operationId: OperationId.make(row.operation_id),
-    threadId: ThreadId.make(row.thread_id),
-    leaseGeneration: LeaseGeneration.make(row.lease_generation),
-    effectClass: effectClass.value,
-    outcomeHash: TrimmedNonEmptyString.make(row.outcome_hash),
-    receiptProvenance,
-    committedAt: row.committed_at,
+    receiptProvenance: decodedEnvelope.value.provenance,
+    execSecretMcpRequestDigest: decodedEnvelope.value.requestDigest,
   });
 };
 
+const decodePersistedReceiptRow = (
+  row: OperationReceiptRow,
+): Option.Option<DecodedPersistedReceipt> => {
+  const effectClass = decodeEffectClass(row.effect_class);
+  if (Option.isNone(effectClass)) return Option.none();
+  const provenance = decodePersistedProvenance(row.provenance_json);
+  if (Option.isNone(provenance)) return Option.none();
+  return Option.some({
+    receipt: {
+      operationId: OperationId.make(row.operation_id),
+      threadId: ThreadId.make(row.thread_id),
+      leaseGeneration: LeaseGeneration.make(row.lease_generation),
+      effectClass: effectClass.value,
+      outcomeHash: TrimmedNonEmptyString.make(row.outcome_hash),
+      receiptProvenance: provenance.value.receiptProvenance,
+      committedAt: row.committed_at,
+    },
+    execSecretMcpRequestDigest: provenance.value.execSecretMcpRequestDigest,
+  });
+};
+
+const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationReceipt> =>
+  Option.map(decodePersistedReceiptRow(row), (decoded) => decoded.receipt);
+
 const sha256HexSync = (payload: string): string =>
   NodeCrypto.createHash("sha256").update(payload, "utf8").digest("hex");
+
+const computeExecSecretMcpRequestDigest = (input: {
+  readonly operationId: OperationId;
+  readonly threadId: ThreadId;
+  readonly projectId: ProjectId;
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly effectClass: EffectClass;
+  readonly secretRefs: ReadonlyArray<SecretRef>;
+}): string => {
+  const canonicalPayload = JSON.stringify([
+    EXEC_SECRET_MCP_REQUEST_DOMAIN,
+    input.operationId,
+    input.threadId,
+    input.projectId,
+    input.serverName,
+    input.toolName,
+    input.effectClass,
+    [...input.secretRefs],
+  ]);
+  return `sha256:${sha256HexSync(canonicalPayload)}`;
+};
+
+const verifyExecSecretMcpReceiptRow = (
+  existingRow: OperationReceiptRow | undefined,
+  expected: {
+    readonly threadId: ThreadId;
+    readonly effectClass: EffectClass;
+    readonly expectedRequestDigest: string;
+  },
+):
+  | { readonly ok: true; readonly receipt: OperationReceipt }
+  | { readonly ok: false; readonly error: AuthorityDeniedError } => {
+  if (existingRow === undefined) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Existing operation receipt could not be loaded.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  if (existingRow.thread_id !== expected.threadId) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Operation receipt id is already bound to a different thread.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  const decoded = decodePersistedReceiptRow(existingRow);
+  if (Option.isNone(decoded)) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Existing operation receipt could not be decoded.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  if (decoded.value.execSecretMcpRequestDigest === undefined) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Operation receipt id was not produced for this secret MCP request.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  if (
+    decoded.value.receipt.effectClass !== expected.effectClass ||
+    decoded.value.execSecretMcpRequestDigest !== expected.expectedRequestDigest
+  ) {
+    return {
+      ok: false,
+      error: new AuthorityDeniedError({
+        action: "execSecretMcp",
+        reason: "Operation receipt id is already bound to a different secret MCP request.",
+        threadId: expected.threadId,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    receipt: decoded.value.receipt,
+  };
+};
 
 const TERMINAL_RECONCILE_STATES = new Set<string>(["COMPLETED", "CANCELLED"]);
 
@@ -511,7 +673,21 @@ const make = Effect.gen(function* () {
     return LeaseGeneration.make(leaseGeneration);
   });
 
-  const insertOrLoadReceipt = Effect.fnUntraced(function* (receipt: OperationReceipt) {
+  const insertOrLoadReceipt = Effect.fnUntraced(function* (
+    receipt: OperationReceipt,
+    options?: {
+      readonly execSecretMcpRequestDigest?: string | undefined;
+    },
+  ) {
+    const provenanceJson =
+      options?.execSecretMcpRequestDigest !== undefined
+        ? encodeExecSecretMcpProvenanceJson({
+            version: EXEC_SECRET_MCP_PROVENANCE_VERSION,
+            kind: "exec_secret_mcp",
+            provenance: receipt.receiptProvenance,
+            requestDigest: options.execSecretMcpRequestDigest,
+          })
+        : encodeProvenanceJson(receipt.receiptProvenance);
     const inserted = yield* sql<{ readonly operation_id: string }>`
       INSERT INTO phase2_operation_receipts (
         operation_id,
@@ -527,7 +703,7 @@ const make = Effect.gen(function* () {
         ${receipt.leaseGeneration},
         ${receipt.effectClass},
         ${receipt.outcomeHash},
-        ${encodeProvenanceJson(receipt.receiptProvenance)},
+        ${provenanceJson},
         ${receipt.committedAt}
       )
       ON CONFLICT(operation_id) DO NOTHING
@@ -537,6 +713,17 @@ const make = Effect.gen(function* () {
       return { recorded: true, receipt };
     }
     const existingRow = yield* findReceiptByOperationId(receipt.operationId);
+    if (options?.execSecretMcpRequestDigest !== undefined) {
+      const verified = verifyExecSecretMcpReceiptRow(existingRow, {
+        threadId: receipt.threadId,
+        effectClass: receipt.effectClass,
+        expectedRequestDigest: options.execSecretMcpRequestDigest,
+      });
+      if (!verified.ok) {
+        return yield* verified.error;
+      }
+      return { recorded: false, receipt: verified.receipt };
+    }
     if (existingRow !== undefined && existingRow.thread_id !== receipt.threadId) {
       return yield* new AuthorityDeniedError({
         action: "recordReceipt",
@@ -1558,37 +1745,21 @@ const make = Effect.gen(function* () {
               toolOverrides = decodedOverrides.value;
             }
 
+            const requestDigest = computeExecSecretMcpRequestDigest({
+              operationId: input.operationId,
+              threadId: input.threadId,
+              projectId,
+              serverName: input.serverName,
+              toolName: input.toolName,
+              effectClass: input.effectClass,
+              secretRefs: input.secretRefs,
+            });
             const existingRow = yield* findReceiptByOperationId(input.operationId);
-            if (existingRow !== undefined) {
-              if (existingRow.thread_id !== input.threadId) {
-                return yield* new AuthorityDeniedError({
-                  action: "execSecretMcp",
-                  reason: "Operation receipt id is already bound to a different thread.",
-                  threadId: input.threadId,
-                });
-              }
-              const decoded = decodeReceiptRow(existingRow);
-              if (Option.isNone(decoded)) {
-                return yield* new AuthorityDeniedError({
-                  action: "execSecretMcp",
-                  reason: "Existing operation receipt could not be decoded.",
-                  threadId: input.threadId,
-                });
-              }
-              return {
-                leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
-                existingReceipt: decoded.value,
-                executor: executorOption.value,
-                guard: guardOption.value,
-                secretRequests: secretRequestsOption.value,
-                projectId,
-                toolOverrides,
-              };
-            }
 
             return {
               leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
-              existingReceipt: undefined,
+              existingRow,
+              requestDigest,
               executor: executorOption.value,
               guard: guardOption.value,
               secretRequests: secretRequestsOption.value,
@@ -1597,13 +1768,6 @@ const make = Effect.gen(function* () {
             };
           }),
         );
-
-        if (precheck.existingReceipt !== undefined) {
-          return {
-            operationId: input.operationId,
-            receipt: precheck.existingReceipt,
-          };
-        }
 
         if (precheck.executor.validateTarget !== undefined) {
           yield* precheck.executor
@@ -1662,6 +1826,21 @@ const make = Effect.gen(function* () {
             reason: safeReason,
             threadId: input.threadId,
           });
+        }
+
+        if (precheck.existingRow !== undefined) {
+          const verified = verifyExecSecretMcpReceiptRow(precheck.existingRow, {
+            threadId: input.threadId,
+            effectClass: input.effectClass,
+            expectedRequestDigest: precheck.requestDigest,
+          });
+          if (!verified.ok) {
+            return yield* verified.error;
+          }
+          return {
+            operationId: input.operationId,
+            receipt: verified.receipt,
+          };
         }
 
         const uniqueSecretRefs = Array.from(new Set(input.secretRefs));
@@ -1780,7 +1959,11 @@ const make = Effect.gen(function* () {
           committedAt: nowIso,
         };
 
-        const recorded = yield* withControlTransaction(insertOrLoadReceipt(candidateReceipt));
+        const recorded = yield* withControlTransaction(
+          insertOrLoadReceipt(candidateReceipt, {
+            execSecretMcpRequestDigest: precheck.requestDigest,
+          }),
+        );
         return {
           operationId: input.operationId,
           receipt: recorded.receipt,
