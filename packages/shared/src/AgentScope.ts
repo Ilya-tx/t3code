@@ -8,26 +8,35 @@ export interface AgentProcess {
   readonly registeredAt: number;
 }
 
+export interface AgentSandboxOptions {
+  readonly writableDirs: ReadonlyArray<string>;
+  readonly networkAccess?: boolean | undefined;
+  readonly bwrapPath?: string | undefined;
+}
+
+export interface AgentScopeWrapInput {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  readonly name: string;
+  readonly threadId?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  /** Terminals may survive restarts; agents must remain eligible for orphan cleanup. */
+  readonly survivesRestart?: boolean | undefined;
+  /**
+   * Keep a shared process running after a tool OOM when supported.
+   * Falls back to ordinary scope behavior on older systemd.
+   */
+  readonly shared?: boolean | undefined;
+  readonly sandbox?: AgentSandboxOptions | undefined;
+}
+
 export interface AgentScopeShape {
   /** On macOS the native monitor can only identify an agent tree by its live root PID. */
   readonly processes?: {
     readonly roots: ReadonlyMap<number, AgentProcess>;
     readonly register: (pid: number, agent: string, threadId?: string) => () => void;
   };
-  readonly wrap: (input: {
-    readonly command: string;
-    readonly args: ReadonlyArray<string>;
-    readonly name: string;
-    readonly threadId?: string | undefined;
-    readonly env?: NodeJS.ProcessEnv | undefined;
-    /** Terminals may survive restarts; agents must remain eligible for orphan cleanup. */
-    readonly survivesRestart?: boolean | undefined;
-    /**
-     * Keep a shared process running after a tool OOM when supported.
-     * Falls back to ordinary scope behavior on older systemd.
-     */
-    readonly shared?: boolean | undefined;
-  }) => Effect.Effect<AgentScopeCommand>;
+  readonly wrap: (input: AgentScopeWrapInput) => Effect.Effect<AgentScopeCommand>;
   readonly oomKilled: (threadId: string) => Effect.Effect<boolean>;
   /**
    * Reaps processes left after the owning agent exits, including setsid
@@ -152,16 +161,83 @@ export function agentScopeLauncherScript(launch: AgentScopeCommand): string {
   return `#!${interpreter}\nexec ${command} "$@"\n`;
 }
 
+function validateWritableDir(dir: string): void {
+  if (dir.length === 0) {
+    throw new Error("Sandbox writableDirs entries must not be empty.");
+  }
+  if (dir.includes("\0")) {
+    throw new Error(`Sandbox writableDirs entry "${dir}" must not contain NUL bytes.`);
+  }
+  if (dir.startsWith("-")) {
+    throw new Error(`Sandbox writableDirs entry "${dir}" must not start with "-".`);
+  }
+  if (!dir.startsWith("/")) {
+    throw new Error(`Sandbox writableDirs entry "${dir}" must be an absolute POSIX path.`);
+  }
+  const segments = dir.split("/");
+  if (segments.includes("..")) {
+    throw new Error(
+      `Sandbox writableDirs entry "${dir}" must not contain ".." path traversal segments.`,
+    );
+  }
+  if (segments.every((segment) => segment.length === 0 || segment === ".")) {
+    throw new Error(`Sandbox writableDirs entry "${dir}" must not resolve to "/".`);
+  }
+}
+
+function sandboxedCommand(
+  command: string,
+  args: ReadonlyArray<string>,
+  sandbox: AgentSandboxOptions | undefined,
+): { readonly command: string; readonly args: ReadonlyArray<string> } {
+  if (sandbox === undefined) {
+    return { command, args };
+  }
+  for (const dir of sandbox.writableDirs) {
+    validateWritableDir(dir);
+  }
+  const bwrap = sandbox.bwrapPath ?? "bwrap";
+  if (bwrap.length === 0 || bwrap.includes("\0") || bwrap.startsWith("-")) {
+    throw new Error(`Sandbox bwrapPath "${bwrap}" is invalid.`);
+  }
+  return {
+    command: bwrap,
+    args: [
+      "--ro-bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "--tmpfs",
+      "/tmp",
+      ...sandbox.writableDirs.flatMap((dir) => ["--bind", dir, dir]),
+      "--die-with-parent",
+      ...(sandbox.networkAccess === true ? [] : ["--unshare-net"]),
+      "--",
+      command,
+      ...args,
+    ],
+  };
+}
+
 /** Exec at every step preserves the agent PID, stdio, and signals; systemd-run places it and descendants in the scope. */
 export function agentScopeCommand(input: {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly scope?: AgentSystemdScope | undefined;
   readonly shell?: string | undefined;
+  readonly sandbox?: AgentSandboxOptions | undefined;
 }): AgentScopeCommand {
-  const { command, args, scope, shell = DEFAULT_SHELL } = input;
+  const { command, args, scope, shell = DEFAULT_SHELL, sandbox } = input;
+  const inner = sandboxedCommand(command, args, sandbox);
   if (scope === undefined) {
-    return { command: shell, args: ["-c", LAUNCH_SCRIPT, "t3-agent", command, ...args], shell };
+    return {
+      command: shell,
+      args: ["-c", LAUNCH_SCRIPT, "t3-agent", inner.command, ...inner.args],
+      shell,
+    };
   }
   return {
     command: shell,
@@ -180,8 +256,8 @@ export function agentScopeCommand(input: {
       `--unit=${scope.unit}`,
       ...scope.options,
       "--",
-      command,
-      ...args,
+      inner.command,
+      ...inner.args,
     ],
     shell,
   };

@@ -1,0 +1,443 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  AutomationEventId,
+  EnvironmentId,
+  type IngestAutomationEventInput,
+  PHASE2_JOB_MEMORY_MAX_BYTES,
+  ProviderInstanceId,
+  type ProviderInteractionMode,
+  type RuntimeMode,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
+import * as AutomationService from "../../../phase2/automation/service.ts";
+import { AutomationTestHooks } from "../../../phase2/automation/testHooks.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as McpToolAccess from "../../McpToolAccess.ts";
+import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import * as Phase2AutomationHandlers from "./handlers.ts";
+import { Phase2AutomationToolkit } from "./tools.ts";
+
+const BASE_TIME = DateTime.makeUnsafe("2026-06-01T12:00:00.000Z");
+const CALLER_THREAD_ID = ThreadId.make("thread:phase2-automation-mcp");
+
+const seedTask = Effect.fn("Phase2AutomationMcpTest.seedTask")(function* (
+  taskId: ScheduledTaskId,
+  enabled: boolean,
+  modes: {
+    readonly runtimeMode?: RuntimeMode;
+    readonly interactionMode?: ProviderInteractionMode;
+  } = {},
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const nowIso = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`
+    INSERT INTO scheduled_tasks ${sql.insert({
+      task_id: taskId,
+      title: `Task ${taskId}`,
+      prompt: "Run supervised automation",
+      enabled: enabled ? 1 : 0,
+      schedule_json: '{"type":"interval","everyMs":60000}',
+      project_id: "project:phase2-automation-mcp",
+      thread_id: null,
+      workspace_strategy_json: '{"type":"root"}',
+      model_selection_json: '{"instanceId":"replay","model":"replay"}',
+      runtime_mode: modes.runtimeMode ?? "auto",
+      interaction_mode: modes.interactionMode ?? "default",
+      created_by: "user",
+      creation_source: "web",
+      created_at: nowIso,
+      updated_at: nowIso,
+      next_run_at: null,
+      last_run_at: null,
+      last_run_status: "never",
+      last_run_error: null,
+      run_count: 0,
+    })}
+  `;
+});
+
+const makeToolkitHarness = (
+  options: {
+    readonly readOnlyClient?: boolean;
+    readonly callerModes?: {
+      readonly runtimeMode?: RuntimeMode;
+      readonly interactionMode?: ProviderInteractionMode;
+    };
+    readonly cappedClient?: McpInvocationContext.McpClientCaller;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const enqueued: Array<IngestAutomationEventInput> = [];
+    const hooks = AutomationTestHooks.of({
+      onEnqueueSupervisedTask: (input) =>
+        Effect.sync(() => {
+          enqueued.push(input);
+        }),
+    });
+
+    const contextLayer = Layer.succeed(McpInvocationContext.McpInvocationContext, {
+      environmentId: EnvironmentId.make("environment:phase2-automation"),
+      requestNamespace: "provider:phase2-automation",
+      thread: options.cappedClient
+        ? undefined
+        : {
+            threadId: CALLER_THREAD_ID,
+            providerSessionId: "provider:phase2-automation",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+      client: options.cappedClient
+        ? options.cappedClient
+        : options.readOnlyClient
+          ? {
+              sessionId: "client:readonly",
+              label: "Read-only client",
+              access: "read-only" as const,
+            }
+          : undefined,
+      capabilities: new Set(["orchestration" as const]),
+      issuedAt: 0,
+    });
+
+    const threadLayer = Layer.succeed(ThreadManagement.ThreadManagementService, {
+      getThreadShell: () => Effect.succeed(liveThreadShell(CALLER_THREAD_ID, options.callerModes)),
+    } as unknown as ThreadManagement.ThreadManagementService["Service"]);
+
+    const serviceLayer = AutomationService.layer.pipe(
+      Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      Layer.provideMerge(Layer.succeed(AutomationTestHooks, hooks)),
+    );
+
+    const toolkitLayer = McpToolAccess.HandlersLayer.layer(Phase2AutomationHandlers.layer).pipe(
+      Layer.provideMerge(Layer.mergeAll(contextLayer, threadLayer, serviceLayer)),
+    );
+
+    const callTrigger = (
+      params: (typeof Phase2AutomationToolkit.tools)["t3_automation_trigger"]["parametersSchema"]["Encoded"],
+    ) =>
+      Phase2AutomationToolkit.pipe(
+        Effect.flatMap((toolkit) => toolkit.handle("t3_automation_trigger", params)),
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((parts) => parts.at(-1)?.result),
+        Effect.provide(toolkitLayer),
+      );
+
+    const callMemory = (
+      params: (typeof Phase2AutomationToolkit.tools)["t3_automation_memory"]["parametersSchema"]["Encoded"],
+    ) =>
+      Phase2AutomationToolkit.pipe(
+        Effect.flatMap((toolkit) => toolkit.handle("t3_automation_memory", params)),
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((parts) => parts.at(-1)?.result),
+        Effect.provide(toolkitLayer),
+      );
+
+    return { enqueued, callTrigger, callMemory };
+  });
+
+describe("phase2Automation MCP toolkit", () => {
+  it.effect(
+    "t3_automation_trigger ingests, dedupes, coalesces, evaluates missed runs, and disables",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const disabledTaskId = ScheduledTaskId.make("task:mcp-disabled");
+        const armedTaskId = ScheduledTaskId.make("task:mcp-armed");
+        yield* seedTask(disabledTaskId, false);
+        yield* seedTask(armedTaskId, true);
+
+        const { enqueued, callTrigger } = yield* makeToolkitHarness();
+
+        const disabledOutcome = yield* callTrigger({
+          action: "ingest",
+          taskId: disabledTaskId,
+          eventId: AutomationEventId.make("evt:mcp-disabled-1"),
+          source: "git.push",
+        });
+        expect(disabledOutcome).toMatchObject({ code: "capability_denied" });
+        expect(enqueued).toHaveLength(0);
+
+        const first = yield* callTrigger({
+          action: "ingest",
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-1"),
+          source: "ci.status",
+          coalesceKey: "branch:main",
+        });
+        expect(first).toEqual({
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-1"),
+          outcome: "ENQUEUED_SUPERVISED_TASK",
+        });
+
+        const duplicate = yield* callTrigger({
+          action: "ingest",
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-1"),
+          source: "ci.status",
+          coalesceKey: "branch:main",
+        });
+        expect(duplicate).toEqual({
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-1"),
+          outcome: "DEDUPED",
+        });
+
+        const coalesced = yield* callTrigger({
+          action: "ingest",
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-2"),
+          source: "ci.status",
+          coalesceKey: "branch:main",
+        });
+        expect(coalesced).toEqual({
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-2"),
+          outcome: "COALESCED",
+        });
+        expect(enqueued).toHaveLength(1);
+
+        const missed = yield* callTrigger({
+          action: "evaluate_missed",
+          taskId: armedTaskId,
+          now: DateTime.formatIso(BASE_TIME),
+          scheduledSlots: ["2026-06-01T11:55:00.000Z", "2026-06-01T11:58:00.000Z"],
+          policy: {
+            graceMs: 600_000,
+            spreadMs: 10_000,
+            coalescePolicy: "latest",
+          },
+        });
+        expect(missed).toMatchObject({
+          taskId: armedTaskId,
+          coalescedCount: 2,
+          selectedSlot: "2026-06-01T11:58:00.000Z",
+        });
+
+        const disabled = yield* callTrigger({
+          action: "disable",
+          taskId: armedTaskId,
+          reason: "mcp operator pause",
+        });
+        expect(disabled).toEqual({
+          taskId: armedTaskId,
+          enabled: false,
+          cancelledPendingCount: 1,
+        });
+
+        const afterDisable = yield* callTrigger({
+          action: "ingest",
+          taskId: armedTaskId,
+          eventId: AutomationEventId.make("evt:mcp-3"),
+          source: "ci.status",
+        });
+        expect(afterDisable).toMatchObject({ code: "capability_denied" });
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("t3_automation_memory reads, persists, and rejects >32KB overflows atomically", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+      const taskId = ScheduledTaskId.make("task:mcp-memory");
+      yield* seedTask(taskId, true);
+
+      const { callMemory } = yield* makeToolkitHarness();
+
+      const empty = yield* callMemory({ taskId, action: "read" });
+      expect(empty).toMatchObject({
+        taskId,
+        contentMd: "",
+        byteLen: 0,
+        maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+      });
+
+      const saved = yield* callMemory({
+        taskId,
+        action: "write",
+        contentMd: "# Checkpoints\n- Green\n",
+      });
+      expect(saved).toMatchObject({
+        taskId,
+        contentMd: "# Checkpoints\n- Green\n",
+        byteLen: 22,
+      });
+
+      const overflow = yield* callMemory({
+        taskId,
+        action: "write",
+        contentMd: "x".repeat(PHASE2_JOB_MEMORY_MAX_BYTES + 1),
+      });
+      expect(overflow).toMatchObject({ code: "invalid_request" });
+
+      const preserved = yield* callMemory({ taskId });
+      expect(preserved).toMatchObject({
+        taskId,
+        contentMd: "# Checkpoints\n- Green\n",
+        byteLen: 22,
+      });
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("enforces read-only client access on mutating automation calls", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+      const taskId = ScheduledTaskId.make("task:mcp-readonly");
+      yield* seedTask(taskId, true);
+
+      const { callTrigger, callMemory } = yield* makeToolkitHarness({ readOnlyClient: true });
+
+      const readMem = yield* callMemory({ taskId, action: "read" });
+      expect(readMem).toMatchObject({ taskId, contentMd: "", byteLen: 0 });
+
+      const evalMissed = yield* callTrigger({
+        action: "evaluate_missed",
+        taskId,
+        scheduledSlots: ["2026-06-01T11:58:00.000Z"],
+        policy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+      });
+      expect(evalMissed).toMatchObject({
+        taskId,
+        coalescedCount: 1,
+        selectedSlot: "2026-06-01T11:58:00.000Z",
+      });
+
+      expect(
+        yield* callTrigger({
+          action: "ingest",
+          taskId,
+          eventId: AutomationEventId.make("evt:ro-1"),
+          source: "git.push",
+        }),
+      ).toMatchObject({ code: "capability_denied" });
+
+      expect(yield* callMemory({ taskId, action: "write", contentMd: "denied" })).toMatchObject({
+        code: "capability_denied",
+      });
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "blocks restricted/plan threads and capped MCP clients from mutating a full-access task",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const fullAccessTaskId = ScheduledTaskId.make("task:mcp-full-access");
+        yield* seedTask(fullAccessTaskId, true, {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+
+        const restrictedCallers = [
+          {
+            label: "plan interaction caller",
+            harnessOptions: {
+              callerModes: {
+                runtimeMode: "full-access" as const,
+                interactionMode: "plan" as const,
+              },
+            },
+            expectedCode: "interaction_mode_escalation_denied",
+          },
+          {
+            label: "approval-required runtime caller",
+            harnessOptions: {
+              callerModes: {
+                runtimeMode: "approval-required" as const,
+                interactionMode: "default" as const,
+              },
+            },
+            expectedCode: "runtime_mode_escalation_denied",
+          },
+          {
+            label: "auto runtime caller",
+            harnessOptions: {
+              callerModes: { runtimeMode: "auto" as const, interactionMode: "default" as const },
+            },
+            expectedCode: "runtime_mode_escalation_denied",
+          },
+          {
+            label: "capped MCP client",
+            harnessOptions: {
+              cappedClient: {
+                sessionId: "client:capped",
+                label: "Capped client",
+                access: "auto" as const,
+              },
+            },
+            expectedCode: "runtime_mode_escalation_denied",
+          },
+        ] as const;
+
+        for (const [index, caller] of restrictedCallers.entries()) {
+          const { enqueued, callTrigger, callMemory } = yield* makeToolkitHarness(
+            caller.harnessOptions,
+          );
+
+          expect(
+            yield* callTrigger({
+              action: "ingest",
+              taskId: fullAccessTaskId,
+              eventId: AutomationEventId.make(`evt:denied-${index}`),
+              source: "git.push",
+            }),
+          ).toMatchObject({ code: caller.expectedCode });
+
+          expect(
+            yield* callTrigger({
+              action: "disable",
+              taskId: fullAccessTaskId,
+              reason: `${caller.label} attempted disable`,
+            }),
+          ).toMatchObject({ code: caller.expectedCode });
+
+          expect(
+            yield* callMemory({
+              taskId: fullAccessTaskId,
+              action: "write",
+              contentMd: "poisoned instructions",
+            }),
+          ).toMatchObject({ code: caller.expectedCode });
+
+          expect(enqueued).toHaveLength(0);
+          // Reads remain allowed.
+          expect(yield* callMemory({ taskId: fullAccessTaskId, action: "read" })).toMatchObject({
+            taskId: fullAccessTaskId,
+            contentMd: "",
+            byteLen: 0,
+          });
+        }
+
+        const taskRows = yield* sql<{ readonly enabled: number }>`
+          SELECT enabled FROM scheduled_tasks WHERE task_id = ${fullAccessTaskId}
+        `;
+        expect(taskRows).toEqual([{ enabled: 1 }]);
+
+        // A full-access/default caller can still mutate the full-access task.
+        const fullAccess = yield* makeToolkitHarness({
+          callerModes: { runtimeMode: "full-access", interactionMode: "default" },
+        });
+        expect(
+          yield* fullAccess.callTrigger({
+            action: "ingest",
+            taskId: fullAccessTaskId,
+            eventId: AutomationEventId.make("evt:allowed-full"),
+            source: "git.push",
+          }),
+        ).toMatchObject({ outcome: "ENQUEUED_SUPERVISED_TASK" });
+        expect(fullAccess.enqueued).toHaveLength(1);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+});

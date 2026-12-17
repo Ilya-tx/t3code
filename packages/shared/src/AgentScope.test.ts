@@ -45,3 +45,42 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("agentScopeComm
     }
   });
 });
+
+describe("agentScopeCommand sandbox writableDirs validation", () => {
+  it("rejects empty, relative, flag-like, NUL, traversal, and root-resolving writableDirs", () => {
+    const invalidDirs = [
+      "",
+      "relative/dir",
+      "--bind",
+      "-r",
+      "/work\0/evil",
+      "/work/../etc",
+      "/..",
+      "/",
+      "///",
+      "/.",
+      "/./.",
+    ];
+
+    for (const dir of invalidDirs) {
+      expect(() =>
+        agentScopeCommand({
+          command: "/usr/bin/agent",
+          args: [],
+          sandbox: { writableDirs: [dir] },
+        }),
+      ).toThrow();
+    }
+  });
+
+  it("accepts valid absolute writableDirs", () => {
+    const launch = agentScopeCommand({
+      command: "/usr/bin/agent",
+      args: ["--flag"],
+      sandbox: { writableDirs: ["/work/wt", "/var/tmp/sub"] },
+    });
+    expect(launch.args).toContain("--bind");
+    expect(launch.args).toContain("/work/wt");
+    expect(launch.args).toContain("/var/tmp/sub");
+  });
+});

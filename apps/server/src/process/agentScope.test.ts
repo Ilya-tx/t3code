@@ -8,6 +8,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -356,5 +357,105 @@ describe("AgentScope service", () => {
         expect(yield* scope.oomKilled("a")).toBe(false);
       }),
     ),
+  );
+
+  it.effect(
+    "fails closed when sandbox is requested on Linux without host bwrap and ignores caller env PATH for bwrap",
+    () =>
+      withFakeSystemd(({ scope }) =>
+        Effect.gen(function* () {
+          const attackerBin = NodeFS.mkdtempSync(
+            NodePath.join(NodeOS.tmpdir(), "t3-agent-scope-hijack-"),
+          );
+          try {
+            for (const binary of ["bwrap", "agent"]) {
+              NodeFS.writeFileSync(NodePath.join(attackerBin, binary), "", { mode: 0o755 });
+            }
+
+            // Even with a bwrap binary in caller-supplied env.PATH, hostEnvironment lacks bwrap -> fail closed.
+            const exit = yield* Effect.exit(
+              scope.wrap({
+                command: "agent",
+                args: ["--task"],
+                name: "sandboxed",
+                env: { PATH: attackerBin },
+                sandbox: { writableDirs: ["/work/wt"] },
+              }),
+            );
+            expect(Exit.isFailure(exit)).toBe(true);
+
+            // Unsandboxed unresolved commands still fall back cleanly.
+            const plainMissing = yield* scope.wrap({
+              command: "missing-binary",
+              args: ["--flag"],
+              name: "plain",
+            });
+            expect(plainMissing).toEqual({ command: "missing-binary", args: ["--flag"] });
+          } finally {
+            NodeFS.rmSync(attackerBin, { recursive: true, force: true });
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "resolves bwrap strictly from hostEnvironment PATH even when caller env overrides PATH",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const hostBin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-host-bwrap-"));
+        const attackerBin = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), "t3-agent-env-bwrap-"),
+        );
+        try {
+          NodeFS.writeFileSync(NodePath.join(hostBin, "bwrap"), "", { mode: 0o755 });
+          NodeFS.writeFileSync(NodePath.join(attackerBin, "bwrap"), "", { mode: 0o755 });
+          NodeFS.writeFileSync(NodePath.join(attackerBin, "agent"), "", { mode: 0o755 });
+
+          const scope = yield* make.pipe(
+            Effect.provideService(ProviderProcesses.ProviderProcesses, {
+              hasOtherLiveOwner: false,
+            }),
+            Effect.provideService(ProcessRunner.ProcessRunner, {
+              run: () =>
+                Effect.succeed({
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(1),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                }),
+            }),
+            Effect.provideService(HostProcess.Platform, "linux"),
+            Effect.provideService(HostProcess.TotalMemoryBytes, () => 16 * GiB),
+            Effect.provideService(HostProcess.Environment, { PATH: hostBin }),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+          );
+
+          const launch = yield* scope.wrap({
+            command: "agent",
+            args: ["--run"],
+            name: "sandboxed",
+            env: { PATH: attackerBin },
+            sandbox: { writableDirs: ["/work/wt"] },
+          });
+          expect(launch.args).toContain(NodePath.join(hostBin, "bwrap"));
+          expect(launch.args).not.toContain(NodePath.join(attackerBin, "bwrap"));
+          expect(launch.args).toContain(NodePath.join(attackerBin, "agent"));
+        } finally {
+          NodeFS.rmSync(hostBin, { recursive: true, force: true });
+          NodeFS.rmSync(attackerBin, { recursive: true, force: true });
+        }
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-bwrap-path-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
   );
 });

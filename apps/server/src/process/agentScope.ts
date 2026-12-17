@@ -532,6 +532,8 @@ export const make = Effect.gen(function* () {
     if (scope !== undefined) yield* track(scope.systemctl, threadId, undefined);
   });
 
+  const hostBwrap = yield* Effect.cached(resolve("bwrap", hostEnvironment));
+
   return {
     wrap: Effect.fn("AgentScope.wrap")(function* ({
       command,
@@ -541,11 +543,45 @@ export const make = Effect.gen(function* () {
       env,
       survivesRestart,
       shared,
+      sandbox,
     }) {
+      let resolvedSandbox = sandbox;
+      if (sandbox !== undefined) {
+        const bwrap =
+          sandbox.bwrapPath === undefined
+            ? yield* hostBwrap
+            : yield* resolve(sandbox.bwrapPath, hostEnvironment);
+        if (bwrap === null) {
+          return yield* Effect.die(
+            new Error(
+              sandbox.bwrapPath === undefined
+                ? "Agent bwrap sandbox requested, but bwrap was not found on host PATH."
+                : `Agent bwrap sandbox requested, but bwrapPath "${sandbox.bwrapPath}" was not found.`,
+            ),
+          );
+        }
+        resolvedSandbox = { ...sandbox, bwrapPath: anchor(bwrap) };
+      }
       const resolved = yield* resolve(command, env ?? hostEnvironment);
-      if (resolved === null) return { command, args };
+      if (resolved === null) {
+        if (resolvedSandbox !== undefined) {
+          return yield* Effect.die(
+            new Error(
+              `Agent bwrap sandbox requested, but command "${command}" could not be resolved.`,
+            ),
+          );
+        }
+        return { command, args };
+      }
       const scope = yield* systemd;
-      if (scope === undefined) return agentScopeCommand({ command: resolved, args, shell });
+      if (scope === undefined) {
+        return agentScopeCommand({
+          command: resolved,
+          args,
+          shell,
+          sandbox: resolvedSandbox,
+        });
+      }
       yield* scope.applyMemoryLimits;
       const unit = unitName(name, "scope");
       // A continuing shared scope cannot attribute a tool's OOM to one thread.
@@ -570,7 +606,13 @@ export const make = Effect.gen(function* () {
         ],
       };
       return {
-        ...agentScopeCommand({ command: anchor(resolved), args, scope: systemdScope, shell }),
+        ...agentScopeCommand({
+          command: anchor(resolved),
+          args,
+          scope: systemdScope,
+          shell,
+          sandbox: resolvedSandbox,
+        }),
         unit,
       };
     }),
