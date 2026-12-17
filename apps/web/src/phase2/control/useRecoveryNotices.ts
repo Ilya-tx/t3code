@@ -188,14 +188,17 @@ export function useRecoveryNotices(
       },
     ];
   });
-  // Only a confirmed rotation of this very run names an account.
+  // Only a confirmed rotation of this very run names an account. Hosts that omit
+  // rotatedFromRunId predate it and report the limited run as activeRunId.
   const status = loaded.status;
+  const limitedRunId =
+    status?.rotatedFromRunId === undefined ? status?.activeRunId : status.rotatedFromRunId;
   const label =
     status !== null &&
     status.state === "ROTATED" &&
     status.threadId === threadId &&
     status.providerDriver === providerDriver &&
-    status.activeRunId === runId &&
+    limitedRunId === runId &&
     (resumeEpoch === null || status.accountEpoch === resumeEpoch)
       ? accountLabel(scope?.providerInstances ?? [], status)
       : undefined;
