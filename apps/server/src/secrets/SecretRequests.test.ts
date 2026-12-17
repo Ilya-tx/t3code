@@ -911,6 +911,8 @@ it.effect("consumeMany restores earlier removed refs when cancelled mid-removal"
     const blockSecondRemove = yield* Deferred.make<void>();
     let blockStoreName: string | undefined = undefined;
     let blockedOnce = false;
+    let secondRemoveSettled = false;
+    const events: Array<string> = [];
 
     yield* withService(
       ({ service, storedNames }) =>
@@ -934,9 +936,22 @@ it.effect("consumeMany restores earlier removed refs when cancelled mid-removal"
           yield* Deferred.await(reachedSecondRemove);
           assert.notInclude(yield* storedNames, storeNameFor(ref1));
 
-          yield* Fiber.interrupt(fiber);
+          const cancelling = yield* Effect.forkChild(Fiber.interrupt(fiber), {
+            startImmediately: true,
+          });
+          yield* Effect.yieldNow;
+          assert.isUndefined(fiber.pollUnsafe());
+          assert.deepEqual(events, []);
+
+          yield* Deferred.succeed(blockSecondRemove, undefined);
+          yield* Fiber.join(cancelling);
           const exit = yield* Fiber.await(fiber);
           assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+          assert.deepEqual(events, [
+            "remove-settled",
+            `restore:${storeNameFor(ref2)}`,
+            `restore:${storeNameFor(ref1)}`,
+          ]);
           assert.include(yield* storedNames, storeNameFor(ref1));
           assert.include(yield* storedNames, storeNameFor(ref2));
 
@@ -944,11 +959,30 @@ it.effect("consumeMany restores earlier removed refs when cancelled mid-removal"
           assert.equal(recovered.get(ref1), "ghp_cancel_first");
           assert.equal(recovered.get(ref2), "ghp_cancel_second");
           assert.deepEqual(yield* storedNames, []);
-        }),
+
+          for (const ref of [ref1, ref2]) {
+            const reused = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
+            assert.equal(reused.reason, "ref_unavailable");
+          }
+        }).pipe(Effect.ensuring(Deferred.succeed(blockSecondRemove, undefined))),
       {
         extraTurnItemIds: [turnItemId2],
         decorateSecretStore: (real) => ({
           ...real,
+          get: (name) =>
+            Effect.suspend(() => {
+              if (blockedOnce && !secondRemoveSettled) {
+                events.push(`get-before-settle:${name}`);
+              }
+              return real.get(name);
+            }),
+          create: (name, value) =>
+            Effect.suspend(() => {
+              if (blockedOnce) {
+                events.push(`restore:${name}`);
+              }
+              return real.create(name, value);
+            }),
           remove: (name) =>
             blockStoreName === name && !blockedOnce
               ? Effect.suspend(() => {
@@ -956,6 +990,12 @@ it.effect("consumeMany restores earlier removed refs when cancelled mid-removal"
                   return Deferred.succeed(reachedSecondRemove, undefined).pipe(
                     Effect.andThen(Deferred.await(blockSecondRemove)),
                     Effect.andThen(real.remove(name)),
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        secondRemoveSettled = true;
+                        events.push("remove-settled");
+                      }),
+                    ),
                   );
                 })
               : real.remove(name),
@@ -963,6 +1003,65 @@ it.effect("consumeMany restores earlier removed refs when cancelled mid-removal"
       },
     );
   }),
+);
+
+it.effect(
+  "consumeMany rollback restores a failing entry that unlinked before reporting an error",
+  () =>
+    Effect.gen(function* () {
+      let failStoreName: string | undefined = undefined;
+      let failedOnce = false;
+
+      yield* withService(
+        ({ service, storedNames }) =>
+          Effect.gen(function* () {
+            const consumeMany = requireConsumeMany(service);
+            const ref1 = yield* saveSecretRef(service, {
+              threadId,
+              turnItemId,
+              secret: "ghp_unlinked_first",
+            });
+            const ref2 = yield* saveSecretRef(service, {
+              threadId,
+              turnItemId: turnItemId2,
+              secret: "ghp_unlinked_second",
+            });
+            failStoreName = storeNameFor(ref2);
+
+            const failed = yield* consumeMany({ refs: [ref1, ref2], projectId }).pipe(Effect.flip);
+            assert.equal(failed.reason, "consume_failed");
+            assert.include(yield* storedNames, storeNameFor(ref1));
+            assert.include(yield* storedNames, storeNameFor(ref2));
+
+            const recovered = yield* consumeMany({ refs: [ref1, ref2], projectId });
+            assert.equal(recovered.get(ref1), "ghp_unlinked_first");
+            assert.equal(recovered.get(ref2), "ghp_unlinked_second");
+            assert.deepEqual(yield* storedNames, []);
+
+            for (const ref of [ref1, ref2]) {
+              const reused = yield* service.consume({ ref, projectId }).pipe(Effect.flip);
+              assert.equal(reused.reason, "ref_unavailable");
+            }
+          }),
+        {
+          extraTurnItemIds: [turnItemId2],
+          decorateSecretStore: (real) => ({
+            ...real,
+            remove: (name) =>
+              failStoreName === name && !failedOnce
+                ? Effect.gen(function* () {
+                    failedOnce = true;
+                    yield* real.remove(name);
+                    return yield* new ServerSecretStore.SecretStoreRemoveError({
+                      resource: `secret ${name}`,
+                      cause: new Error("EIO after unlinking second secret"),
+                    });
+                  })
+                : real.remove(name),
+          }),
+        },
+      );
+    }),
 );
 
 // Boundary: rollback guards against expiry and superseding, and `consumeLock` serializes
