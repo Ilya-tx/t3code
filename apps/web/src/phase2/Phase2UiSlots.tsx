@@ -3,9 +3,21 @@ import { createPhase2ControlCommands } from "@t3tools/client-runtime/phase2/cont
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
 import { createPhase2SearchCommands } from "@t3tools/client-runtime/phase2/search";
 import type { EnvironmentId, RunId } from "@t3tools/contracts";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
+import { PaletteSearchSlot } from "./search/PaletteSearchSlot";
+
+// The palette loads at startup; these slots load with the settings and chat chunks they sit in.
+const AccountPoolSlot = lazy(() =>
+  import("./failover/AccountPoolSlot").then((module) => ({ default: module.AccountPoolSlot })),
+);
+const FailoverReconcileBannerSlot = lazy(() =>
+  import("./control/FailoverReconcileBannerSlot").then((module) => ({
+    default: module.FailoverReconcileBannerSlot,
+  })),
+);
 
 const phase2Commands = {
   control: createPhase2ControlCommands(connectionAtomRuntime),
@@ -56,8 +68,21 @@ interface Phase2SlotRenderers {
   ) => ReactNode;
 }
 
-// Wave 1 pods plug inline renderers into these slots without adding top-level tabs or touching hubs.
-const phase2SlotRenderers: Phase2SlotRenderers = {};
+// Pods plug inline renderers into these slots without adding top-level tabs or touching hubs.
+const phase2SlotRenderers: Phase2SlotRenderers = {
+  commandPalette: ({ query }) => <PaletteSearchSlot query={query} />,
+  providerSettings: ({ environmentId, readOnly }) => (
+    <Suspense fallback={null}>
+      <AccountPoolSlot environmentId={environmentId} readOnly={readOnly} />
+    </Suspense>
+  ),
+  scheduledTasks: ({ environmentIds }) => <TriggerBadgeSlot environmentIds={environmentIds} />,
+  usageLimitBanner: ({ runId }) => (
+    <Suspense fallback={null}>
+      <FailoverReconcileBannerSlot runId={runId} />
+    </Suspense>
+  ),
+};
 
 export function Phase2CommandPaletteSlot(props: Phase2CommandPaletteSlotProps): ReactNode {
   return (
