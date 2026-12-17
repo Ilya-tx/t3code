@@ -628,6 +628,7 @@ const make = Effect.gen(function* () {
 
   const decideState = Effect.fnUntraced(
     function* (
+      loaded: Exclude<Loaded, { readonly _tag: "None" }>,
       threadId: ThreadId,
       call: GuardCall,
       options: {
@@ -636,27 +637,20 @@ const make = Effect.gen(function* () {
         readonly useMcpCredit?: boolean;
       } = {},
     ) {
-      const loaded = yield* load;
-      if (loaded._tag === "None") {
-        return {
-          decision: { verdict: "allow" } satisfies GuardDecision,
-          guarded: false,
-          seat: undefined as string | undefined,
-          hasCommandCap: false,
-          activeTurn: options.activeTurn,
-        };
-      }
       if (loaded._tag === "Broken") {
+        const activeTurn =
+          options.activeTurn ??
+          resolveHookTurn(threadId, options.hookTurn ?? null, yield* liveRunOf(threadId));
+        syncThreadTurn(threadId, activeTurn);
         return {
           decision: {
             verdict: "ask",
             ruleId: "guard-file",
             reason: `guard file is broken: ${loaded.error}`,
           } satisfies GuardDecision,
-          guarded: true,
           seat: undefined as string | undefined,
           hasCommandCap: false,
-          activeTurn: options.activeTurn,
+          activeTurn,
         };
       }
       const seat = yield* seatOf(loaded.guard, threadId);
@@ -668,7 +662,7 @@ const make = Effect.gen(function* () {
         syncThreadTurn(threadId, activeTurn);
       } else if (
         options.hookTurn !== undefined &&
-        (call.kind === "command" ||
+        ((hasCommandCap && call.kind === "command") ||
           turns.has(threadId) ||
           askedTurns.has(threadId) ||
           hasApprovalForThread(threadId))
@@ -700,7 +694,7 @@ const make = Effect.gen(function* () {
         activeTurn = resolveHookTurn(threadId, options.hookTurn, liveRun);
         syncThreadTurn(threadId, activeTurn);
       }
-      return { decision, guarded: true, seat, hasCommandCap, activeTurn };
+      return { decision, seat, hasCommandCap, activeTurn };
     },
     Effect.catchCause((cause) =>
       Effect.logError("The guard could not decide a tool call, so it asks.", { cause }).pipe(
@@ -710,7 +704,6 @@ const make = Effect.gen(function* () {
             ruleId: "guard-error",
             reason: "The guard could not decide this call.",
           } satisfies GuardDecision,
-          guarded: true,
           seat: undefined as string | undefined,
           hasCommandCap: false,
           activeTurn: undefined as string | undefined,
@@ -720,16 +713,19 @@ const make = Effect.gen(function* () {
   );
 
   const check: Guard["Service"]["check"] = Effect.fnUntraced(function* (input) {
+    const loaded = yield* load;
+    if (loaded._tag === "None") return { verdict: "allow" };
     const call = yield* normalizeCall(input.threadId, input.call);
-    const { decision, guarded, seat, hasCommandCap, activeTurn } = yield* decideState(
+    const { decision, seat, hasCommandCap, activeTurn } = yield* decideState(
+      loaded,
       input.threadId,
       call,
       { hookTurn: input.turn },
     );
-    if (guarded && decision.verdict === "ask" && activeTurn !== undefined) {
+    if (decision.verdict === "ask" && activeTurn !== undefined) {
       recordAskedTurn(input.threadId, decision, activeTurn);
     }
-    if (guarded && decision.verdict === "allow" && activeTurn !== undefined) {
+    if (decision.verdict === "allow" && activeTurn !== undefined) {
       const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
       if (!counted.counted) {
         const refused = budgetCapacityRefusal(seat);
@@ -789,38 +785,35 @@ const make = Effect.gen(function* () {
     }
     const {
       decision: now,
-      guarded,
       seat,
       hasCommandCap,
-    } = yield* decideState(threadId, call, { activeTurn });
+    } = yield* decideState(loaded, threadId, call, { activeTurn });
     if (now.verdict === "deny") {
       yield* logCall(threadId, provider, call, now, "deny");
       return now;
     }
-    if (guarded) {
-      const counted = yield* tryCountCommand(threadId, call, activeTurn, hasCommandCap);
-      if (!counted.counted) {
-        const refused = budgetCapacityRefusal(seat);
-        yield* logCall(threadId, provider, call, refused, "deny");
-        return refused;
+    const counted = yield* tryCountCommand(threadId, call, activeTurn, hasCommandCap);
+    if (!counted.counted) {
+      const refused = budgetCapacityRefusal(seat);
+      yield* logCall(threadId, provider, call, refused, "deny");
+      return refused;
+    }
+    if (counted.added > 0) yield* recordMcpCounted(threadId, call, counted.added);
+    if (call.mcpTool !== undefined) {
+      const key = approvalKey(threadId, call, decision);
+      const time = yield* Clock.currentTimeMillis;
+      for (const [other, entries] of approvals) {
+        const active = entries.filter(({ end }) => end > time);
+        if (active.length === 0) approvals.delete(other);
+        else if (active.length !== entries.length) approvals.set(other, active);
       }
-      if (counted.added > 0) yield* recordMcpCounted(threadId, call, counted.added);
-      if (call.mcpTool !== undefined) {
-        const key = approvalKey(threadId, call, decision);
-        const time = yield* Clock.currentTimeMillis;
-        for (const [other, entries] of approvals) {
-          const active = entries.filter(({ end }) => end > time);
-          if (active.length === 0) approvals.delete(other);
-          else if (active.length !== entries.length) approvals.set(other, active);
-        }
-        const existing = approvals.get(key) ?? [];
-        approvals.delete(key);
-        approvals.set(key, [
-          ...existing.slice(-(MAX_ENTRIES_PER_KEY - 1)),
-          { end: time + APPROVAL_LIFETIME_MS, turn: activeTurn },
-        ]);
-        trimMap(approvals, MAX_APPROVAL_KEYS);
-      }
+      const existing = approvals.get(key) ?? [];
+      approvals.delete(key);
+      approvals.set(key, [
+        ...existing.slice(-(MAX_ENTRIES_PER_KEY - 1)),
+        { end: time + APPROVAL_LIFETIME_MS, turn: activeTurn },
+      ]);
+      trimMap(approvals, MAX_APPROVAL_KEYS);
     }
     return { verdict: "allow" };
   });
@@ -843,6 +836,10 @@ const make = Effect.gen(function* () {
     });
 
   const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
+    const loaded = yield* load;
+    if (loaded._tag === "None") {
+      return { verdict: "allow" };
+    }
     const target = resolveMcpTarget(input);
     let call: GuardCall;
     if (isT3WatchdogRun(target)) {
@@ -878,10 +875,6 @@ const make = Effect.gen(function* () {
         raw: target.mcpArguments,
       };
     }
-    const loaded = yield* load;
-    if (loaded._tag === "None") {
-      return { verdict: "allow" };
-    }
     const liveRunResult = yield* liveRunOf(input.threadId).pipe(
       Effect.map((liveRun) => ({ _tag: "Ok" as const, liveRun })),
       Effect.catchCause((cause) =>
@@ -900,24 +893,16 @@ const make = Effect.gen(function* () {
       return refused;
     }
     const activeTurn = resolveServiceTurn(input.threadId, liveRunResult.liveRun);
-    const { decision, guarded, seat, hasCommandCap } = yield* decideState(input.threadId, call, {
+    const { decision, seat, hasCommandCap } = yield* decideState(loaded, input.threadId, call, {
       activeTurn,
       useMcpCredit: true,
     });
-    if (decision.verdict === "allow") {
-      if (guarded && !(yield* takeMcpCounted(input.threadId, call))) {
-        const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
-        if (!counted.counted) {
-          const refused = budgetCapacityRefusal(seat);
-          yield* logCall(input.threadId, "mcp", call, refused, "deny");
-          return refused;
-        }
-      }
-      return decision;
-    }
-    const key = approvalKey(input.threadId, call, decision);
-    if (decision.verdict === "ask" && (yield* takeApproval(key, activeTurn))) {
-      if (guarded && !(yield* takeMcpCounted(input.threadId, call))) {
+    const approved =
+      decision.verdict === "ask" &&
+      (yield* takeApproval(approvalKey(input.threadId, call, decision), activeTurn));
+    const countedByHook = yield* takeMcpCounted(input.threadId, call);
+    if (decision.verdict === "allow" || approved) {
+      if (!countedByHook) {
         const counted = yield* tryCountCommand(input.threadId, call, activeTurn, hasCommandCap);
         if (!counted.counted) {
           const refused = budgetCapacityRefusal(seat);
@@ -926,9 +911,6 @@ const make = Effect.gen(function* () {
         }
       }
       return { verdict: "allow" };
-    }
-    if (guarded) {
-      yield* takeMcpCounted(input.threadId, call);
     }
     const refused = {
       ...decision,

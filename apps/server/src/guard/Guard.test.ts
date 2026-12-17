@@ -24,6 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Path from "effect/Path";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -381,6 +382,49 @@ describe("Guard", () => {
       assert.equal(yield* service.instructions(threadId), "");
       assert.isFalse(yield* fileSystem.exists(yield* inState("guard.log.jsonl")));
     }).pipe(Effect.provide(layerGuard(["front-door:x"]))),
+  );
+
+  it.effect("skips folder and run lookups on disabled background commands", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      using folder = vi.spyOn(store, "findThread");
+      using runs = vi.spyOn(store, "getThreadRecords");
+      const args = { command: "git status" };
+      yield* ask({
+        kind: "mcp",
+        tool: "watchdog_run",
+        mcpTool: "watchdog_run",
+        mcpServer: "t3-code",
+        mcpArguments: args,
+        raw: args,
+      });
+      yield* service.checkMcp({ threadId, server: "t3-code", tool: "watchdog_run", args });
+      assert.lengthOf(folder.mock.calls, 0);
+      assert.lengthOf(runs.mock.calls, 0);
+      yield* save(denyAll);
+      assert.equal((yield* ask(command("ls"))).verdict, "deny");
+      assert.lengthOf(runs.mock.calls, 0);
+    }).pipe(Effect.provide(layerGuard())),
+  );
+
+  it.effect("keeps a broken-file approval tied to the turn that asked", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      yield* save("{");
+      const call = read("/repo/file");
+      const decision = yield* ask(call, "first");
+      assert.equal(decision.verdict, "ask");
+      yield* ask(call, "next");
+      const stale = yield* service.answered({
+        threadId,
+        provider: "test",
+        call,
+        decision,
+        approved: true,
+      });
+      assert.equal(stale.verdict, "deny");
+    }).pipe(Effect.provide(layerGuard())),
   );
 
   it.effect("picks up a saved, edited and removed file without a restart", () =>
