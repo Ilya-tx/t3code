@@ -4767,6 +4767,17 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.include(workingTree, " # test\n \n-committed change\n+dirty change\n");
         assert.include(workingTree, "+++ b/untracked.txt");
         assert.include(branchRange, "diff --git a/README.md b/README.md");
+
+        const commitContext = yield* driver.prepareCommitContext(cwd);
+        const rangeContext = yield* driver.readRangeContext(cwd, initialBranch);
+        assert.include(commitContext?.stagedPatch, "diff --git a/README.md b/README.md");
+        assert.include(commitContext?.stagedPatch, "+++ b/untracked.txt");
+        assert.include(rangeContext.diffPatch, "diff --git a/README.md b/README.md");
+
+        yield* git(cwd, ["config", "diff.noprefix", "false"]);
+        const mnemonicCommitContext = yield* driver.prepareCommitContext(cwd);
+        assert.include(mnemonicCommitContext?.stagedPatch, "diff --git a/README.md b/README.md");
+        assert.include(mnemonicCommitContext?.stagedPatch, "+++ b/untracked.txt");
       }),
     );
 
