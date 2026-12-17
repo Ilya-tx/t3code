@@ -16,7 +16,9 @@ import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thre
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
+  isFinishedAgentStatus,
   isParentThreadRelationship,
+  isSettledChild,
   threadRelationshipRowStatus,
   orderWebThreadLineageRows,
   resolveMergeBackTargetThreadId,
@@ -46,17 +48,21 @@ import { groupBy } from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
+  ArchiveRestoreIcon,
   ArrowRightIcon,
   BotIcon,
   ChevronDownIcon,
   CornerLeftUpIcon,
   GitForkIcon,
+  HistoryIcon,
   MessagesSquareIcon,
   MoreHorizontalIcon,
   PanelRightIcon,
   PlusIcon,
+  RotateCcwIcon,
   SquareIcon,
   UnplugIcon,
+  type LucideIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
@@ -85,6 +91,10 @@ import {
 import { threadEnvironment } from "../../state/threads";
 import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestration";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  threadTriagePermitted,
+  useOrchestrationCommand,
+} from "../../state/use-orchestration-command";
 import { useEnvironmentQuery } from "../../state/query";
 import { AgentElapsed } from "./AgentElapsed";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
@@ -179,11 +189,9 @@ type LineageRow = ThreadRelationshipWalkRow | { readonly remote: RemoteSubagent 
 const lineageRowStatus = (row: LineageRow) =>
   "remote" in row ? row.remote.status : row.edge.status;
 
-const isFinishedAgentStatus = (status: string | null | undefined) =>
-  ["completed", "failed", "error", "cancelled", "interrupted", "idle"].includes(status ?? "");
-
 function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly label: string | null;
+  readonly icon?: LucideIcon | undefined;
   readonly rows: ReadonlyArray<Row>;
   readonly expanded: boolean;
   readonly onExpandedChange?: ((expanded: boolean) => void) | undefined;
@@ -198,6 +206,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
     return status === "failed" || status === "error";
   }).length;
   if (props.rows.length === 0) return null;
+  const Icon = props.icon ?? BotIcon;
   return (
     <div>
       {props.label ? (
@@ -209,7 +218,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
             else setUncontrolledExpanded(next);
           }}
         >
-          <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+          <Icon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
           <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
             {props.label}
           </span>
@@ -220,11 +229,9 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
               </T>
             </SectionHeaderStatus>
           ) : null}
-          {expanded ? null : (
-            <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
-              {props.rows.length}
-            </span>
-          )}
+          <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">
+            {props.rows.length}
+          </span>
           <ChevronDownIcon
             aria-hidden
             className={cn(
@@ -543,6 +550,14 @@ export function ThreadRelationshipsPanel(props: {
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
+  const [expandedPreviousKey, setExpandedPreviousKey] = useState<string | null>(null);
+  const [expandedSettledSideChatsKey, setExpandedSettledSideChatsKey] = useState<string | null>(
+    null,
+  );
+  const threadScopeKey = scopedThreadKey(ref);
+  const previousExpanded = expandedPreviousKey === threadScopeKey;
+  const settledSideChatsExpanded = expandedSettledSideChatsKey === threadScopeKey;
+  // Live shells drop archived threads, so this read is what decides whether a fold exists.
   const archived = useArchivedThreadSnapshots([props.environmentId]);
   const archivedShells = archived.snapshots.find(
     (entry) => entry.environmentId === props.environmentId,
@@ -601,9 +616,15 @@ export function ThreadRelationshipsPanel(props: {
   const mergeErrorToastId = useRef<string | null>(null);
   const detachErrorToastId = useRef<string | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
-  const [expandedPreviousKey, setExpandedPreviousKey] = useState<string | null>(null);
-  const threadScopeKey = scopedThreadKey(ref);
-  const previousExpanded = expandedPreviousKey === threadScopeKey;
+  const unsettleCommand = useOrchestrationCommand(
+    threadEnvironment.unsettle,
+    { reportFailure: false },
+    threadTriagePermitted,
+  );
+  const unarchiveCommand = useOrchestrationCommand(threadEnvironment.unarchive, {
+    reportFailure: false,
+  });
+  const [restoringId, setRestoringId] = useState<ThreadId | null>(null);
   // Derive graphs after hooks to preserve their compiler cache.
   const providers = providersByEnvironment.get(props.environmentId);
   const derivedProviderEntries = deriveProviderInstanceEntries(providers ?? []);
@@ -713,12 +734,16 @@ export function ThreadRelationshipsPanel(props: {
     active = [],
     previous = [],
     sideChats = [],
+    settledSideChats = [],
   } = groupBy(visibleRelationships, ({ threadId, edge }) => {
+    const thread = graph.nodes.get(threadId)?.thread ?? null;
+    const settled = isSettledChild({ edge, thread, currentThreadId: props.threadId });
     const isParent = isParentThreadRelationship(edge, props.threadId);
-    if (!isParent && graph.nodes.get(threadId)?.thread?.lineage.sideChat === true)
-      return "sideChats";
-    if (edge.kind !== "subagent" || isParent) return "related";
-    return isFinishedAgentStatus(edge.status) ? "previous" : "active";
+    if (!isParent && thread?.lineage.sideChat === true) {
+      return settled ? "settledSideChats" : "sideChats";
+    }
+    if (settled) return "previous";
+    return edge.kind !== "subagent" || isParent ? "related" : "active";
   });
   const liveShellIds = new Set(relationshipShells.map((thread) => thread.id));
   const hasOmittedAppOwnedChild = (rows: ReadonlyArray<ThreadRelationshipWalkRow>) =>
@@ -755,20 +780,32 @@ export function ThreadRelationshipsPanel(props: {
       })),
     ({ remote }) => (isFinishedAgentStatus(remote.status) ? "remotePrevious" : "remoteActive"),
   );
+  const previousAgents = previous.filter(({ edge }) => edge.kind === "subagent");
   const groups: ReadonlyArray<{
     id: string;
     label: string | null;
+    icon?: LucideIcon;
     rows: ReadonlyArray<LineageRow>;
     expanded: boolean;
   }> = [
     { id: "related", label: null, rows: related, expanded: true },
     { id: "active", label: null, rows: [...active, ...remoteActive], expanded: true },
-    {
-      id: "previous",
-      label: gt`Previous agents`,
-      rows: [...previous, ...remotePrevious],
-      expanded: previousExpanded,
-    },
+    previousAgents.length === previous.length
+      ? {
+          id: "previous",
+          label: gt`Previous agents`,
+          rows: [...previous, ...remotePrevious],
+          expanded: previousExpanded,
+        }
+      : {
+          id: "previous",
+          label: gt({
+            context: "thread details: fold of finished, settled and archived children",
+          })`Earlier`,
+          icon: HistoryIcon,
+          rows: [...previous, ...remotePrevious],
+          expanded: previousExpanded,
+        },
   ];
   const runningCount =
     (projection?.subagents.filter(
@@ -792,8 +829,10 @@ export function ThreadRelationshipsPanel(props: {
       hasProjectionSubagents ||
       delegatedFrom !== undefined ||
       // Disconnect lives in this heading, so a thread with only side chats still shows it.
-      (canDetach && sideChats.length > 0));
-  const sideChatsVisible = props.showSideChats && sideChats.length > 0;
+      (canDetach && (sideChats.length > 0 || settledSideChats.length > 0)));
+  // Only settled side chats still keep the heading and their fold: hiding it would be a dead end.
+  const sideChatsVisible =
+    props.showSideChats && (sideChats.length > 0 || settledSideChats.length > 0);
   const runningSideChats = sideChats.filter(({ edge }) => edge.status === "running").length;
 
   if (!lineageVisible && !sideChatsVisible) {
@@ -903,6 +942,25 @@ export function ThreadRelationshipsPanel(props: {
     }
   };
 
+  const restoreChild = async (threadId: ThreadId, action: "unarchive" | "unsettle") => {
+    if (restoringId !== null) return;
+    setRestoringId(threadId);
+    const target = { environmentId: props.environmentId, input: { threadId } };
+    const result =
+      action === "unarchive"
+        ? await unarchiveCommand(target)
+        : // "user" keeps it active until real activity, as the thread menu does.
+          await unsettleCommand({ ...target, input: { threadId, reason: "user" } });
+    setRestoringId(null);
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title:
+          action === "unarchive" ? gt`Could not unarchive thread` : gt`Could not un-settle thread`,
+      });
+    }
+  };
+
   const parentTitle =
     mergeTargetThreadId === null
       ? null
@@ -979,6 +1037,14 @@ export function ThreadRelationshipsPanel(props: {
       : "";
     const project = projects.find((project) => project.id === childThread?.projectId);
     const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
+    const restore =
+      isParent || !node?.thread
+        ? null
+        : node.thread.archivedAt !== null
+          ? ("unarchive" as const)
+          : node.thread.settledOverride === "settled"
+            ? ("unsettle" as const)
+            : null;
     const hint = relationshipHint(edge, props.threadId, isSideChat, m);
     const openProps =
       isSideChat || (isSubagent && !isParent)
@@ -1143,6 +1209,49 @@ export function ThreadRelationshipsPanel(props: {
               {threadRelationshipStatusLabel(rowStatus, m)}
             </span>
           </div>
+        ) : restore !== null ? (
+          <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+            <Tooltip>
+              <TooltipTrigger
+                delay={200}
+                render={
+                  <ThreadDetailsControl size="sm" variant="ghost" part="primary" {...openProps} />
+                }
+              >
+                {relationshipContent}
+              </TooltipTrigger>
+              <RelationshipPopup side="left">{relationshipTooltip}</RelationshipPopup>
+            </Tooltip>
+            <span aria-hidden="true" className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} />
+            <SharedTooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="sm"
+                  variant="ghost"
+                  part="secondary"
+                  aria-label={
+                    restore === "unarchive"
+                      ? gt`Unarchive ${{ threadTitle }}`
+                      : gt`Un-settle ${{ threadTitle }}`
+                  }
+                  aria-disabled={restoringId !== null || undefined}
+                  onClick={() => void restoreChild(threadId, restore)}
+                >
+                  {restoringId === threadId ? (
+                    <Spinner size="xs" />
+                  ) : restore === "unarchive" ? (
+                    <ArchiveRestoreIcon aria-hidden className="size-3" />
+                  ) : (
+                    <RotateCcwIcon aria-hidden className="size-3" />
+                  )}
+                </ThreadDetailsControl>
+              }
+              label={
+                restore === "unarchive" ? gt`Unarchive this thread` : gt`Un-settle this thread`
+              }
+              side="left"
+            />
+          </div>
         ) : (
           relationshipLink
         )}
@@ -1181,7 +1290,7 @@ export function ThreadRelationshipsPanel(props: {
 
   const hasSubagents =
     active.length > 0 ||
-    previous.length > 0 ||
+    previousAgents.length > 0 ||
     remoteActive.length > 0 ||
     remotePrevious.length > 0 ||
     hasProjectionSubagents;
@@ -1204,6 +1313,7 @@ export function ThreadRelationshipsPanel(props: {
             canDetach ||
             related.length > 0 ||
             active.length > 0 ||
+            previous.length > previousAgents.length ||
             remoteActive.length > 0 ||
             delegatedFrom !== undefined
           }
@@ -1307,10 +1417,22 @@ export function ThreadRelationshipsPanel(props: {
           data-thread-side-chats-panel
         >
           <ThreadLineageGroup
-            key={`${scopedThreadKey(ref)}:side-chats`}
+            key={`${threadScopeKey}:side-chats`}
             label={null}
             rows={sideChats}
             expanded
+          >
+            {(visibleRows) => visibleRows.map(renderRelationshipRow)}
+          </ThreadLineageGroup>
+          <ThreadLineageGroup
+            key={`${threadScopeKey}:settled-side-chats`}
+            label={gt`Settled side chats`}
+            icon={MessagesSquareIcon}
+            rows={settledSideChats}
+            expanded={settledSideChatsExpanded}
+            onExpandedChange={(expanded) =>
+              setExpandedSettledSideChatsKey(expanded ? threadScopeKey : null)
+            }
           >
             {(visibleRows) => visibleRows.map(renderRelationshipRow)}
           </ThreadLineageGroup>

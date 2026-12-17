@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
+  isSettledChild,
   resolveMergeBackTargetThreadId,
   selectLatestSubagentsByChildThread,
   threadRelationshipRowStatus,
@@ -177,6 +178,46 @@ describe("thread relationships", () => {
         },
       } as never),
     ).toBeNull();
+  });
+});
+
+describe("isSettledChild", () => {
+  const parent = ThreadId.make("parent");
+  const child = ThreadId.make("child");
+  type Settlement = Pick<OrchestrationV2ThreadShell, "archivedAt" | "settledOverride">;
+  const live: Settlement = { archivedAt: null, settledOverride: null };
+  const settled: Settlement = { archivedAt: null, settledOverride: "settled" };
+  const archived: Settlement = {
+    archivedAt: DateTime.makeUnsafe("2026-06-01T10:00:00.000Z"),
+    settledOverride: null,
+  };
+  const edge = (kind: "fork" | "subagent" | "transfer", status: string | null) => ({
+    sourceThreadId: parent,
+    targetThreadId: child,
+    kind,
+    status,
+  });
+
+  it("folds archived, settled and finished-agent children, and never the parent", () => {
+    const settledChild = (
+      kind: "fork" | "subagent" | "transfer",
+      status: string | null,
+      thread: Settlement | null,
+    ) => isSettledChild({ edge: edge(kind, status), thread, currentThreadId: parent });
+
+    expect(settledChild("fork", "completed", archived)).toBe(true);
+    expect(settledChild("transfer", "completed", settled)).toBe(true);
+    expect(settledChild("subagent", "completed", null)).toBe(true);
+    expect(settledChild("subagent", "running", live)).toBe(false);
+    expect(settledChild("fork", "completed", live)).toBe(false);
+    // An active override un-settles a child the server would otherwise settle.
+    expect(settledChild("fork", "idle", { archivedAt: null, settledOverride: "active" })).toBe(
+      false,
+    );
+    // Seen from the child, the same edge leads to its parent, which always stays in view.
+    expect(
+      isSettledChild({ edge: edge("fork", "completed"), thread: archived, currentThreadId: child }),
+    ).toBe(false);
   });
 });
 

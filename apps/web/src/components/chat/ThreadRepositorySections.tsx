@@ -1,13 +1,17 @@
 import {
   addableTaskFolderRepositories,
+  classifySections,
+  listThreadRepositorySections,
   pinnableThreadRepositories,
   repositorySectionSummary,
   THREAD_REPOSITORY_SECTIONS_VISIBLE,
   threadChangedRepositories,
-  threadRepositorySections,
+  threadRepositorySectionPaths,
+  type InactiveThreadRepositorySection,
   type ThreadRepositorySection,
   type ThreadRepositorySections as RepositorySections,
 } from "@t3tools/client-runtime/state/thread-repositories";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import {
   isAtomCommandInterrupted,
@@ -25,10 +29,12 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FolderGitIcon,
+  FolderIcon,
+  FolderXIcon,
   PinOffIcon,
   PlusIcon,
 } from "lucide-react";
-import { useMessages, msg, T, useGT } from "gt-react";
+import { useMessages, msg, part, plural, T, useGT } from "gt-react";
 import { memo, useState } from "react";
 
 import { textDirection } from "~/textDirection";
@@ -41,6 +47,7 @@ import { vcsEnvironment } from "~/state/vcs";
 import { useThreadRepositoryPins, useThreadRepositoryPinsStore } from "~/threadRepositoryPinsStore";
 
 import { GitActionsControl } from "../GitActionsControl";
+import { StartTruncatedPath } from "../StartTruncatedPath";
 import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuTrigger } from "../ui/menu";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -188,6 +195,48 @@ const RepositorySection = memo(function RepositorySection(props: {
   );
 });
 
+/** A folder with no Git state: one flat line that reads nothing, keeping a pin's way out. */
+function InactiveRepositoryRow(props: {
+  section: InactiveThreadRepositorySection;
+  onRemove: (key: string) => void;
+}) {
+  const gt = useGT();
+  const Icon = props.section.state === "missing" ? FolderXIcon : FolderIcon;
+  const removable = props.section.origin === "pinned";
+  return (
+    <div
+      role="group"
+      aria-label={
+        props.section.state === "missing"
+          ? gt`Missing folder ${{ name: props.section.name }}`
+          : gt`Folder without Git ${{ name: props.section.name }}`
+      }
+      className="relative flex flex-col"
+    >
+      <ThreadDetailsControl size="sm" variant="ghost" part="row" tone="muted" render={<div />}>
+        <Icon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+        <StartTruncatedPath
+          path={props.section.cwd}
+          className={cn("flex-1", removable && "pe-6")}
+        />
+      </ThreadDetailsControl>
+      {removable ? (
+        <div className="absolute right-1 top-1/2 -translate-y-1/2">
+          <ThreadDetailsControl
+            size="icon-xs"
+            variant="ghost"
+            part="icon"
+            aria-label={gt`Remove ${{ name: props.section.name }} from this thread`}
+            onClick={() => props.onRemove(props.section.key)}
+          >
+            <PinOffIcon className="size-3.5" aria-hidden />
+          </ThreadDetailsControl>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** Mounted while the menu is open, so the folder list is read only when someone asks for it. */
 function OtherRepositoryItems(props: {
   environmentId: EnvironmentId;
@@ -255,6 +304,8 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
   const unpin = useThreadRepositoryPinsStore((state) => state.unpin);
   const { canReadFiles } = useFilesystemReadAccess(props.environmentId);
   const [showAll, setShowAll] = useState(false);
+  const [inactiveShownFor, setInactiveShownFor] = useState<string | null>(null);
+  const showInactive = inactiveShownFor === scopedThreadKey(threadRef);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const canAddWorktree = useAtomValue(
@@ -268,13 +319,27 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
   const gt = useGT();
 
   const { taskFolder } = props;
-  const sections = threadRepositorySections({
+  const listed = listThreadRepositorySections({
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),
     pinned,
     threadCwd: props.threadCwd,
-    showAll,
     taskFolder,
     reachesTracked: props.reachesTracked,
+  });
+  const paths = threadRepositorySectionPaths(listed);
+  // One read for every folder, so a gone or non-Git one never gets a Git status read.
+  const metadata = useEnvironmentQuery(
+    paths.length === 0
+      ? null
+      : filesystemEnvironment.getMetadata({
+          environmentId: props.environmentId,
+          input: { paths: [...paths] },
+        }),
+  );
+  const sections = classifySections({
+    sections: listed,
+    metadata: metadata.data?.entries ?? null,
+    showAll,
   });
   const addWorktree = async (repository: { repositoryPath: string; name: string }) => {
     if (addingName !== null) return;
@@ -305,6 +370,7 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
     : { projectId: props.projectId };
   const toggle = (key: string) => setExpandedKey((current) => (current === key ? null : key));
   const remove = (key: string) => unpin(threadRef, key);
+  const inactiveListId = `thread-repositories-inactive-${props.threadId}`;
   const renderSection = (section: ThreadRepositorySection, index: number) => (
     <RepositorySection
       key={section.key}
@@ -346,6 +412,36 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
             {showAll ? gt`Show fewer` : gt`Show ${{ count: sections.hidden.length }} more`}
           </span>
         </ThreadDetailsControl>
+      ) : null}
+      {sections.inactive.length > 0 ? (
+        <ThreadDetailsControl
+          size="sm"
+          variant="ghost"
+          part="row"
+          tone="muted"
+          aria-expanded={showInactive}
+          aria-controls={showInactive ? inactiveListId : undefined}
+          onClick={() => setInactiveShownFor(showInactive ? null : scopedThreadKey(threadRef))}
+        >
+          <span className={cn("ms-6.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+            {showInactive
+              ? gt`Hide inactive folders`
+              : gt`${plural(
+                  { count: sections.inactive.length },
+                  {
+                    one: part`${{ count: sections.inactive.length }} inactive folder`,
+                    other: part`${{ count: sections.inactive.length }} inactive folders`,
+                  },
+                )}`}
+          </span>
+        </ThreadDetailsControl>
+      ) : null}
+      {showInactive && sections.inactive.length > 0 ? (
+        <div id={inactiveListId} className="flex flex-col">
+          {sections.inactive.map((section) => (
+            <InactiveRepositoryRow key={section.key} section={section} onRemove={remove} />
+          ))}
+        </div>
       ) : null}
       {props.reachesTracked &&
       canReadFiles &&

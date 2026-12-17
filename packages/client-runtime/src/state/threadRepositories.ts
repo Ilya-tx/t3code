@@ -1,12 +1,14 @@
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 import {
+  FILESYSTEM_METADATA_BATCH_LIMIT,
   repositoryRewindCheckpoint,
   TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
   type TaskFolder,
 } from "@t3tools/contracts";
 import type {
   CheckpointScopeId,
+  FilesystemEntryMetadata,
   OrchestrationV2Checkpoint,
   OrchestrationV2CheckpointFileTotals,
   OrchestrationV2CheckpointScope,
@@ -411,15 +413,23 @@ export interface ThreadRepositorySection {
   readonly origin: "pinned" | "changed" | "worktree";
 }
 
+/** A section whose folder is gone (`missing`) or holds no Git repository (`plain`). */
+export interface InactiveThreadRepositorySection extends ThreadRepositorySection {
+  readonly state: "missing" | "plain";
+}
+
 export interface ThreadRepositorySections {
   readonly visible: ReadonlyArray<ThreadRepositorySection>;
   /** Folded away until the user asks for them. Clients render and subscribe for none of these. */
   readonly hidden: ReadonlyArray<ThreadRepositorySection>;
+  /** Folders known to have no Git state. Clients list them flat and never read their status. */
+  readonly inactive: ReadonlyArray<InactiveThreadRepositorySection>;
 }
 
 const NO_SECTIONS: ThreadRepositorySections = Object.freeze({
   visible: Object.freeze([]),
   hidden: Object.freeze([]),
+  inactive: Object.freeze([]),
 });
 
 /**
@@ -529,25 +539,26 @@ function taskFolderSections(
   return [...worktrees, ...inside];
 }
 
-/**
- * The repository sections of a thread: pinned ones in the order they were pinned, then the ones
- * the thread changed. `threadCwd` is the thread's own folder, which has its own Git controls.
- *
- * A thread with a `taskFolder` lists that folder's repositories instead, changed or not, and
- * never a pin or a changed repository outside it: those would be someone else's checkout.
- */
-export function threadRepositorySections(input: {
+export interface ThreadRepositorySectionsInput {
   readonly changed: ReadonlyArray<ThreadRepositoryScope>;
   readonly pinned: ReadonlyArray<PinnedThreadRepository>;
   readonly threadCwd: string | null;
-  readonly showAll: boolean;
   readonly taskFolder?: Pick<TaskFolder, "repositories" | "root"> | null | undefined;
   /**
    * False for a thread that reaches no tracked repository: a project that tracks none, or a
    * single worktree. It lists what it changed, such as a submodule, and no pin.
    */
   readonly reachesTracked?: boolean | undefined;
-}): ThreadRepositorySections {
+}
+
+/**
+ * A thread's repository sections, unfolded: pins in pin order, then changed ones, never
+ * `threadCwd`. A `taskFolder` thread lists only that folder's repositories: a pin or a changed
+ * repository outside it would be someone else's checkout.
+ */
+export function listThreadRepositorySections(
+  input: ThreadRepositorySectionsInput,
+): ReadonlyArray<ThreadRepositorySection> {
   const sections: ThreadRepositorySection[] = [];
   if (input.taskFolder != null) {
     sections.push(...taskFolderSections(input.taskFolder, input.changed));
@@ -565,14 +576,61 @@ export function threadRepositorySections(input: {
       add({ key: scope.repositoryPath, name: scope.name, cwd: scope.cwd, origin: "changed" });
     }
   }
-  if (sections.length === 0) return NO_SECTIONS;
-  if (input.showAll || sections.length <= THREAD_REPOSITORY_SECTIONS_VISIBLE) {
-    return { visible: sections, hidden: NO_SECTIONS.hidden };
-  }
+  return sections;
+}
+
+/** The folders to ask `filesystem.getMetadata` about, in section order; at most one batch. */
+export function threadRepositorySectionPaths(
+  sections: ReadonlyArray<ThreadRepositorySection>,
+): ReadonlyArray<string> {
+  return sections.slice(0, FILESYSTEM_METADATA_BATCH_LIMIT).map((section) => section.cwd);
+}
+
+function inactiveFolderState(
+  entry: FilesystemEntryMetadata | null | undefined,
+): InactiveThreadRepositorySection["state"] | null {
+  if (entry === undefined) return null;
+  if (entry === null || entry.kind !== "directory") return "missing";
+  // A server too old to say whether a folder is a repository leaves it live.
+  return entry.isGitRepository === false ? "plain" : null;
+}
+
+/**
+ * Folds the sections: live ones first, then those past the visible few, and apart from both the
+ * ones `metadata` shows have no Git state. `metadata` answers `threadRepositorySectionPaths` in
+ * order and is null while loading; a section without an answer stays live, so nothing jumps
+ * into the inactive fold before it is known to belong there.
+ */
+export function classifySections(input: {
+  readonly sections: ReadonlyArray<ThreadRepositorySection>;
+  readonly metadata: ReadonlyArray<FilesystemEntryMetadata | null> | null;
+  readonly showAll: boolean;
+}): ThreadRepositorySections {
+  if (input.sections.length === 0) return NO_SECTIONS;
+  const live: ThreadRepositorySection[] = [];
+  const inactive: InactiveThreadRepositorySection[] = [];
+  input.sections.forEach((section, index) => {
+    const state = inactiveFolderState(input.metadata?.[index]);
+    if (state === null) live.push(section);
+    else inactive.push({ ...section, state });
+  });
+  const fold = input.showAll || live.length <= THREAD_REPOSITORY_SECTIONS_VISIBLE;
   return {
-    visible: sections.slice(0, THREAD_REPOSITORY_SECTIONS_VISIBLE),
-    hidden: sections.slice(THREAD_REPOSITORY_SECTIONS_VISIBLE),
+    visible: fold ? live : live.slice(0, THREAD_REPOSITORY_SECTIONS_VISIBLE),
+    hidden: fold ? NO_SECTIONS.hidden : live.slice(THREAD_REPOSITORY_SECTIONS_VISIBLE),
+    inactive: inactive.length === 0 ? NO_SECTIONS.inactive : inactive,
   };
+}
+
+/** `listThreadRepositorySections`, folded, with every folder taken as live. */
+export function threadRepositorySections(
+  input: ThreadRepositorySectionsInput & { readonly showAll: boolean },
+): ThreadRepositorySections {
+  return classifySections({
+    sections: listThreadRepositorySections(input),
+    metadata: null,
+    showAll: input.showAll,
+  });
 }
 
 /** Adds a pin at the end; pinning a repository twice keeps its place. */
@@ -600,7 +658,9 @@ export function pinnableThreadRepositories(input: {
   readonly threadCwd: string | null;
 }): ReadonlyArray<PinnedThreadRepository> {
   const shown = new Set(
-    [...input.sections.visible, ...input.sections.hidden].map((section) => section.key),
+    [...input.sections.visible, ...input.sections.hidden, ...input.sections.inactive].map(
+      (section) => section.key,
+    ),
   );
   return input.folders.flatMap((folder) =>
     folder.state !== "git" || folder.path === input.threadCwd || shown.has(folder.path)

@@ -193,6 +193,37 @@ export function isParentThreadRelationship(
   return edge.kind !== "transfer" && edge.targetThreadId === currentThreadId;
 }
 
+const FINISHED_AGENT_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "error",
+  "cancelled",
+  "interrupted",
+  "idle",
+]);
+
+/** A subagent status that means its work is over, for now. */
+export function isFinishedAgentStatus(status: string | null | undefined): boolean {
+  return status != null && FINISHED_AGENT_STATUSES.has(status);
+}
+
+/**
+ * Whether a child of `currentThreadId` is done with: archived, settled, or a subagent whose work
+ * finished. The parent never is, so the way back up always stays in view.
+ */
+export function isSettledChild(input: {
+  readonly edge: ThreadRelationshipEdge;
+  readonly thread: Pick<OrchestrationV2ThreadShell, "archivedAt" | "settledOverride"> | null;
+  readonly currentThreadId: ThreadId;
+}): boolean {
+  if (isParentThreadRelationship(input.edge, input.currentThreadId)) return false;
+  return (
+    (input.thread !== null &&
+      (input.thread.archivedAt !== null || input.thread.settledOverride === "settled")) ||
+    (input.edge.kind === "subagent" && isFinishedAgentStatus(input.edge.status))
+  );
+}
+
 export function threadRelationshipRowStatus(
   graph: ThreadRelationshipGraph,
   row: Pick<ThreadRelationshipWalkRow, "threadId" | "edge">,

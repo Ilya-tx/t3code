@@ -4,13 +4,17 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   addableTaskFolderRepositories,
+  classifySections,
+  listThreadRepositorySections,
   pinnableThreadRepositories,
   repositorySectionSummary,
   THREAD_REPOSITORY_SECTIONS_VISIBLE,
   threadChangedRepositories,
-  threadRepositorySections,
+  threadRepositorySectionPaths,
+  type InactiveThreadRepositorySection,
   type PinnedThreadRepository,
   type RepositorySectionSummary,
   type ThreadRepositorySection,
@@ -25,10 +29,12 @@ import {
 } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
 import { memo, useState } from "react";
+import { Pressable } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import * as Dialog from "../../../components/ui/Dialog";
 import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { ListSection } from "../../../components/ui/ListSection";
 import type { MessageResolver } from "../../../i18n/messages";
 import { filesystemEnvironment } from "../../../state/filesystem";
@@ -36,6 +42,7 @@ import { useEnvironmentQuery } from "../../../state/query";
 import { useEnvironmentScope } from "../../../state/session";
 import {
   pinRepositoryToThread,
+  unpinRepositoryFromThread,
   useThreadRepositoryPins,
 } from "../../../state/thread-repository-pins";
 import { useAtomCommand } from "../../../state/use-atom-command";
@@ -89,6 +96,40 @@ const RepositoryRow = memo(function RepositoryRow(props: {
     />
   );
 });
+
+/** A folder with no Git state: one static row that reads nothing, keeping a pin's way out. */
+function InactiveRepositoryRow(props: {
+  readonly section: InactiveThreadRepositorySection;
+  readonly onRemove: (key: string) => void;
+}) {
+  const gt = useGT();
+  const { section } = props;
+  return (
+    <ListRowLayout
+      icon={section.state === "missing" ? "xmark.circle" : "folder"}
+      label={section.name}
+      description={
+        section.state === "missing"
+          ? gt`Missing · ${{ path: section.cwd }}`
+          : gt`Not a Git repository · ${{ path: section.cwd }}`
+      }
+      accessory={
+        section.origin === "pinned" ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt`Remove ${{ name: section.name }} from this thread`}
+            onPress={() => props.onRemove(section.key)}
+            className="rounded-full border border-border bg-card px-3 py-1.5"
+          >
+            <Text className="font-t3-medium text-xs text-danger-foreground">
+              <T context="verb, removes a repository from the thread">Remove</T>
+            </Text>
+          </Pressable>
+        ) : undefined
+      }
+    />
+  );
+}
 
 /** Mounted while the picker is open, so the folder list is read only when someone asks for it. */
 function OtherRepositoryRows(props: {
@@ -168,6 +209,8 @@ export function ThreadRepositoryRows(props: {
   const pinned = useThreadRepositoryPins(threadRef);
   const canReadFiles = useEnvironmentScope(threadRef.environmentId, AuthFilesystemReadScope);
   const [showAll, setShowAll] = useState(false);
+  const [inactiveShownFor, setInactiveShownFor] = useState<string | null>(null);
+  const showInactive = inactiveShownFor === scopedThreadKey(threadRef);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const canAddWorktree = useAtomValue(
     filesystemEnvironment.addTaskFolderRepository.permissionAtom(threadRef.environmentId),
@@ -177,13 +220,27 @@ export function ThreadRepositoryRows(props: {
   });
   const [addingName, setAddingName] = useState<string | null>(null);
 
-  const sections = threadRepositorySections({
+  const listed = listThreadRepositorySections({
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),
     pinned,
     threadCwd: props.threadCwd,
-    showAll,
     taskFolder,
     reachesTracked: props.reachesTracked,
+  });
+  const paths = threadRepositorySectionPaths(listed);
+  // One read for every folder, so a gone or non-Git one never gets a Git status read.
+  const metadata = useEnvironmentQuery(
+    paths.length === 0
+      ? null
+      : filesystemEnvironment.getMetadata({
+          environmentId: threadRef.environmentId,
+          input: { paths: [...paths] },
+        }),
+  );
+  const sections = classifySections({
+    sections: listed,
+    metadata: metadata.data?.entries ?? null,
+    showAll,
   });
   const addWorktree = async (repository: PinnedThreadRepository) => {
     if (addingName !== null) return;
@@ -210,7 +267,14 @@ export function ThreadRepositoryRows(props: {
     props.reachesTracked && canReadFiles && (taskFolder === null || canAddWorktree);
   const explainsEmpty =
     sections.visible.length === 0 && props.explainsEmpty && props.reachesTracked;
-  if (sections.visible.length === 0 && !explainsEmpty && !offersPicker) return null;
+  if (
+    sections.visible.length === 0 &&
+    sections.inactive.length === 0 &&
+    !explainsEmpty &&
+    !offersPicker
+  ) {
+    return null;
+  }
   const foldable =
     sections.hidden.length > 0 ||
     (showAll && sections.visible.length > THREAD_REPOSITORY_SECTIONS_VISIBLE);
@@ -239,6 +303,32 @@ export function ThreadRepositoryRows(props: {
           onPress={() => setShowAll((current) => !current)}
         />
       ) : null}
+      {sections.inactive.length > 0 ? (
+        <ListRow
+          icon={showInactive ? "chevron.up" : "chevron.down"}
+          label={
+            showInactive
+              ? gt`Hide inactive folders`
+              : gt`${plural(
+                  { count: sections.inactive.length },
+                  {
+                    one: part`${{ count: sections.inactive.length }} inactive folder`,
+                    other: part`${{ count: sections.inactive.length }} inactive folders`,
+                  },
+                )}`
+          }
+          onPress={() => setInactiveShownFor(showInactive ? null : scopedThreadKey(threadRef))}
+        />
+      ) : null}
+      {showInactive
+        ? sections.inactive.map((section) => (
+            <InactiveRepositoryRow
+              key={section.key}
+              section={section}
+              onRemove={(key) => unpinRepositoryFromThread(threadRef, key)}
+            />
+          ))
+        : null}
       {offersPicker ? (
         <ListRow
           icon="folder.badge.plus"

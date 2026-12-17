@@ -15,6 +15,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
 import {
   addableTaskFolderRepositories,
+  classifySections,
   deriveTurnRepositoryChanges,
   repositoryCheckpointScopeIds,
   repositoryFilePath,
@@ -24,9 +25,12 @@ import {
   rewindFileRestore,
   THREAD_REPOSITORY_SECTIONS_VISIBLE,
   isRelativePathInsideFolder,
+  listThreadRepositorySections,
+  pinnableThreadRepositories,
   threadChangedRepositories,
   threadGitRepositories,
   threadRepositoryScopes,
+  threadRepositorySectionPaths,
   threadRepositorySections,
   turnDiffSections,
   worktreeRepositoryChoices,
@@ -179,6 +183,62 @@ describe("threadRepositorySections", () => {
       threadRepositorySections({ changed: [], pinned: many, threadCwd: null, showAll: true })
         .visible,
     ).toHaveLength(many.length);
+  });
+
+  it("folds missing and non-Git folders apart, and keeps folders live until they are known", () => {
+    const sections = listThreadRepositorySections({
+      changed: [],
+      pinned: ["app", "gone", "notes", "a", "b", "c", "d"].map((name) => ({
+        repositoryPath: `/work/${name}`,
+        name,
+      })),
+      threadCwd: null,
+    });
+    const paths = threadRepositorySectionPaths(sections);
+    expect(paths).toEqual(sections.map((section) => section.cwd));
+    const git = { kind: "directory" as const, isGitRepository: true };
+    const metadata = paths.map((path) =>
+      path === "/work/gone"
+        ? null
+        : path === "/work/notes"
+          ? { kind: "directory" as const, isGitRepository: false }
+          : git,
+    );
+
+    const folded = classifySections({ sections, metadata, showAll: false });
+    expect(folded.inactive.map((section) => [section.name, section.state])).toEqual([
+      ["gone", "missing"],
+      ["notes", "plain"],
+    ]);
+    // Inactive folders take no place among the visible few.
+    expect(folded.visible.map((section) => section.name)).toEqual(["app", "a", "b", "c"]);
+    expect(folded.hidden.map((section) => section.name)).toEqual(["d"]);
+    expect(
+      pinnableThreadRepositories({
+        folders: [{ path: "/work/notes", name: "notes", state: "git" }],
+        sections: folded,
+        threadCwd: null,
+      }),
+    ).toEqual([]);
+
+    // Pending answers, and a server that does not say whether a folder is a repository, stay live.
+    for (const pending of [
+      null,
+      metadata.slice(0, 1),
+      paths.map(() => ({ kind: "directory" as const })),
+    ]) {
+      const unknown = classifySections({ sections, metadata: pending, showAll: true });
+      expect(unknown.visible).toHaveLength(sections.length);
+      expect(unknown.inactive).toEqual([]);
+    }
+    // Every folder inactive leaves nothing live, so the empty hint still shows beside the fold.
+    const allDead = classifySections({
+      sections: sections.slice(1, 3),
+      metadata: metadata.slice(1, 3),
+      showAll: false,
+    });
+    expect(allDead.visible).toEqual([]);
+    expect(allDead.inactive).toHaveLength(2);
   });
 
   it("offers Git changes of every repository a thread reaches, changed ones first", () => {
