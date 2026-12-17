@@ -14,8 +14,10 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -26,6 +28,7 @@ import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import type * as ProcessRunner from "../processRunner.ts";
 import {
   type CapturedTurn,
   makeCapturingCodexAdapter,
@@ -1185,5 +1188,924 @@ it.effect(
       expect(outcome.editedSkip?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
       expect(outcome.control?.runCount).toBe(1);
       expect(outcome.control?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const processRunOutput = (code: number): ProcessRunner.ProcessRunOutput => ({
+  stdout: "",
+  stderr: "",
+  code: ChildProcessSpawner.ExitCode(code),
+  timedOut: false,
+  stdoutTruncated: false,
+  stderrTruncated: false,
+  stdoutInvalidUtf8: false,
+  stderrInvalidUtf8: false,
+});
+
+it.effect(
+  "transfers live delayed missed-run launches out of missedRunTimers so edit or runNow cannot interrupt them or double-launch",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<
+        ReadonlyArray<{ readonly title: string; readonly commandId: string }>
+      >([]);
+      const interrupted = yield* Ref.make<ReadonlyArray<string>>([]);
+      const editStarted = yield* Deferred.make<void>();
+      const editRelease = yield* Deferred.make<void>();
+      const runNowStarted = yield* Deferred.make<void>();
+      const runNowRelease = yield* Deferred.make<void>();
+      const gateStarted = yield* Deferred.make<void>();
+      const gateRelease = yield* Deferred.make<void>();
+
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                processRunner: {
+                  run: () =>
+                    Deferred.succeed(gateStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(gateRelease)),
+                      Effect.as(processRunOutput(0)),
+                    ),
+                },
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.update(launches, (items) => [
+                      ...items,
+                      { title: input.title, commandId: input.commandId },
+                    ]).pipe(
+                      Effect.andThen(
+                        input.title === "Spread live edit"
+                          ? Deferred.succeed(editStarted, undefined).pipe(
+                              Effect.andThen(Deferred.await(editRelease)),
+                              Effect.onInterrupt(() =>
+                                Ref.update(interrupted, (items) => [...items, input.title]),
+                              ),
+                            )
+                          : input.title === "Spread live runNow"
+                            ? Deferred.succeed(runNowStarted, undefined).pipe(
+                                Effect.andThen(Deferred.await(runNowRelease)),
+                                Effect.onInterrupt(() =>
+                                  Ref.update(interrupted, (items) => [...items, input.title]),
+                                ),
+                              )
+                            : Effect.void,
+                      ),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      // Deterministic FNV-1a spreadDelayMs for spreadMs=25_000:
+      // gateEditId=5_070ms, runNowLiveId=14_752ms, editLiveId=16_700ms, sleepingRunNowId=21_624ms.
+      const editLiveId = ScheduledTaskId.make("scheduled-task:spread-live-1");
+      const runNowLiveId = ScheduledTaskId.make("scheduled-task:spread-live-2");
+      const sleepingRunNowId = ScheduledTaskId.make("scheduled-task:missed-spread-2");
+      const gateEditId = ScheduledTaskId.make("scheduled-task:spread-grace-2");
+      const projectId = ProjectId.make("project-spread-live-handoff");
+      const spreadPolicy = {
+        graceMs: 600_000,
+        spreadMs: 25_000,
+        coalescePolicy: "latest" as const,
+      };
+      const base = {
+        prompt: "Run spread handoff check.",
+        enabled: true,
+        projectId,
+        workspaceStrategy: { type: "root" as const },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          for (const entry of [
+            { id: editLiveId, title: "Spread live edit" },
+            { id: runNowLiveId, title: "Spread live runNow" },
+            { id: sleepingRunNowId, title: "Spread sleeping runNow" },
+            {
+              id: gateEditId,
+              title: "Spread gate edit",
+              gateScript: "test -f ready",
+              workspaceStrategy: { type: "existing_worktree" as const, worktreePath: "/repo" },
+            },
+          ]) {
+            yield* service.upsert(
+              yield* decodeUpsertInput({
+                ...base,
+                ...entry,
+                schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: spreadPolicy },
+              }),
+            );
+          }
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:05:30.000Z"));
+      const outcome = yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+          // Cancel a still-sleeping timer via runNow; only the manual run should fire.
+          yield* TestClock.adjust("4 seconds");
+          yield* service.runNow({ id: sleepingRunNowId });
+
+          // Let gateEditId wake and enter its gate, then change its policy to skip before launch.
+          yield* TestClock.adjust("2 seconds");
+          yield* Deferred.await(gateStarted);
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: gateEditId,
+              title: "Spread gate edit",
+              gateScript: "test -f ready",
+              workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { ...spreadPolicy, coalescePolicy: "skip" },
+              },
+            }),
+          );
+          yield* Deferred.succeed(gateRelease, undefined);
+
+          // Let editLiveId and runNowLiveId wake and enter launch, staying in flight.
+          yield* TestClock.adjust("14 seconds");
+          yield* Deferred.await(runNowStarted);
+          yield* Deferred.await(editStarted);
+
+          // Editing an in-flight delayed launch must not interrupt it.
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: editLiveId,
+              title: "Spread live edit renamed",
+              schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: spreadPolicy },
+            }),
+          );
+
+          // runNow against an in-flight delayed launch must reject instead of interrupting and duplicating.
+          const conflict = yield* service.runNow({ id: runNowLiveId }).pipe(Effect.flip);
+          expect(conflict.message).toBe("Schedule task is already running.");
+          expect(yield* Ref.get(interrupted)).toEqual([]);
+
+          yield* Deferred.succeed(editRelease, undefined);
+          yield* Deferred.succeed(runNowRelease, undefined);
+
+          // Advance past sleepingRunNowId's canceled timer while staying before 09:06:00Z.
+          yield* TestClock.adjust("5 seconds");
+          yield* service.subscribeList().pipe(
+            Stream.filter(
+              ({ tasks }) =>
+                tasks.find((task) => task.id === gateEditId)?.nextRunAt ===
+                "2026-07-01T09:06:00.000Z",
+            ),
+            Stream.runHead,
+          );
+
+          const [editLive, runNowLive, sleepingRunNow, gateEdit] = yield* Effect.all([
+            service.findSettled(editLiveId),
+            service.findSettled(runNowLiveId),
+            service.findSettled(sleepingRunNowId),
+            service.findSettled(gateEditId),
+          ]);
+          return { editLive, runNowLive, sleepingRunNow, gateEdit };
+        }),
+      );
+
+      const finalLaunches = yield* Ref.get(launches);
+      expect(yield* Ref.get(interrupted)).toEqual([]);
+      expect(finalLaunches.filter((item) => item.title === "Spread live edit")).toHaveLength(1);
+      expect(
+        finalLaunches.find((item) => item.title === "Spread live edit")?.commandId.endsWith(
+          ":scheduled",
+        ),
+      ).toBe(true);
+      expect(finalLaunches.filter((item) => item.title === "Spread live runNow")).toHaveLength(1);
+      expect(
+        finalLaunches.find((item) => item.title === "Spread live runNow")?.commandId.endsWith(
+          ":scheduled",
+        ),
+      ).toBe(true);
+      expect(finalLaunches.filter((item) => item.title === "Spread sleeping runNow")).toHaveLength(
+        1,
+      );
+      expect(
+        finalLaunches.find((item) => item.title === "Spread sleeping runNow")?.commandId.endsWith(
+          ":manual",
+        ),
+      ).toBe(true);
+      expect(finalLaunches.filter((item) => item.title === "Spread gate edit")).toHaveLength(0);
+
+      expect(outcome.editLive?.title).toBe("Spread live edit renamed");
+      expect(outcome.editLive?.runCount).toBe(1);
+      expect(outcome.editLive?.lastRunStatus).toBe("succeeded");
+      expect(outcome.editLive?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(outcome.runNowLive?.runCount).toBe(1);
+      expect(outcome.runNowLive?.lastRunStatus).toBe("succeeded");
+      expect(outcome.runNowLive?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+      expect(outcome.sleepingRunNow?.runCount).toBe(1);
+      expect(outcome.sleepingRunNow?.lastRunStatus).toBe("succeeded");
+      expect(outcome.gateEdit?.runCount).toBe(0);
+      expect(outcome.gateEdit?.nextRunAt).toBe("2026-07-01T09:06:00.000Z");
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "respects activeRuns for opted-in tasks during a slow gate or unfinishedOccurrence lookup before markRunning",
+  () =>
+    Effect.gen(function* () {
+      const startIso = "2026-07-01T09:00:00.000Z";
+      const startAt = DateTime.makeUnsafe(startIso);
+      yield* TestClock.setTime(Date.parse(startIso));
+
+      const projectId = ProjectId.make("project-opted-in-active-runs");
+      const boundThreadId = ThreadId.make("thread:opted-in-slow-lookup");
+      const gateTaskId = ScheduledTaskId.make("scheduled-task:opted-in-slow-gate");
+      const boundTaskId = ScheduledTaskId.make("scheduled-task:opted-in-slow-lookup");
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-5.4",
+      } as const;
+
+      const gateStarted = yield* Deferred.make<void>();
+      const gateRelease = yield* Deferred.make<void>();
+      const gateLaunched = yield* Deferred.make<void>();
+      const lookupStarted = yield* Deferred.make<void>();
+      const lookupRelease = yield* Deferred.make<void>();
+      const boundSent = yield* Deferred.make<void>();
+      const holdLookup = yield* Ref.make(true);
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+
+      const serviceLayer = makeScheduledTaskServiceLayer({
+        adapters: [
+          makeCapturingCodexAdapter(capturedTurns, {
+            response: "ok",
+            modelSelection,
+            holdTurn: Effect.never,
+          }),
+        ],
+        processRunner: {
+          run: () =>
+            Deferred.succeed(gateStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(gateRelease)),
+              Effect.as(processRunOutput(0)),
+            ),
+        },
+        decorateLaunch: (real) => ({
+          ...real,
+          isNonGitProject: () => Effect.succeed(false),
+          launch: (input) =>
+            Deferred.succeed(gateLaunched, undefined).pipe(
+              Effect.as(makeStubLaunchResult(ThreadId.make("thread-slow-gate"), input)),
+            ),
+        }),
+        decorateThreadManagement: (real) => ({
+          ...real,
+          getThreadRecords: (id, fields, filter) =>
+            Effect.gen(function* () {
+              if (id === boundThreadId && (yield* Ref.get(holdLookup))) {
+                yield* Ref.set(holdLookup, false);
+                yield* Deferred.succeed(lookupStarted, undefined);
+                yield* Deferred.await(lookupRelease);
+              }
+              return yield* real.getThreadRecords(id, fields, filter);
+            }),
+          sendToThread: (input) =>
+            real
+              .sendToThread(input)
+              .pipe(
+                Effect.tap(() =>
+                  input.scheduledTaskId === boundTaskId
+                    ? Deferred.succeed(boundSent, undefined)
+                    : Effect.void,
+                ),
+              ),
+        }),
+      });
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("seed:opted-in-active:thread"),
+              type: "thread.created",
+              threadId: boundThreadId,
+              occurredAt: startAt,
+              payload: makeThread(boundThreadId, startAt, { projectId }),
+            },
+          ],
+        });
+
+        const skipPolicy = { graceMs: 0, spreadMs: 0, coalescePolicy: "skip" as const };
+        const base = {
+          prompt: "Run active check.",
+          enabled: true,
+          projectId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: gateTaskId,
+            title: "Slow gate opted-in",
+            gateScript: "test -f ready",
+            workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+            schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: skipPolicy },
+          }),
+        );
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: boundTaskId,
+            title: "Slow lookup opted-in",
+            threadId: boundThreadId,
+            workspaceStrategy: { type: "root" },
+            schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: skipPolicy },
+          }),
+        );
+
+        // Both start on time at 09:01:00Z and pause before markRunning.
+        yield* TestClock.adjust("61 seconds");
+        yield* Deferred.await(gateStarted);
+        yield* Deferred.await(lookupStarted);
+
+        // Subsequent 5s ticks past the 6s tolerance must not skip or reschedule either live run.
+        yield* TestClock.adjust("15 seconds");
+        expect((yield* service.find(gateTaskId))?.nextRunAt).toBe("2026-07-01T09:01:00.000Z");
+        expect((yield* service.find(boundTaskId))?.nextRunAt).toBe("2026-07-01T09:01:00.000Z");
+
+        yield* Deferred.succeed(gateRelease, undefined);
+        yield* Deferred.succeed(lookupRelease, undefined);
+        yield* Deferred.await(gateLaunched);
+        yield* Deferred.await(boundSent);
+
+        const [gateSettled, boundSettled] = yield* Effect.all([
+          service.findSettled(gateTaskId),
+          service.findSettled(boundTaskId),
+        ]);
+        expect(gateSettled?.runCount).toBe(1);
+        expect(gateSettled?.lastRunStatus).toBe("succeeded");
+        expect(gateSettled?.nextRunAt).toBe("2026-07-01T09:02:00.000Z");
+        expect(boundSettled?.runCount).toBe(1);
+        expect(boundSettled?.lastRunStatus).toBe("succeeded");
+        expect(boundSettled?.nextRunAt).toBe("2026-07-01T09:02:00.000Z");
+      }).pipe(Effect.provide(serviceLayer));
+    }),
+);
+
+it.effect(
+  "runs an opted-in fixed_time task with graceMs 0 on time when polled 3s after its slot, like interval and once",
+  () =>
+    Effect.gen(function* () {
+      const at = (hour: number, minute: number, second: number, day = 1) =>
+        DateTime.makeZonedUnsafe(
+          { year: 2026, month: 7, day, hour, minute, second, millisecond: 0 },
+          { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+        );
+      const isoUtc = (value: DateTime.DateTime) => DateTime.formatIso(DateTime.toUtc(value));
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(8, 59, 0)));
+
+      const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const fixedLaunched = yield* Deferred.make<void>();
+      const intervalLaunched = yield* Deferred.make<void>();
+      const onceLaunched = yield* Deferred.make<void>();
+
+      const serviceLayer = makeScheduledTaskServiceLayer({
+        scheduler: {
+          register: (name, work) =>
+            name !== "scheduled-tasks"
+              ? Effect.void
+              : Effect.context<Effect.Services<typeof work>>().pipe(
+                  Effect.flatMap((context) =>
+                    Ref.set(runDueWork, work.pipe(Effect.provideContext(context), Effect.ignore)),
+                  ),
+                ),
+        },
+        decorateLaunch: (real) => ({
+          ...real,
+          isNonGitProject: () => Effect.succeed(false),
+          launch: (input) =>
+            Ref.update(launches, (items) => [...items, input.title]).pipe(
+              Effect.tap(() =>
+                input.title === "Fixed grace zero"
+                  ? Deferred.succeed(fixedLaunched, undefined)
+                  : input.title === "Interval grace zero"
+                    ? Deferred.succeed(intervalLaunched, undefined)
+                    : input.title === "Once grace zero"
+                      ? Deferred.succeed(onceLaunched, undefined)
+                      : Effect.void,
+              ),
+              Effect.as(makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input)),
+            ),
+        }),
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const policy = { graceMs: 0, spreadMs: 25_000, coalescePolicy: "skip" as const };
+        const base = {
+          prompt: "Check on-time grace zero.",
+          enabled: true,
+          projectId: ProjectId.make("project-fixed-grace-zero"),
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+
+        const fixedId = ScheduledTaskId.make("scheduled-task:fixed-grace-zero-on-time");
+        const intervalId = ScheduledTaskId.make("scheduled-task:interval-grace-zero-on-time");
+        const onceId = ScheduledTaskId.make("scheduled-task:once-grace-zero-on-time");
+        const fixedLateId = ScheduledTaskId.make("scheduled-task:fixed-grace-zero-late");
+
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: fixedId,
+            title: "Fixed grace zero",
+            schedule: { type: "fixed_time", timeOfDay: "09:00", missedRunPolicy: policy },
+          }),
+        );
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: intervalId,
+            title: "Interval grace zero",
+            schedule: { type: "interval", everyMs: 60_000, missedRunPolicy: policy },
+          }),
+        );
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: onceId,
+            title: "Once grace zero",
+            schedule: { type: "once", runAt: isoUtc(at(9, 0, 0)), missedRunPolicy: policy },
+          }),
+        );
+        yield* service.upsert(
+          yield* decodeUpsertInput({
+            ...base,
+            id: fixedLateId,
+            title: "Fixed grace zero late",
+            schedule: { type: "fixed_time", timeOfDay: "09:01", missedRunPolicy: policy },
+          }),
+        );
+
+        // Poll 3s after 09:00:00: all three must run on time within the 6s tolerance.
+        yield* TestClock.setTime(DateTime.toEpochMillis(at(9, 0, 3)));
+        yield* Effect.flatten(Ref.get(runDueWork));
+        yield* Effect.all([
+          Deferred.await(fixedLaunched),
+          Deferred.await(intervalLaunched),
+          Deferred.await(onceLaunched),
+        ]);
+
+        const [fixed, interval, once] = yield* Effect.all([
+          service.findSettled(fixedId),
+          service.findSettled(intervalId),
+          service.findSettled(onceId),
+        ]);
+        expect(fixed?.runCount).toBe(1);
+        expect(fixed?.nextRunAt).toBe(isoUtc(at(9, 0, 0, 2)));
+        expect(interval?.runCount).toBe(1);
+        expect(interval?.nextRunAt).toBe(isoUtc(at(9, 1, 0)));
+        expect(once?.runCount).toBe(1);
+        expect(once?.nextRunAt).toBeNull();
+
+        // Poll 7s after 09:01:00 (past 6s tolerance): graceMs 0 skips the missed fixed_time slot.
+        yield* TestClock.setTime(DateTime.toEpochMillis(at(9, 1, 7)));
+        yield* Effect.flatten(Ref.get(runDueWork));
+        yield* service.subscribeList().pipe(
+          Stream.filter(
+            ({ tasks }) =>
+              tasks.find((task) => task.id === fixedLateId)?.nextRunAt === isoUtc(at(9, 1, 0, 2)),
+          ),
+          Stream.runHead,
+        );
+        expect(yield* Ref.get(launches)).not.toContain("Fixed grace zero late");
+        expect((yield* service.find(fixedLateId))?.runCount).toBe(0);
+      }).pipe(Effect.provide(serviceLayer));
+    }),
+);
+
+it.effect(
+  "settles once without re-arming when spread consumes remaining grace and preserves future on-time interval slots",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const exceedsOnTimeLaunched = yield* Deferred.make<void>();
+      const consumesOnTimeLaunched = yield* Deferred.make<void>();
+
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.update(launches, (items) => [...items, input.title]).pipe(
+                      Effect.tap(() =>
+                        input.title === "Spread exceeds grace"
+                          ? Deferred.succeed(exceedsOnTimeLaunched, undefined)
+                          : input.title === "Spread consumes remaining grace"
+                            ? Deferred.succeed(consumesOnTimeLaunched, undefined)
+                            : Effect.void,
+                      ),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      // spreadDelayMs for spread-long-1 with spreadMs=90_000 is 88_890ms (> 30s grace and > 60s interval).
+      // spreadDelayMs for missed-spread-2 with spreadMs=25_000 is 21_624ms (< 25s grace, but > 20s remaining at 09:05:05Z).
+      // spreadDelayMs for spread-grace-1 with spreadMs=25_000 is 24_227ms (> 15s remaining on a once slot).
+      const exceedsGraceId = ScheduledTaskId.make("scheduled-task:spread-long-1");
+      const consumesRemainingId = ScheduledTaskId.make("scheduled-task:missed-spread-2");
+      const onceConsumesId = ScheduledTaskId.make("scheduled-task:spread-grace-1");
+      const base = {
+        prompt: "Check spread expiry.",
+        enabled: true,
+        projectId: ProjectId.make("project-spread-expiry"),
+        workspaceStrategy: { type: "root" as const },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: exceedsGraceId,
+              title: "Spread exceeds grace",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 30_000, spreadMs: 90_000, coalescePolicy: "latest" },
+              },
+            }),
+          );
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: consumesRemainingId,
+              title: "Spread consumes remaining grace",
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 25_000, spreadMs: 25_000, coalescePolicy: "latest" },
+              },
+            }),
+          );
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              ...base,
+              id: onceConsumesId,
+              title: "Once spread consumes grace",
+              schedule: {
+                type: "once",
+                runAt: "2026-07-01T09:04:55.000Z",
+                missedRunPolicy: { graceMs: 25_000, spreadMs: 25_000, coalescePolicy: "latest" },
+              },
+            }),
+          );
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:05:05.000Z"));
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+
+          // All three settle immediately instead of arming doomed spread timers past grace.
+          yield* service.subscribeList().pipe(
+            Stream.filter(({ tasks }) => {
+              const byId = new Map(tasks.map((task) => [task.id, task]));
+              return (
+                byId.get(exceedsGraceId)?.nextRunAt === "2026-07-01T09:06:00.000Z" &&
+                byId.get(consumesRemainingId)?.nextRunAt === "2026-07-01T09:06:00.000Z" &&
+                byId.get(onceConsumesId)?.nextRunAt === null
+              );
+            }),
+            Stream.runHead,
+          );
+          expect(yield* Ref.get(launches)).toEqual([]);
+
+          // Advance past the expired missed slots' grace windows: none may launch past grace.
+          yield* TestClock.adjust("35 seconds");
+          expect(yield* Ref.get(launches)).toEqual([]);
+
+          // Advance across the 09:06:00Z on-time slot: both recurring tasks run on time.
+          yield* TestClock.adjust("25 seconds");
+          yield* Effect.all([
+            Deferred.await(exceedsOnTimeLaunched),
+            Deferred.await(consumesOnTimeLaunched),
+          ]);
+
+          const [exceeds, consumes, onceExpired] = yield* Effect.all([
+            service.findSettled(exceedsGraceId),
+            service.findSettled(consumesRemainingId),
+            service.findSettled(onceConsumesId),
+          ]);
+          expect(exceeds?.runCount).toBe(1);
+          expect(exceeds?.lastRunStatus).toBe("succeeded");
+          expect(exceeds?.nextRunAt).toBe("2026-07-01T09:07:00.000Z");
+          expect(consumes?.runCount).toBe(1);
+          expect(consumes?.lastRunStatus).toBe("succeeded");
+          expect(consumes?.nextRunAt).toBe("2026-07-01T09:07:00.000Z");
+          expect(onceExpired?.runCount).toBe(0);
+          expect(onceExpired?.nextRunAt).toBeNull();
+        }),
+      );
+
+      expect(yield* Ref.get(launches)).toHaveLength(2);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("chunks very long spread delays to stay within Node's 32-bit timer limit", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+    const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+    const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+    const launched = yield* Deferred.make<void>();
+
+    const serviceLayer = makeScheduledTaskServiceLayer({
+      scheduler: {
+        register: (name, work) =>
+          name !== "scheduled-tasks"
+            ? Effect.void
+            : Effect.context<Effect.Services<typeof work>>().pipe(
+                Effect.flatMap((context) =>
+                  Ref.set(runDueWork, work.pipe(Effect.provideContext(context), Effect.ignore)),
+                ),
+              ),
+      },
+      decorateLaunch: (real) => ({
+        ...real,
+        isNonGitProject: () => Effect.succeed(false),
+        launch: (input) =>
+          Ref.update(launches, (items) => [...items, input.title]).pipe(
+            Effect.tap(() => Deferred.succeed(launched, undefined)),
+            Effect.as(makeStubLaunchResult(ThreadId.make("thread-very-long-spread"), input)),
+          ),
+      }),
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      // Deterministic FNV-1a spreadDelayMs for missed-spread-2 with spreadMs=3_000_000_000 is 2_908_837_972ms.
+      const taskId = ScheduledTaskId.make("scheduled-task:missed-spread-2");
+      const maxNodeTimerMs = 2_147_483_647;
+      const expectedSpreadMs = 2_908_837_972;
+
+      yield* service.upsert(
+        yield* decodeUpsertInput({
+          id: taskId,
+          title: "Very long spread once",
+          prompt: "Run once after long spread.",
+          enabled: true,
+          projectId: ProjectId.make("project-very-long-spread"),
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          schedule: {
+            type: "once",
+            runAt: "2026-07-01T09:01:00.000Z",
+            missedRunPolicy: {
+              graceMs: 4_000_000_000,
+              spreadMs: 3_000_000_000,
+              coalescePolicy: "latest",
+            },
+          },
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:02:00.000Z"));
+      yield* Effect.flatten(Ref.get(runDueWork));
+
+      const firstSleepState = yield* TestClock.testClockWith((clock) =>
+        Effect.sync(() => clock.stateUnsafe()),
+      );
+      expect(firstSleepState.sleeps.length).toBeGreaterThan(0);
+      for (const [wakeAt] of firstSleepState.sleeps) {
+        expect(wakeAt - firstSleepState.timestamp).toBeLessThanOrEqual(maxNodeTimerMs);
+      }
+
+      yield* TestClock.adjust(Duration.millis(maxNodeTimerMs));
+      expect(yield* Ref.get(launches)).toEqual([]);
+
+      yield* TestClock.adjust(Duration.millis(expectedSpreadMs - maxNodeTimerMs));
+      yield* Deferred.await(launched);
+      const settled = yield* service.findSettled(taskId);
+      expect(settled?.runCount).toBe(1);
+      expect(settled?.nextRunAt).toBeNull();
+    }).pipe(Effect.provide(serviceLayer));
+  }),
+);
+
+it.effect(
+  "recovers opted-in fixed_time tasks using missedRunPolicy.graceMs without replaying accepted receipts",
+  () =>
+    Effect.gen(function* () {
+      const at = (hour: number, minute: number, second: number, day = 1) =>
+        DateTime.makeZonedUnsafe(
+          { year: 2026, month: 7, day, hour, minute, second, millisecond: 0 },
+          { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+        );
+      const isoUtc = (value: DateTime.DateTime) => DateTime.formatIso(DateTime.toUtc(value));
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(8, 0, 0, 1)));
+
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const day1Launched = yield* Deferred.make<void>();
+      const day4Launched = yield* Deferred.make<void>();
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.updateAndGet(launches, (items) => [...items, input.title]).pipe(
+                      Effect.tap((items) => {
+                        const count = items.filter((title) => title === "Fixed crash no receipt").length;
+                        if (count === 1) return Deferred.succeed(day1Launched, undefined);
+                        if (count === 2) return Deferred.succeed(day4Launched, undefined);
+                        return Effect.void;
+                      }),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make(`thread-${input.title}`), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      const noReceiptId = ScheduledTaskId.make("scheduled-task:fixed-crash-no-receipt");
+      const withReceiptId = ScheduledTaskId.make("scheduled-task:fixed-crash-with-receipt");
+      const shortGraceId = ScheduledTaskId.make("scheduled-task:fixed-crash-short-grace");
+      const base = {
+        prompt: "Recover fixed time task.",
+        enabled: true,
+        projectId: ProjectId.make("project-fixed-crash-recovery"),
+        workspaceStrategy: { type: "root" as const },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+      };
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          for (const entry of [
+            {
+              id: noReceiptId,
+              title: "Fixed crash no receipt",
+              graceMs: 3_600_000,
+            },
+            {
+              id: withReceiptId,
+              title: "Fixed crash with receipt",
+              graceMs: 3_600_000,
+            },
+            {
+              id: shortGraceId,
+              title: "Fixed crash short grace",
+              graceMs: 60_000,
+            },
+          ]) {
+            yield* service.upsert(
+              yield* decodeUpsertInput({
+                ...base,
+                id: entry.id,
+                title: entry.title,
+                schedule: {
+                  type: "fixed_time",
+                  timeOfDay: "09:00",
+                  missedRunPolicy: {
+                    graceMs: entry.graceMs,
+                    spreadMs: 0,
+                    coalescePolicy: "latest",
+                  },
+                },
+              }),
+            );
+          }
+        }),
+      );
+
+      // Simulate server crash mid-run at 09:00:01; only withReceiptId had its dispatch accepted.
+      const day1StartedAt = at(9, 0, 1, 1);
+      const day1StartedAtIso = isoUtc(day1StartedAt);
+      yield* sql`
+        UPDATE scheduled_tasks
+        SET last_run_status = 'running', last_run_at = ${day1StartedAtIso}
+        WHERE task_id IN (${noReceiptId}, ${withReceiptId}, ${shortGraceId})
+      `;
+      yield* sql`
+        INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+        VALUES (
+          ${`scheduled-task:${withReceiptId}:${DateTime.toEpochMillis(day1StartedAt)}:scheduled`},
+          'thread',
+          'thread:fixed-receipt',
+          'thread.launch',
+          ${day1StartedAtIso},
+          1,
+          'accepted',
+          NULL
+        )
+      `;
+
+      // Restart 30 minutes later: inside 1h grace, outside legacy 10m grace and 1m short grace.
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(9, 30, 0, 1)));
+      const day1 = yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* TestClock.adjust("6 seconds");
+          yield* Deferred.await(day1Launched);
+          const [noReceipt, withReceipt, shortGrace] = yield* Effect.all([
+            service.findSettled(noReceiptId),
+            service.findSettled(withReceiptId),
+            service.findSettled(shortGraceId),
+          ]);
+          return { noReceipt, withReceipt, shortGrace };
+        }),
+      );
+
+      expect(yield* Ref.get(launches)).toEqual(["Fixed crash no receipt"]);
+      expect(day1.noReceipt?.runCount).toBe(1);
+      expect(day1.noReceipt?.nextRunAt).toBe(isoUtc(at(9, 0, 0, 2)));
+      expect(day1.withReceipt?.runCount).toBe(1);
+      expect(day1.withReceipt?.nextRunAt).toBe(isoUtc(at(9, 0, 0, 2)));
+      expect(day1.shortGrace?.nextRunAt).toBe(isoUtc(at(9, 0, 0, 2)));
+
+      // Crash during Day 2, stay off across Day 3, restart 30m into Day 4's slot (within 1h grace).
+      const day2StartedAtIso = isoUtc(at(9, 0, 1, 2));
+      yield* sql`
+        UPDATE scheduled_tasks
+        SET last_run_status = 'running', last_run_at = ${day2StartedAtIso}
+        WHERE task_id = ${noReceiptId}
+      `;
+      yield* TestClock.setTime(DateTime.toEpochMillis(at(9, 30, 0, 4)));
+      const day4 = yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* TestClock.adjust("6 seconds");
+          yield* Deferred.await(day4Launched);
+          return yield* service.findSettled(noReceiptId);
+        }),
+      );
+
+      expect(yield* Ref.get(launches)).toEqual([
+        "Fixed crash no receipt",
+        "Fixed crash no receipt",
+      ]);
+      expect(day4?.nextRunAt).toBe(isoUtc(at(9, 0, 0, 5)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
