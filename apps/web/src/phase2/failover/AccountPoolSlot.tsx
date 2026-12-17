@@ -7,7 +7,6 @@ import {
   type FailoverStatusInput,
   type ProviderDriverKind,
   type ProviderInstanceId,
-  type SwitchHumanAccountInput,
   type SwitchHumanAccountResult,
   type ThreadId,
   AccountHandleId,
@@ -30,11 +29,15 @@ import {
   type Phase2AccountPool,
   type Phase2Command,
   type Phase2PoolAccount,
+  type Phase2SwitchHumanAccountInput,
 } from "../phase2UiState";
 
 export interface AccountPoolCommands {
   readonly getStatus: Phase2Command<FailoverStatusInput, FailoverStatus>;
-  readonly switchHumanAccount: Phase2Command<SwitchHumanAccountInput, SwitchHumanAccountResult>;
+  readonly switchHumanAccount: Phase2Command<
+    Phase2SwitchHumanAccountInput,
+    SwitchHumanAccountResult
+  >;
 }
 
 /** An enabled provider instance in the slot's environment; its id is the failover handle. */
@@ -43,7 +46,11 @@ export interface AccountPoolInstance {
   readonly driver: ProviderDriverKind;
   /** Opaque, user-facing name; never an email or instance id. */
   readonly label: string;
+  /** The shown thread's current instance; Release stays off unless live status pins this one. */
+  readonly active?: boolean;
 }
+
+type ReleaseGuard = Pick<Phase2SwitchHumanAccountInput, "expectedEpoch" | "expectedHandleId">;
 
 interface AccountPoolSlotProps {
   readonly environmentId: EnvironmentId;
@@ -174,7 +181,7 @@ function SeededAccountPoolRow(props: {
       pool={pool}
       readOnly={props.readOnly}
       commands={props.commands}
-      onReleased={(activeHandleId) =>
+      onReleased={(_target, { activeHandleId }) =>
         // The server binds the thread to the target as the new human pin, so mirror that.
         updatePool(registry, pool, {
           state: "BOUND",
@@ -245,21 +252,39 @@ function DerivedAccountPoolRow(props: {
   );
   if (status === null) return null;
   const pool = poolFromStatus(props.environmentId, props.threadId, props.instances, status);
+  const activeInstance = props.instances.find((instance) => instance.active);
+  const pinMatchesThread =
+    activeInstance === undefined ||
+    AccountHandleId.make(activeInstance.instanceId) === pool.pinnedHandleId;
   return (
     <AccountPoolRow
       pool={pool}
-      // A running turn or a status without a human pin leaves Release disabled.
-      readOnly={props.readOnly || status.activeRunId !== null}
+      // A running turn, or a pin other than the thread's current instance, disables Release.
+      readOnly={props.readOnly || status.activeRunId !== null || !pinMatchesThread}
       commands={props.commands}
-      onReleased={(activeHandleId, result) =>
+      guard={
+        pool.pinnedHandleId === null
+          ? undefined
+          : { expectedEpoch: status.accountEpoch, expectedHandleId: pool.pinnedHandleId }
+      }
+      onReleased={(target, result) => {
+        // Only a fresh answer for this thread on the requested account changes what is shown.
+        if (
+          result.threadId !== props.threadId ||
+          result.activeHandleId !== target ||
+          result.accountEpoch <= status.accountEpoch ||
+          result.humanFloorEpoch > result.accountEpoch
+        ) {
+          return;
+        }
         setStatus({
           ...status,
           state: "BOUND",
-          activeHandleId,
+          activeHandleId: result.activeHandleId,
           accountEpoch: result.accountEpoch,
           humanFloorEpoch: result.humanFloorEpoch,
-        })
-      }
+        });
+      }}
     />
   );
 }
@@ -268,7 +293,9 @@ function AccountPoolRow(props: {
   readonly pool: Phase2AccountPool;
   readonly readOnly: boolean;
   readonly commands: AccountPoolCommands;
-  readonly onReleased: (activeHandleId: AccountHandleId, result: SwitchHumanAccountResult) => void;
+  /** Live pools fence Release on the pin they showed so a moved pin is never released blind. */
+  readonly guard?: ReleaseGuard | undefined;
+  readonly onReleased: (target: AccountHandleId, result: SwitchHumanAccountResult) => void;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -293,11 +320,12 @@ function AccountPoolRow(props: {
         providerDriver: pool.providerDriver,
         targetHandleId: target,
         activeRunId: pool.activeRunId ?? null,
+        ...props.guard,
       },
     });
     setReleasing(false);
     if (!AsyncResult.isSuccess(result)) return;
-    props.onReleased(result.value.activeHandleId, result.value);
+    props.onReleased(target, result.value);
   };
   const formatReset = (iso: string) =>
     formatUpcomingTimestamp(iso, timestampFormat, undefined, undefined, resolve);

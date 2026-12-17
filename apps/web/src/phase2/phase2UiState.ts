@@ -1,5 +1,6 @@
 import type { AtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type {
+  AccountEpoch,
   AccountHandleId,
   EffectClass,
   EnvironmentId,
@@ -13,6 +14,7 @@ import type {
   ScheduledTaskId,
   ScopedSearchHit,
   ScopedSearchResult,
+  SwitchHumanAccountInput,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -26,6 +28,12 @@ export interface Phase2Command<Input, Success> extends AtomCommand<
   unknown
 > {
   readonly permissionAtom: (environmentId: EnvironmentId | null) => Atom.Atom<boolean>;
+}
+
+/** The server fences Release on the epoch and pin the client last saw (contract pending). */
+export interface Phase2SwitchHumanAccountInput extends SwitchHumanAccountInput {
+  readonly expectedEpoch?: AccountEpoch;
+  readonly expectedHandleId?: AccountHandleId;
 }
 
 export interface Phase2PastSessionHit extends ScopedSearchHit {

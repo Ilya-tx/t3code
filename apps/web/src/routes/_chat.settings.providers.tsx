@@ -60,6 +60,7 @@ function SettingsProvidersRoute() {
             !threadFollowsConnection(shell) &&
             (shell.runtime?.activeRunId ?? null) === null &&
             (shell.limitRecovery ?? null) === null,
+          activeInstanceId: shell.runtime?.providerInstanceId ?? shell.modelSelection.instanceId,
         }
       : undefined;
   return (

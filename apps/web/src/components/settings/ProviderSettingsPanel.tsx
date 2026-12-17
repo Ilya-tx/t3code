@@ -193,6 +193,45 @@ export interface AccountPoolThread {
   readonly projectId: ProjectId;
   /** Idle with no active run; otherwise its pool stays read-only. */
   readonly idle: boolean;
+  /** The instance the thread runs on now; only its driver's pool shows. */
+  readonly activeInstanceId: ProviderInstanceId;
+}
+
+/** A thread's pool is its current driver's project-enabled instances, marked with the active one. */
+function resolveAccountPoolInstances(
+  rows: ReadonlyArray<{
+    readonly instanceId: ProviderInstanceId;
+    readonly explicitInstance: ProviderInstanceConfig | undefined;
+    readonly driver: ProviderDriverKind;
+  }>,
+  settings: UnifiedSettings,
+  poolThread: AccountPoolThread | undefined,
+) {
+  if (poolThread === undefined) {
+    return {
+      unproven: false,
+      instances: accountPoolInstances(
+        rows.filter((row) =>
+          resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver }),
+        ),
+      ),
+    };
+  }
+  const enabled = rows.filter((row) =>
+    resolveProjectProviderInstanceEnabled(settings, poolThread.projectId, row.instanceId),
+  );
+  const active = enabled.find((row) => row.instanceId === poolThread.activeInstanceId);
+  // Without the thread's own instance in scope nothing proves which pin Release would move.
+  if (active === undefined) {
+    return { unproven: true, instances: [] };
+  }
+  return {
+    unproven: false,
+    instances: accountPoolInstances(enabled.filter((row) => row.driver === active.driver)).map(
+      (instance) =>
+        instance.instanceId === active.instanceId ? { ...instance, active: true } : instance,
+    ),
+  };
 }
 
 async function confirmProviderInstanceRemoval(
@@ -879,6 +918,7 @@ export function EnvironmentProviderSettings({
     }
   }
 
+  const poolInstances = resolveAccountPoolInstances(rows, settings, poolThread);
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
     selectedInstanceId === targetInstanceId &&
@@ -1229,19 +1269,9 @@ export function EnvironmentProviderSettings({
       />
       <Phase2ProviderSettingsSlot
         environmentId={environmentId}
-        readOnly={readOnly || poolThread?.idle === false}
+        readOnly={readOnly || poolThread?.idle === false || poolInstances.unproven}
         threadId={poolThread?.threadId}
-        instances={accountPoolInstances(
-          rows.filter((row) =>
-            poolThread === undefined
-              ? resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver })
-              : resolveProjectProviderInstanceEnabled(
-                  settings,
-                  poolThread.projectId,
-                  row.instanceId,
-                ),
-          ),
-        )}
+        instances={poolInstances.instances}
       />
 
       {/* The server drops text generators under a provider allow-list. */}
