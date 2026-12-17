@@ -137,10 +137,22 @@ const make = Effect.gen(function* () {
         Effect.orDie,
         Effect.map((tag) => SecretRef.make(`${SECRET_REF_PREFIX}${Hex.encode(tag).slice(0, 32)}`)),
       );
+  // Serialize store mutations on secret-request entries so concurrent consumers, answer
+  // cleanups, and expiry sweeps cannot interleave reads, removals, and batch rollbacks.
+  const consumeLock = yield* Semaphore.make(1);
+  const removeLogged = (name: string) =>
+    store.remove(name).pipe(
+      Effect.as(true),
+      Effect.catch((error) =>
+        Effect.logWarning("Could not delete a secret request value", {
+          errorTag: error._tag,
+        }).pipe(Effect.as(false)),
+      ),
+    );
   const removeAnswered = (threadId: ThreadId, item: SecretRequestItem) =>
     Effect.forEach(fieldNames(item), (field) =>
       refFor(threadId, item.id, field).pipe(Effect.flatMap((ref) => removeLogged(storeName(ref)))),
-    );
+    ).pipe(consumeLock.withPermits(1));
 
   const readReference = Effect.fn("SecretRequests.readReference")(function* (
     reference: SecretReference,
@@ -264,18 +276,6 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const removeLogged = (name: string) =>
-    store.remove(name).pipe(
-      Effect.as(true),
-      Effect.catch((error) =>
-        Effect.logWarning("Could not delete a secret request value", {
-          errorTag: error._tag,
-        }).pipe(Effect.as(false)),
-      ),
-    );
-
-  // Serialize get/remove so concurrent consumers cannot read the same one-use ref.
-  const consumeLock = yield* Semaphore.make(1);
   const consume: SecretRequests["Service"]["consume"] = (input) =>
     consumeRef(input).pipe(
       consumeLock.withPermits(1),
@@ -286,28 +286,47 @@ const make = Effect.gen(function* () {
       Effect.withSpan("SecretRequests.consume"),
     );
 
-  /** A live ref's value, left in the store. */
-  const readRef = Effect.fn("SecretRequests.readRef")(function* (input: {
+  type ValidatedRef = {
+    readonly ref: SecretRef;
+    readonly name: string;
+    readonly rawBytes: Uint8Array;
+    readonly value: string;
+    readonly savedAt: number;
+  };
+
+  /** A live ref's validated entry, left in the store. */
+  const readStoredRef = Effect.fn("SecretRequests.readRef")(function* (input: {
     readonly ref: SecretRef;
     readonly projectId: ProjectId;
   }) {
     if (!REF_PATTERN.test(input.ref))
       return yield* new SecretRequestError({ reason: "invalid_ref" });
+    const name = storeName(input.ref);
     const stored = yield* store
-      .get(storeName(input.ref))
+      .get(name)
       .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "read_failed", cause })));
-    const decoded = Option.flatMap(stored, (bytes) =>
-      decodeStored(new TextDecoder().decode(bytes)),
-    );
+    if (Option.isNone(stored)) {
+      return yield* new SecretRequestError({ reason: "ref_unavailable" });
+    }
+    const decoded = decodeStored(new TextDecoder().decode(stored.value));
     if (Option.isNone(decoded) || decoded.value.projectId !== input.projectId) {
       return yield* new SecretRequestError({ reason: "ref_unavailable" });
     }
     if ((yield* Clock.currentTimeMillis) - decoded.value.savedAt > SECRET_REF_TTL_MS) {
-      yield* removeLogged(storeName(input.ref));
+      yield* removeLogged(name);
       return yield* new SecretRequestError({ reason: "ref_expired" });
     }
-    return decoded.value.value;
+    return {
+      ref: input.ref,
+      name,
+      rawBytes: stored.value,
+      value: decoded.value.value,
+      savedAt: decoded.value.savedAt,
+    } satisfies ValidatedRef;
   });
+
+  const readRef = (input: { readonly ref: SecretRef; readonly projectId: ProjectId }) =>
+    readStoredRef(input).pipe(Effect.map((entry) => entry.value));
 
   const consumeRef = Effect.fn("SecretRequests.consumeRef")(function* (input: {
     readonly ref: SecretRef;
@@ -322,6 +341,38 @@ const make = Effect.gen(function* () {
     return value;
   });
 
+  // Single-pass rollback for an undelivered batch while `consumeLock` is held: skips expired or
+  // present entries and uses exclusive `create` so superseded secrets are never overwritten.
+  // ServerSecretStore lacks multi-key transactions and existence-reporting remove, so out-of-band
+  // external deletions bypassing SecretRequests cannot be distinguished.
+  const restoreRemoved = Effect.fn("SecretRequests.restoreRemoved")(function* (
+    entries: ReadonlyArray<ValidatedRef>,
+  ) {
+    if (entries.length === 0) return;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry === undefined) continue;
+      if ((yield* Clock.currentTimeMillis) - entry.savedAt > SECRET_REF_TTL_MS) continue;
+      const absent = yield* store.get(entry.name).pipe(
+        Effect.map(Option.isNone),
+        Effect.catch((error) =>
+          Effect.logWarning("Could not inspect a secret request value before batch rollback", {
+            errorTag: error._tag,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+      if (!absent) continue;
+      yield* store.create(entry.name, entry.rawBytes).pipe(
+        Effect.catchIf(ServerSecretStore.isSecretAlreadyExistsError, () => Effect.void),
+        Effect.catch((error) =>
+          Effect.logWarning("Could not restore a secret request value after batch failure", {
+            errorTag: error._tag,
+          }),
+        ),
+      );
+    }
+  });
+
   const consumeMany: NonNullable<SecretRequests["Service"]["consumeMany"]> = Effect.fn(
     "SecretRequests.consumeMany",
   )(
@@ -332,20 +383,39 @@ const make = Effect.gen(function* () {
       }
       // Validate and read every project-bound ref before deleting any so a missing,
       // wrong-project, or expired ref never partially burns earlier one-use refs.
+      const entries: Array<ValidatedRef> = [];
       const resolved = new Map<SecretRef, string>();
       for (const ref of uniqueRefs) {
-        const value = yield* readRef({ ref, projectId: input.projectId });
-        if (value.length === 0) {
+        const entry = yield* readStoredRef({ ref, projectId: input.projectId });
+        if (entry.value.length === 0) {
           return yield* new SecretRequestError({ reason: "ref_unavailable" });
         }
-        resolved.set(ref, value);
+        entries.push(entry);
+        resolved.set(ref, entry.value);
       }
-      for (const ref of uniqueRefs) {
-        if (!(yield* removeLogged(storeName(ref)))) {
-          return yield* new SecretRequestError({ reason: "consume_failed" });
-        }
-      }
-      return resolved as ReadonlyMap<SecretRef, string>;
+      // Once the final remove succeeds, return uninterruptibly so delivered values are never
+      // restored; any earlier failure or cancellation rolls back only undelivered entries.
+      return yield* Effect.uninterruptibleMask((restore) => {
+        const removed: Array<ValidatedRef> = [];
+        let inFlight: ValidatedRef | undefined = undefined;
+        return Effect.gen(function* () {
+          for (const entry of entries) {
+            yield* restore(Effect.void);
+            inFlight = entry;
+            const ok = yield* restore(removeLogged(entry.name));
+            inFlight = undefined;
+            if (!ok) {
+              return yield* new SecretRequestError({ reason: "consume_failed" });
+            }
+            removed.push(entry);
+          }
+          return resolved as ReadonlyMap<SecretRef, string>;
+        }).pipe(
+          Effect.onError(() =>
+            restoreRemoved(inFlight === undefined ? removed : [...removed, inFlight]),
+          ),
+        );
+      });
     },
     consumeLock.withPermits(1),
     Effect.tap(() => Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "used" })),
@@ -447,19 +517,23 @@ const make = Effect.gen(function* () {
 
   const sweepExpired = Effect.gen(function* () {
     if (store.directory === undefined) return;
-    const now = yield* Clock.currentTimeMillis;
     const names = (yield* fileSystem.readDirectory(store.directory)).flatMap((file) => {
       const match = STORE_NAME_PATTERN.exec(file);
       return match?.[1] === undefined ? [] : [match[1]];
     });
     let removed = 0;
     for (const name of names) {
-      const stored = yield* store.get(name).pipe(Effect.orElseSucceed(Option.none));
-      const decoded = Option.flatMap(stored, (bytes) =>
-        decodeStored(new TextDecoder().decode(bytes)),
-      );
-      if (Option.isSome(decoded) && now - decoded.value.savedAt <= SECRET_REF_TTL_MS) continue;
-      if (yield* removeLogged(name)) removed += 1;
+      const removedEntry = yield* Effect.gen(function* () {
+        const stored = yield* store.get(name).pipe(Effect.orElseSucceed(Option.none));
+        if (Option.isNone(stored)) return false;
+        const decoded = decodeStored(new TextDecoder().decode(stored.value));
+        const now = yield* Clock.currentTimeMillis;
+        if (Option.isSome(decoded) && now - decoded.value.savedAt <= SECRET_REF_TTL_MS) {
+          return false;
+        }
+        return yield* removeLogged(name);
+      }).pipe(consumeLock.withPermits(1));
+      if (removedEntry) removed += 1;
     }
     yield* Effect.annotateCurrentSpan({ "secret_request.expired_removed": removed });
   }).pipe(
