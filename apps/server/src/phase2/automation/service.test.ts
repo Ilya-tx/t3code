@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   AutomationEventId,
   type IngestAutomationEventInput,
+  PHASE2_JOB_MEMORY_MAX_BYTES,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -985,6 +986,138 @@ describe("AutomationTriggerService regression suite", () => {
           AutomationEventId.make(`missed:${mutatedScheduleTask}:${expectedUpdatedSlot}`),
         );
         expect(enqueued).toHaveLength(4);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "readJobMemory supports metadataOnly without reading content_md and blocks orphan reads and writes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const taskId = ScheduledTaskId.make("task:memory-metadata");
+        const emptyTaskId = ScheduledTaskId.make("task:memory-empty");
+        const disabledTaskId = ScheduledTaskId.make("task:memory-disabled");
+        const missingTaskId = ScheduledTaskId.make("task:memory-missing");
+        const orphanTaskId = ScheduledTaskId.make("task:memory-orphan");
+
+        yield* seedTask({ taskId, enabled: true });
+        yield* seedTask({ taskId: emptyTaskId, enabled: true });
+        yield* seedTask({ taskId: disabledTaskId, enabled: false });
+
+        const orphanUpdatedAt = DateTime.formatIso(BASE_TIME);
+        yield* sql`
+          INSERT INTO phase2_job_memories (task_id, content_md, byte_len, updated_at)
+          VALUES (${orphanTaskId}, ${"# Orphan secret"}, ${15}, ${orphanUpdatedAt})
+        `;
+
+        const observedQueries: Array<string> = [];
+        const observedSql = new Proxy(sql, {
+          apply: (target, thisArg: unknown, argArray: ReadonlyArray<unknown>): unknown => {
+            const first = argArray[0];
+            if (Array.isArray(first)) {
+              observedQueries.push(first.map(String).join("?"));
+            }
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        });
+        const automationLayer = AutomationService.layer.pipe(
+          Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, observedSql)),
+        );
+
+        const body = "# Ops notes\n- status: green ✓\n";
+        const expectedBytes = new TextEncoder().encode(body).byteLength;
+
+        yield* Effect.gen(function* () {
+          const automation = yield* AutomationService.AutomationTriggerService;
+
+          const written = yield* automation.writeJobMemory({ taskId, contentMd: body });
+          expect(written.byteLen).toBe(expectedBytes);
+          yield* automation.writeJobMemory({ taskId: disabledTaskId, contentMd: body });
+
+          observedQueries.length = 0;
+          const meta = yield* automation.readJobMemory({ taskId, metadataOnly: true });
+          expect(meta).toEqual({
+            taskId,
+            contentMd: "",
+            byteLen: expectedBytes,
+            maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+            updatedAt: written.updatedAt,
+          });
+          expect(observedQueries.length).toBeGreaterThan(0);
+          expect(observedQueries.some((query) => /\bcontent_md\b/i.test(query))).toBe(false);
+
+          observedQueries.length = 0;
+          const full = yield* automation.readJobMemory({ taskId });
+          expect(full).toEqual({
+            taskId,
+            contentMd: body,
+            byteLen: expectedBytes,
+            maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+            updatedAt: written.updatedAt,
+          });
+          expect(observedQueries.some((query) => /\bcontent_md\b/i.test(query))).toBe(true);
+
+          const fullExplicit = yield* automation.readJobMemory({ taskId, metadataOnly: false });
+          expect(fullExplicit).toEqual(full);
+
+          const emptyMeta = yield* automation.readJobMemory({
+            taskId: emptyTaskId,
+            metadataOnly: true,
+          });
+          expect(emptyMeta).toMatchObject({
+            taskId: emptyTaskId,
+            contentMd: "",
+            byteLen: 0,
+            maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+          });
+
+          const disabledMeta = yield* automation.readJobMemory({
+            taskId: disabledTaskId,
+            metadataOnly: true,
+          });
+          expect(disabledMeta).toMatchObject({
+            taskId: disabledTaskId,
+            contentMd: "",
+            byteLen: expectedBytes,
+            maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+          });
+
+          for (const candidate of [missingTaskId, orphanTaskId]) {
+            expect(
+              yield* automation.readJobMemory({ taskId: candidate }).pipe(Effect.flip),
+            ).toMatchObject({
+              _tag: "AutomationDisabledError",
+              taskId: candidate,
+            });
+            expect(
+              yield* automation
+                .readJobMemory({ taskId: candidate, metadataOnly: true })
+                .pipe(Effect.flip),
+            ).toMatchObject({
+              _tag: "AutomationDisabledError",
+              taskId: candidate,
+            });
+            expect(
+              yield* automation
+                .writeJobMemory({ taskId: candidate, contentMd: "must not persist" })
+                .pipe(Effect.flip),
+            ).toMatchObject({
+              _tag: "AutomationDisabledError",
+              taskId: candidate,
+            });
+          }
+        }).pipe(Effect.provide(automationLayer));
+
+        const missingRows = yield* sql<{ readonly task_id: string }>`
+          SELECT task_id FROM phase2_job_memories WHERE task_id = ${missingTaskId}
+        `;
+        expect(missingRows).toEqual([]);
+
+        const orphanRows = yield* sql<{ readonly content_md: string }>`
+          SELECT content_md FROM phase2_job_memories WHERE task_id = ${orphanTaskId}
+        `;
+        expect(orphanRows).toEqual([{ content_md: "# Orphan secret" }]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

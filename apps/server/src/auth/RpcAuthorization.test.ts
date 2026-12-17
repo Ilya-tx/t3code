@@ -1,4 +1,6 @@
 import {
+  AccountEpoch,
+  AccountHandleId,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -11,6 +13,7 @@ import {
   ProviderInstanceId,
   ProjectId,
   IssueTrackerKind,
+  ScheduledTaskId,
   SecretProviderId,
   ThreadId,
   TurnItemId,
@@ -957,5 +960,165 @@ it.effect("requires provider management to send /logout through chat", () =>
       "kept-attachments-edit",
       "manager",
     ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "requires both provider management and orchestration operate for human account failover switches",
+  () =>
+    Effect.gen(function* () {
+      const tested = [
+        WS_METHODS.phase2FailoverGetStatus,
+        WS_METHODS.phase2FailoverSwitchHumanAccount,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      const handled: Array<string> = [];
+      const handlers = Layer.mergeAll(
+        group.toLayerHandler(WS_METHODS.phase2FailoverGetStatus, ({ threadId, providerDriver }) =>
+          Effect.sync(() => {
+            handled.push("status");
+            return {
+              threadId,
+              providerDriver,
+              activeHandleId: null,
+              accountEpoch: AccountEpoch.make(0),
+              humanFloorEpoch: AccountEpoch.make(0),
+              activeRunId: null,
+              state: "BOUND" as const,
+              cooldowns: [],
+              updatedAt: "2026-06-01T12:00:00.000Z",
+            };
+          }),
+        ),
+        group.toLayerHandler(
+          WS_METHODS.phase2FailoverSwitchHumanAccount,
+          ({ threadId, targetHandleId }) =>
+            Effect.sync(() => {
+              handled.push("switch");
+              return {
+                threadId,
+                activeHandleId: targetHandleId,
+                accountEpoch: AccountEpoch.make(1),
+                humanFloorEpoch: AccountEpoch.make(1),
+              };
+            }),
+        ),
+      );
+      const clientWith = (...scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(scopes))),
+        );
+      const input = {
+        threadId: ThreadId.make("thread-failover-auth"),
+        providerDriver: ProviderDriverKind.make("claudeAgent"),
+        targetHandleId: AccountHandleId.make("acct-1"),
+        activeRunId: null,
+      };
+
+      const providerManagerOnly = yield* clientWith(AuthProvidersManageScope);
+      expect(
+        yield* providerManagerOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+
+      const operatorOnly = yield* clientWith(AuthOrchestrationOperateScope);
+      expect(
+        yield* operatorOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+      });
+
+      const readerOnly = yield* clientWith(AuthOrchestrationReadScope);
+      expect(
+        yield* readerOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthProvidersManageScope,
+      });
+      expect(handled).toEqual([]);
+
+      // Reading failover status remains available to read-only sessions.
+      yield* readerOnly[WS_METHODS.phase2FailoverGetStatus]({
+        threadId: input.threadId,
+        providerDriver: input.providerDriver,
+      });
+      expect(handled).toEqual(["status"]);
+
+      const authorized = yield* clientWith(
+        AuthProvidersManageScope,
+        AuthOrchestrationOperateScope,
+      );
+      yield* authorized[WS_METHODS.phase2FailoverSwitchHumanAccount](input);
+      expect(handled).toEqual(["status", "switch"]);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("keeps automation job memory WS reads behind orchestration operate scope", () =>
+  Effect.gen(function* () {
+    expect(requiredScopeForRpcMethod(WS_METHODS.phase2AutomationReadJobMemory)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.phase2AutomationReadJobMemory
+        > => tag !== WS_METHODS.phase2AutomationReadJobMemory,
+      ),
+    );
+    const handled: Array<boolean | undefined> = [];
+    const handler = group.toLayerHandler(
+      WS_METHODS.phase2AutomationReadJobMemory,
+      ({ taskId, metadataOnly }) =>
+        Effect.sync(() => {
+          handled.push(metadataOnly);
+          return {
+            taskId,
+            contentMd: metadataOnly ? "" : "notes",
+            byteLen: 5,
+            maxBytes: 32_768,
+            updatedAt: "2026-06-01T12:00:00.000Z",
+          };
+        }),
+    );
+    const clientWith = (...scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer(scopes))),
+      );
+    const taskId = ScheduledTaskId.make("task:auth-memory");
+
+    const reader = yield* clientWith(AuthOrchestrationReadScope);
+    for (const payload of [
+      { taskId },
+      { taskId, metadataOnly: false },
+      { taskId, metadataOnly: true },
+    ]) {
+      expect(
+        yield* reader[WS_METHODS.phase2AutomationReadJobMemory](payload).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+    }
+    expect(handled).toEqual([]);
+
+    const operator = yield* clientWith(AuthOrchestrationOperateScope);
+    yield* operator[WS_METHODS.phase2AutomationReadJobMemory]({ taskId });
+    yield* operator[WS_METHODS.phase2AutomationReadJobMemory]({ taskId, metadataOnly: false });
+    yield* operator[WS_METHODS.phase2AutomationReadJobMemory]({ taskId, metadataOnly: true });
+    expect(handled).toEqual([undefined, false, true]);
   }).pipe(Effect.scoped),
 );
