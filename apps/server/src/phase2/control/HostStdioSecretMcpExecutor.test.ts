@@ -370,6 +370,7 @@ describe("HostStdioSecretMcpExecutor", () => {
         });
 
         const controlLayer = Phase2Layers.layerControl.pipe(
+          Layer.provide(HostStdioSecretMcpExecutor.layer),
           Layer.provideMerge(
             Layer.mergeAll(
               SqlitePersistence.layerMemory,
