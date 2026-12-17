@@ -1,5 +1,6 @@
 import { CloudSpeechApiKey } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -42,6 +43,11 @@ export const layer = Layer.effect(
     const processes = yield* ProcessRunner.ProcessRunner;
     const platform = yield* HostProcess.Platform;
     const cached = yield* Ref.make(Option.none<Redacted.Redacted<string>>());
+    const retryAfter = yield* Ref.make(0);
+    const deferPrompt = Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) => Ref.set(retryAfter, now + 30_000)),
+      Effect.as(Option.none<Redacted.Redacted<string>>()),
+    );
     // One lookup at a time, so macOS never shows two Keychain prompts.
     const lookup = yield* Semaphore.make(1);
 
@@ -57,10 +63,12 @@ export const layer = Layer.effect(
               maxOutputBytes: 4_096,
             })
             .pipe(
-              Effect.map((result) =>
-                result.code === 0 ? usableKey(result.stdout) : Option.none(),
-              ),
-              Effect.orElseSucceed(() => Option.none()),
+              Effect.flatMap((result) => {
+                if (result.code === 0) return Effect.succeed(usableKey(result.stdout));
+                // A missing item can be added at any time. A denied prompt needs a cooldown.
+                return result.code === 44 ? Effect.succeedNone : deferPrompt;
+              }),
+              Effect.catch(() => deferPrompt),
             );
     const fromEnvironment = Effect.gen(function* () {
       return usableKey(yield* Config.String(ELEVENLABS_KEY_VARIABLE));
@@ -72,6 +80,9 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         const known = yield* Ref.get(cached);
         if (Option.isSome(known)) return known;
+        if ((yield* Clock.currentTimeMillis) < (yield* Ref.get(retryAfter))) {
+          return yield* fromEnvironment;
+        }
         const keychain = yield* fromKeychain;
         if (Option.isSome(keychain)) {
           yield* Ref.set(cached, keychain);

@@ -55,7 +55,7 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
                 SecretResolver.SecretResolver,
                 SecretResolver.SecretResolver.of({
                   read,
-                  label: () => Effect.succeed("Work"),
+                  label: () => Effect.succeed("private-vault-label"),
                   invalidate: () =>
                     Effect.sync(() => {
                       cached = undefined;
@@ -137,10 +137,11 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       expect(read).toHaveBeenCalledWith([reference]);
       expect(sentKey(upstream.mock.calls[2]?.[1])).toBe("resolved-fixture");
       resolved = undefined;
-      expect(yield* Effect.flip(transcribe())).toMatchObject({
-        provider,
-        reason: "unreadable-key",
-      });
+      const unreadable = yield* Effect.flip(transcribe());
+      expect(unreadable).toMatchObject({ provider, reason: "unreadable-key" });
+      expect(NodeUtil.inspect(unreadable, { depth: null, customInspect: false })).not.toContain(
+        "private-vault-label",
+      );
       expect(upstream).toHaveBeenCalledTimes(3);
     }),
 );
@@ -402,6 +403,10 @@ it.effect("never sends the stored-secret marker as a key", () =>
     // A settings value still holding the marker never reached the secret store.
     yield* service.setKey("elevenlabs", Redacted.make(STORED_SECRET_MARKER));
     expect((yield* service.configured).elevenlabs).toBe(false);
+    for (const provider of ["openai", "xai", "openrouter"] as const) {
+      yield* service.setKey(provider, Redacted.make(STORED_SECRET_MARKER));
+      expect((yield* service.configured)[provider]).toBe(false);
+    }
     const catalog = yield* service
       .synthesisModels("elevenlabs")
       .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));

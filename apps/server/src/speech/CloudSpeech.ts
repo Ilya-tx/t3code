@@ -451,8 +451,9 @@ export const layer = Layer.effect(
       }
       const saved = source.saved;
       if (isSecretReference(saved)) yield* resolver.invalidate([saved]);
+      // The resolver error can contain a private vault label. Speech needs only the failure kind.
       const key = yield* requireSettingsSecret(resolver, saved).pipe(
-        Effect.mapError((cause) => failure("unreadable-key", cause)),
+        Effect.mapError(() => failure("unreadable-key")),
       );
       if (!isApiKey(key)) return yield* Effect.fail(failure("unreadable-key"));
       return key;
@@ -472,9 +473,9 @@ export const layer = Layer.effect(
               machine: Option.isSome(machine),
             };
             return {
-              openai: Boolean(openai),
-              xai: Boolean(xai),
-              openrouter: Boolean(openrouter),
+              openai: savedCredential(openai) !== undefined,
+              xai: savedCredential(xai) !== undefined,
+              openrouter: savedCredential(openrouter) !== undefined,
               elevenlabs: elevenlabsKey.saved || elevenlabsKey.machine,
               elevenlabsKey,
             };

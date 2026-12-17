@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
 
 import * as ProcessRunner from "../processRunner.ts";
@@ -110,6 +111,26 @@ it.effect.each([
   return fake.isolated(
     Effect.gen(function* () {
       expect(Option.isNone(yield* (yield* fake.service).elevenlabs)).toBe(true);
+    }),
+  );
+});
+
+it.effect("does not repeatedly prompt a locked keychain, then notices a later unlock", () => {
+  let locked = true;
+  const fake = setup({
+    keychain: () => (locked ? keychainResult(1, "") : keychainResult(0, KEYCHAIN_KEY)),
+    environment: { ELEVENLABS_API_KEY: ENVIRONMENT_KEY },
+  });
+  return fake.isolated(
+    Effect.gen(function* () {
+      const machine = yield* fake.service;
+      expect(value(yield* machine.elevenlabs)).toBe(ENVIRONMENT_KEY);
+      expect(value(yield* machine.elevenlabs)).toBe(ENVIRONMENT_KEY);
+      expect(fake.keychain).toHaveBeenCalledTimes(1);
+      locked = false;
+      yield* TestClock.adjust("1 minute");
+      expect(value(yield* machine.elevenlabs)).toBe(KEYCHAIN_KEY);
+      expect(fake.keychain).toHaveBeenCalledTimes(2);
     }),
   );
 });
