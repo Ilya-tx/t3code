@@ -3,7 +3,11 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
-import { AuthOrchestrationReadScope } from "./auth.ts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+} from "./auth.ts";
 import { clientRpcRequiredScopes } from "./clientRpcPermissions.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
@@ -145,5 +149,63 @@ describe("WebSocket RPC contracts", () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  it("requires both provider management and orchestration operate for human account failover switches", () => {
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2FailoverSwitchHumanAccount, undefined)).toEqual(
+      [AuthProvidersManageScope, AuthOrchestrationOperateScope],
+    );
+    expect(
+      clientRpcRequiredScopes(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+        threadId: "thread-1",
+        providerDriver: "claudeAgent",
+        targetHandleId: "acct-1",
+        activeRunId: null,
+      }),
+    ).toEqual([AuthProvidersManageScope, AuthOrchestrationOperateScope]);
+
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2FailoverGetStatus, undefined)).toEqual([
+      AuthOrchestrationReadScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2AutomationIngestEvent, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2AutomationWriteJobMemory, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2AutomationDisable, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+  });
+
+  it("registers phase2.automation.readJobMemory with operate scope and optional metadataOnly flag", () => {
+    const rpc = WsRpcGroup.requests.get(WS_METHODS.phase2AutomationReadJobMemory);
+    if (rpc === undefined) throw new Error("phase2.automation.readJobMemory is not registered");
+
+    for (const payload of [
+      undefined,
+      { taskId: "task-1" },
+      { taskId: "task-1", metadataOnly: false },
+      { taskId: "task-1", metadataOnly: true },
+    ]) {
+      expect(clientRpcRequiredScopes(WS_METHODS.phase2AutomationReadJobMemory, payload)).toEqual([
+        AuthOrchestrationOperateScope,
+      ]);
+    }
+
+    const decodePayload = Schema.decodeUnknownExit(rpc.payloadSchema);
+    const plain = decodePayload({ taskId: "task-1" });
+    expect(Exit.isSuccess(plain) ? plain.value : null).toEqual({ taskId: "task-1" });
+    const metaTrue = decodePayload({ taskId: "task-1", metadataOnly: true });
+    expect(Exit.isSuccess(metaTrue) ? metaTrue.value : null).toEqual({
+      taskId: "task-1",
+      metadataOnly: true,
+    });
+    const metaFalse = decodePayload({ taskId: "task-1", metadataOnly: false });
+    expect(Exit.isSuccess(metaFalse) ? metaFalse.value : null).toEqual({
+      taskId: "task-1",
+      metadataOnly: false,
+    });
+    expect(Exit.isFailure(decodePayload({ taskId: "task-1", metadataOnly: "yes" }))).toBe(true);
   });
 });

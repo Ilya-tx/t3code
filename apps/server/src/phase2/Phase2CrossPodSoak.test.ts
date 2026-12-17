@@ -6,7 +6,10 @@ import {
   AccountHandleId,
   type AdapterFenceBoundary,
   type AdapterFenceToken,
+  type AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
   AuthSessionId,
   AutomationEventId,
   EffectiveAuthority,
@@ -20,12 +23,14 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ReadJobMemoryInput,
   RunId,
   type RuntimeMode,
   RuntimeRequestId,
   ScheduledTaskId,
   SecretRef,
   SecretRequestError,
+  type SwitchHumanAccountInput,
   ThreadId,
   WS_METHODS,
   WsRpcGroup,
@@ -1609,6 +1614,186 @@ describe("Phase 2 Wave 2A — Cross-Pod Chaos Soak, MCP Wiring & CLI Parity", ()
         Effect.provide(
           Phase2Layers.layer.pipe(
             Layer.provideMerge(makeSharedInfraLayer("phase2-ws-review-edges-")),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "WS enforces operate scope + metadataOnly for job memory reads and dual scope for failover account switches",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const projectId = ProjectId.make("project-ws-phase2-scopes");
+        const threadId = ThreadId.make("thread-ws-phase2-scopes");
+        const taskId = ScheduledTaskId.make("task-ws-phase2-memory");
+        const sessionId = AuthSessionId.make("session-ws-phase2-scopes");
+
+        yield* seedProject(projectId);
+        yield* seedThread({
+          threadId,
+          projectId,
+          providerDriver: CLAUDE_DRIVER,
+          secondOffset: 1,
+        });
+        yield* seedScheduledTask({ taskId, projectId });
+
+        const automation = yield* AutomationService.AutomationTriggerService;
+        const notes = "# WS Job Memory\n- internal state ✓\n";
+        const expectedBytes = new TextEncoder().encode(notes).byteLength;
+        yield* automation.writeJobMemory({ taskId, contentMd: notes });
+
+        const phase2TagSet = new Set<string>(Phase2WsHandlers.PHASE2_WS_RPC_TAGS);
+        const instrumentedGroup = WsRpcGroup.middleware(RpcInstrumentation.RpcInstrumentation);
+        type InstrumentedRpc = RpcGroup.Rpcs<typeof instrumentedGroup>;
+        type Phase2WsRpcTag = (typeof Phase2WsHandlers.PHASE2_WS_RPC_TAGS)[number];
+        const phase2RpcGroup = RpcGroup.make(
+          ...Array.from(instrumentedGroup.requests.values()).filter(
+            (rpc): rpc is Extract<InstrumentedRpc, { readonly _tag: Phase2WsRpcTag }> =>
+              phase2TagSet.has(rpc._tag),
+          ),
+        );
+
+        const callWsRaw = (
+          tag: Phase2WsRpcTag,
+          payload: ReadJobMemoryInput | SwitchHumanAccountInput,
+          scopes: ReadonlyArray<AuthEnvironmentScope>,
+        ) =>
+          Effect.gen(function* () {
+            const responses = yield* Queue.unbounded<unknown>();
+            const server = yield* RpcServer.makeNoSerialization(phase2RpcGroup, {
+              disableTracing: true,
+              disableFatalDefects: true,
+              onFromServer: (response) => Queue.offer(responses, response),
+            }).pipe(
+              Effect.provide(
+                Phase2WsHandlers.layer({ sessionId }).pipe(
+                  Layer.merge(RpcAuthorization.layer(scopes)),
+                  Layer.merge(
+                    RpcInstrumentation.makeRpcInstrumentationLayer({
+                      userAgent: undefined,
+                      surface: undefined,
+                    }),
+                  ),
+                ),
+              ),
+            );
+            yield* server.write(0, {
+              _tag: "Request",
+              id: RpcMessage.RequestId(`ws-${tag}-${scopes.join(",")}`),
+              tag,
+              payload,
+              headers: Headers.empty,
+            });
+            const response = (yield* Queue.take(responses)) as {
+              readonly _tag: string;
+              readonly exit?: {
+                readonly _tag: string;
+                readonly value?: Record<string, unknown>;
+                readonly cause?: {
+                  readonly reasons?: ReadonlyArray<{
+                    readonly error?: {
+                      readonly _tag?: string;
+                      readonly requiredPermission?: string;
+                    };
+                  }>;
+                };
+              };
+            };
+            assert.strictEqual(response._tag, "Exit", JSON.stringify(response));
+            return response.exit!;
+          });
+
+        // Read-only WS session is denied both full and metadataOnly job memory reads.
+        for (const payload of [{ taskId }, { taskId, metadataOnly: true }]) {
+          const denied = yield* callWsRaw(WS_METHODS.phase2AutomationReadJobMemory, payload, [
+            AuthOrchestrationReadScope,
+          ]);
+          assert.strictEqual(denied._tag, "Failure");
+          assert.strictEqual(
+            denied.cause?.reasons?.[0]?.error?._tag,
+            "EnvironmentAuthorizationError",
+          );
+          assert.strictEqual(
+            denied.cause?.reasons?.[0]?.error?.requiredPermission,
+            AuthOrchestrationOperateScope,
+          );
+        }
+
+        // Operator WS session receives size-only metadata when metadataOnly:true and full notes otherwise.
+        const metaResult = yield* callWsRaw(
+          WS_METHODS.phase2AutomationReadJobMemory,
+          { taskId, metadataOnly: true },
+          [AuthOrchestrationOperateScope],
+        );
+        assert.strictEqual(metaResult._tag, "Success", JSON.stringify(metaResult));
+        assert.deepInclude(metaResult.value!, {
+          taskId,
+          contentMd: "",
+          byteLen: expectedBytes,
+          maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+        });
+
+        const fullResult = yield* callWsRaw(WS_METHODS.phase2AutomationReadJobMemory, { taskId }, [
+          AuthOrchestrationOperateScope,
+        ]);
+        assert.strictEqual(fullResult._tag, "Success", JSON.stringify(fullResult));
+        assert.deepInclude(fullResult.value!, {
+          taskId,
+          contentMd: notes,
+          byteLen: expectedBytes,
+          maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
+        });
+
+        // Switching human account fails when either required scope is missing and succeeds with both.
+        const switchPayload = {
+          threadId,
+          providerDriver: CLAUDE_DRIVER,
+          targetHandleId: ACCT_CLAUDE_A,
+          activeRunId: null,
+        };
+        const missingOperate = yield* callWsRaw(
+          WS_METHODS.phase2FailoverSwitchHumanAccount,
+          switchPayload,
+          [AuthProvidersManageScope],
+        );
+        assert.strictEqual(missingOperate._tag, "Failure");
+        assert.strictEqual(
+          missingOperate.cause?.reasons?.[0]?.error?.requiredPermission,
+          AuthOrchestrationOperateScope,
+        );
+
+        const missingProviders = yield* callWsRaw(
+          WS_METHODS.phase2FailoverSwitchHumanAccount,
+          switchPayload,
+          [AuthOrchestrationOperateScope],
+        );
+        assert.strictEqual(missingProviders._tag, "Failure");
+        assert.strictEqual(
+          missingProviders.cause?.reasons?.[0]?.error?.requiredPermission,
+          AuthProvidersManageScope,
+        );
+
+        const switched = yield* callWsRaw(
+          WS_METHODS.phase2FailoverSwitchHumanAccount,
+          switchPayload,
+          [AuthProvidersManageScope, AuthOrchestrationOperateScope],
+        );
+        assert.strictEqual(switched._tag, "Success", JSON.stringify(switched));
+        assert.strictEqual(switched.value?.activeHandleId, ACCT_CLAUDE_A);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Phase2Layers.layer.pipe(
+            Layer.provideMerge(
+              Layer.succeed(
+                FailoverTestHooks.AccountFailoverTestHooks,
+                FailoverTestHooks.AccountFailoverTestHooks.of({
+                  accountPool: new Map([[CLAUDE_DRIVER, [ACCT_CLAUDE_A, ACCT_CLAUDE_B]]]),
+                }),
+              ),
+            ),
+            Layer.provideMerge(makeSharedInfraLayer("phase2-ws-scopes-")),
           ),
         ),
       ),

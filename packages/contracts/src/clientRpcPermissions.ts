@@ -124,7 +124,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.phase2FailoverGetStatus]: AuthOrchestrationReadScope,
   [WS_METHODS.phase2FailoverSwitchHumanAccount]: AuthProvidersManageScope,
   [WS_METHODS.phase2AutomationIngestEvent]: AuthOrchestrationOperateScope,
-  [WS_METHODS.phase2AutomationReadJobMemory]: AuthOrchestrationReadScope,
+  [WS_METHODS.phase2AutomationReadJobMemory]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationWriteJobMemory]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationDisable]: AuthOrchestrationOperateScope,
 } as const;
@@ -162,6 +162,10 @@ export function clientRpcRequiredScopes(
   // Checking a secret source resolves a caller-named reference and applies it to providers.
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
+  }
+  // Switching a thread's human account changes both provider selection and thread operation.
+  if (method === WS_METHODS.phase2FailoverSwitchHumanAccount) {
+    return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
     ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]

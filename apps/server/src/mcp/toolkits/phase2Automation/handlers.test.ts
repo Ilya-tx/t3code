@@ -75,6 +75,7 @@ const makeToolkitHarness = (
       readonly interactionMode?: ProviderInteractionMode;
     };
     readonly cappedClient?: McpInvocationContext.McpClientCaller;
+    readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -106,7 +107,7 @@ const makeToolkitHarness = (
               access: "read-only" as const,
             }
           : undefined,
-      capabilities: new Set(["orchestration" as const]),
+      capabilities: options.capabilities ?? new Set(["orchestration" as const]),
       issuedAt: 0,
     });
 
@@ -296,54 +297,86 @@ describe("phase2Automation MCP toolkit", () => {
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
-  it.effect("enforces read-only client access on mutating automation calls", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
-      const taskId = ScheduledTaskId.make("task:mcp-readonly");
-      yield* seedTask(taskId, true);
+  it.effect(
+    "enforces read-only client access on automation mutations and full job memory reads",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const taskId = ScheduledTaskId.make("task:mcp-readonly");
+        yield* seedTask(taskId, true);
 
-      const { callTrigger, callMemory } = yield* makeToolkitHarness({ readOnlyClient: true });
-
-      const readMem = yield* callMemory({ taskId, action: "read" });
-      expect(readMem).toMatchObject({ taskId, contentMd: "", byteLen: 0 });
-
-      const evalMissed = yield* callTrigger({
-        action: "evaluate_missed",
-        taskId,
-        scheduledSlots: ["2026-06-01T11:58:00.000Z"],
-        policy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
-      });
-      expect(evalMissed).toMatchObject({
-        taskId,
-        coalescedCount: 1,
-        selectedSlot: "2026-06-01T11:58:00.000Z",
-      });
-
-      expect(
-        yield* callTrigger({
-          action: "ingest",
+        const authorized = yield* makeToolkitHarness();
+        yield* authorized.callMemory({
           taskId,
-          eventId: AutomationEventId.make("evt:ro-1"),
-          source: "git.push",
-        }),
-      ).toMatchObject({ code: "capability_denied" });
+          action: "write",
+          contentMd: "# Internal notes\n- confidential checkpoint\n",
+        });
 
-      expect(yield* callMemory({ taskId, action: "write", contentMd: "denied" })).toMatchObject({
-        code: "capability_denied",
-      });
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+        const { callTrigger, callMemory } = yield* makeToolkitHarness({ readOnlyClient: true });
+
+        expect(yield* callMemory({ taskId, action: "read" })).toMatchObject({
+          code: "capability_denied",
+        });
+        expect(yield* callMemory({ taskId })).toMatchObject({
+          code: "capability_denied",
+        });
+
+        const evalMissed = yield* callTrigger({
+          action: "evaluate_missed",
+          taskId,
+          scheduledSlots: ["2026-06-01T11:58:00.000Z"],
+          policy: { graceMs: 600_000, spreadMs: 0, coalescePolicy: "latest" },
+        });
+        expect(evalMissed).toMatchObject({
+          taskId,
+          coalescedCount: 1,
+          selectedSlot: "2026-06-01T11:58:00.000Z",
+        });
+
+        expect(
+          yield* callTrigger({
+            action: "ingest",
+            taskId,
+            eventId: AutomationEventId.make("evt:ro-1"),
+            source: "git.push",
+          }),
+        ).toMatchObject({ code: "capability_denied" });
+
+        expect(yield* callMemory({ taskId, action: "write", contentMd: "denied" })).toMatchObject({
+          code: "capability_denied",
+        });
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect(
-    "blocks restricted/plan threads and capped MCP clients from mutating a full-access task",
+    "blocks restricted/plan threads and capped MCP clients from reading or mutating a full-access task",
     () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
         const sql = yield* SqlClient.SqlClient;
         const fullAccessTaskId = ScheduledTaskId.make("task:mcp-full-access");
+        const autoTaskId = ScheduledTaskId.make("task:mcp-auto-access");
         yield* seedTask(fullAccessTaskId, true, {
           runtimeMode: "full-access",
           interactionMode: "default",
+        });
+        yield* seedTask(autoTaskId, true, {
+          runtimeMode: "auto",
+          interactionMode: "default",
+        });
+
+        const fullAccess = yield* makeToolkitHarness({
+          callerModes: { runtimeMode: "full-access", interactionMode: "default" },
+        });
+        yield* fullAccess.callMemory({
+          taskId: fullAccessTaskId,
+          action: "write",
+          contentMd: "# Privileged notes\n",
+        });
+        yield* fullAccess.callMemory({
+          taskId: autoTaskId,
+          action: "write",
+          contentMd: "# Auto notes\n",
         });
 
         const restrictedCallers = [
@@ -417,13 +450,14 @@ describe("phase2Automation MCP toolkit", () => {
             }),
           ).toMatchObject({ code: caller.expectedCode });
 
-          expect(enqueued).toHaveLength(0);
-          // Reads remain allowed.
           expect(yield* callMemory({ taskId: fullAccessTaskId, action: "read" })).toMatchObject({
-            taskId: fullAccessTaskId,
-            contentMd: "",
-            byteLen: 0,
+            code: caller.expectedCode,
           });
+          expect(yield* callMemory({ taskId: fullAccessTaskId })).toMatchObject({
+            code: caller.expectedCode,
+          });
+
+          expect(enqueued).toHaveLength(0);
         }
 
         const taskRows = yield* sql<{ readonly enabled: number }>`
@@ -431,9 +465,21 @@ describe("phase2Automation MCP toolkit", () => {
         `;
         expect(taskRows).toEqual([{ enabled: 1 }]);
 
-        // A full-access/default caller can still mutate the full-access task.
-        const fullAccess = yield* makeToolkitHarness({
-          callerModes: { runtimeMode: "full-access", interactionMode: "default" },
+        // A caller within the task's modes can still read and update its memory.
+        const autoCaller = yield* makeToolkitHarness({
+          callerModes: { runtimeMode: "auto", interactionMode: "default" },
+        });
+        expect(yield* autoCaller.callMemory({ taskId: autoTaskId, action: "read" })).toMatchObject({
+          taskId: autoTaskId,
+          contentMd: "# Auto notes\n",
+        });
+
+        // A full-access/default caller can still read and mutate the full-access task.
+        expect(
+          yield* fullAccess.callMemory({ taskId: fullAccessTaskId, action: "read" }),
+        ).toMatchObject({
+          taskId: fullAccessTaskId,
+          contentMd: "# Privileged notes\n",
         });
         expect(
           yield* fullAccess.callTrigger({
@@ -444,6 +490,54 @@ describe("phase2Automation MCP toolkit", () => {
           }),
         ).toMatchObject({ outcome: "ENQUEUED_SUPERVISED_TASK" });
         expect(fullAccess.enqueued).toHaveLength(1);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "denies linked callers, missing orchestration capability, and orphan tasks on t3_automation_memory read",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+        const sql = yield* SqlClient.SqlClient;
+        const taskId = ScheduledTaskId.make("task:mcp-auth-extra");
+        const orphanTaskId = ScheduledTaskId.make("task:mcp-orphan-memory");
+        yield* seedTask(taskId, true);
+
+        const authorized = yield* makeToolkitHarness();
+        yield* authorized.callMemory({
+          taskId,
+          action: "write",
+          contentMd: "# Secret task notes\n",
+        });
+        yield* sql`
+          INSERT INTO phase2_job_memories (task_id, content_md, byte_len, updated_at)
+          VALUES (${orphanTaskId}, ${"# Orphan notes"}, ${14}, ${DateTime.formatIso(BASE_TIME)})
+        `;
+
+        const linkedCaller = yield* makeToolkitHarness({
+          cappedClient: {
+            sessionId: "client:peer-link",
+            label: "Linked peer",
+            access: "full-access",
+            linked: true,
+          },
+        });
+        expect(yield* linkedCaller.callMemory({ taskId, action: "read" })).toMatchObject({
+          code: "capability_denied",
+        });
+
+        const noCapability = yield* makeToolkitHarness({
+          capabilities: new Set(),
+        });
+        expect(yield* noCapability.callMemory({ taskId, action: "read" })).toMatchObject({
+          code: "capability_denied",
+        });
+
+        expect(
+          yield* authorized.callMemory({ taskId: orphanTaskId, action: "read" }),
+        ).toMatchObject({
+          code: "task_not_found",
+        });
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 

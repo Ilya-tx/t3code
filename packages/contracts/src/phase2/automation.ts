@@ -87,6 +87,7 @@ export type EvaluateMissedRunsResult = typeof EvaluateMissedRunsResult.Type;
 
 export const ReadJobMemoryInput = Schema.Struct({
   taskId: ScheduledTaskId,
+  metadataOnly: Schema.optionalKey(Schema.Boolean),
 });
 export type ReadJobMemoryInput = typeof ReadJobMemoryInput.Type;
 

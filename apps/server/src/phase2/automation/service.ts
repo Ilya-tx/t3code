@@ -319,34 +319,29 @@ const make = Effect.gen(function* () {
   const readJobMemory = Effect.fn("Phase2Automation.readJobMemory")(function* (
     input: ReadJobMemoryInput,
   ) {
+    const content = input.metadataOnly ? sql`''` : sql`m.content_md`;
     const rows = yield* sql<{
-      readonly content_md: string;
-      readonly byte_len: number;
-      readonly updated_at: IsoDateTime;
+      readonly body: string | null;
+      readonly byte_len: number | null;
+      readonly updated_at: IsoDateTime | null;
     }>`
-      SELECT content_md, byte_len, updated_at
-      FROM phase2_job_memories
-      WHERE task_id = ${input.taskId}
+      SELECT ${content} AS body, m.byte_len, m.updated_at
+      FROM scheduled_tasks t
+      LEFT JOIN phase2_job_memories m ON m.task_id = t.task_id
+      WHERE t.task_id = ${input.taskId}
       LIMIT 1
     `.pipe(Effect.catchTags({ SqlError: Effect.die }));
 
     const row = rows[0];
     if (row === undefined) {
-      return {
-        taskId: input.taskId,
-        contentMd: "",
-        byteLen: 0,
-        maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
-        updatedAt: DateTime.formatIso(yield* DateTime.now),
-      };
+      return yield* new AutomationDisabledError({ taskId: input.taskId });
     }
-
     return {
       taskId: input.taskId,
-      contentMd: row.content_md,
-      byteLen: row.byte_len,
+      contentMd: row.body ?? "",
+      byteLen: row.byte_len ?? 0,
       maxBytes: PHASE2_JOB_MEMORY_MAX_BYTES,
-      updatedAt: row.updated_at,
+      updatedAt: row.updated_at ?? DateTime.formatIso(yield* DateTime.now),
     };
   });
 
@@ -367,20 +362,35 @@ const make = Effect.gen(function* () {
     }
 
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
-    yield* writeLock.withPermits(1)(
+    const written = yield* writeLock.withPermits(1)(
       sql
         .withTransaction(
-          sql`
-            INSERT INTO phase2_job_memories (task_id, content_md, byte_len, updated_at)
-            VALUES (${input.taskId}, ${input.contentMd}, ${byteLen}, ${updatedAt})
-            ON CONFLICT(task_id) DO UPDATE SET
-              content_md = excluded.content_md,
-              byte_len = excluded.byte_len,
-              updated_at = excluded.updated_at
-          `,
+          Effect.gen(function* () {
+            const taskRows = yield* sql<{ readonly task_id: string }>`
+              SELECT task_id
+              FROM scheduled_tasks
+              WHERE task_id = ${input.taskId}
+              LIMIT 1
+            `;
+            if (taskRows.length === 0) {
+              return false;
+            }
+            yield* sql`
+              INSERT INTO phase2_job_memories (task_id, content_md, byte_len, updated_at)
+              VALUES (${input.taskId}, ${input.contentMd}, ${byteLen}, ${updatedAt})
+              ON CONFLICT(task_id) DO UPDATE SET
+                content_md = excluded.content_md,
+                byte_len = excluded.byte_len,
+                updated_at = excluded.updated_at
+            `;
+            return true;
+          }),
         )
         .pipe(Effect.catchTags({ SqlError: Effect.die })),
     );
+    if (!written) {
+      return yield* new AutomationDisabledError({ taskId: input.taskId });
+    }
 
     return {
       taskId: input.taskId,

@@ -917,12 +917,24 @@ export const layer = Layer.effect(
         ),
       );
 
+    // Independent test harnesses may omit phase2 tables; skip cleanup when the table is absent.
+    const hasPhase2JobMemoriesTable = () =>
+      sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_schema
+        WHERE type = 'table' AND name = 'phase2_job_memories'
+        LIMIT 1
+      `.pipe(Effect.map((rows) => rows.length > 0));
+
     const deleteRow = (id: ScheduledTaskId) =>
       sql
         .withTransaction(
-          sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
-            Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
-          ),
+          Effect.gen(function* () {
+            yield* sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`;
+            if (yield* hasPhase2JobMemoriesTable()) {
+              yield* sql`DELETE FROM phase2_job_memories WHERE task_id = ${id}`;
+            }
+            yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`;
+          }),
         )
         .pipe(
           Effect.mapError((cause) =>
@@ -2607,6 +2619,12 @@ export const layer = Layer.effect(
             DELETE FROM scheduled_task_webhook_deliveries
             WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
           `;
+            if (yield* hasPhase2JobMemoriesTable()) {
+              yield* sql`
+              DELETE FROM phase2_job_memories
+              WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
+            `;
+            }
             return yield* sql<{ task_id: ScheduledTaskId }>`
             DELETE FROM scheduled_tasks WHERE thread_id = ${threadId} RETURNING task_id
           `;

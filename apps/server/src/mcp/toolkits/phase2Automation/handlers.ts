@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as AutomationService from "../../../phase2/automation/service.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "../../delegatedTaskModes.ts";
+import { callerLinkOrigin } from "../../linkOrigin.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { loadCaller, unavailable } from "../../threadAccess.ts";
 import { Phase2AutomationToolkit } from "./tools.ts";
@@ -32,8 +33,21 @@ const decodeInteractionMode = Schema.decodeUnknownOption(ProviderInteractionMode
 
 const assertCallerWithinTaskLimits = Effect.fn(
   "Phase2AutomationHandlers.assertCallerWithinTaskLimits",
-)(function* (taskId: ScheduledTaskId, options: { readonly allowMissingTask?: boolean } = {}) {
+)(function* (
+  taskId: ScheduledTaskId,
+  options: { readonly allowMissingTask?: boolean; readonly localMemory?: boolean } = {},
+) {
   const caller = yield* loadCaller();
+  // The ordinary write gate admits full-access links. Job notes stay on their own host.
+  if (
+    options.localMemory &&
+    (callerLinkOrigin(caller) !== undefined || caller.scope.client?.senderThread !== undefined)
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "Linked callers cannot read or change this environment's automation memory.",
+    });
+  }
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{
     readonly runtime_mode: string;
@@ -131,44 +145,42 @@ const handlers = {
       }),
     ),
   ),
-  t3_automation_memory: McpToolAccess.either(
+  // Full job memory notes and trigger payloads require the same task authority as writing them.
+  t3_automation_memory: McpToolAccess.writes(
     (input) =>
-      input.action === "read" || (input.action === undefined && input.contentMd === undefined),
-    McpToolAccess.reads((input) =>
       Effect.gen(function* () {
+        yield* assertCallerWithinTaskLimits(input.taskId, { localMemory: true });
         const automation = yield* AutomationService.AutomationTriggerService;
-        const memory = yield* automation
-          .readJobMemory({ taskId: input.taskId })
-          .pipe(Effect.mapError(toFailure));
-        const latestTriggerContext = yield* automation.getLatestTriggerContext({
-          taskId: input.taskId,
-        });
-        return latestTriggerContext === null
-          ? memory
-          : {
-              ...memory,
-              latestTriggerContext: {
-                eventId: latestTriggerContext.eventId,
-                source: latestTriggerContext.source,
-                occurredAt: latestTriggerContext.occurredAt,
-                ...(latestTriggerContext.coalesceKey === undefined
-                  ? {}
-                  : { coalesceKey: latestTriggerContext.coalesceKey }),
-                ...(latestTriggerContext.payloadSummary === undefined
-                  ? {}
-                  : { payloadSummary: latestTriggerContext.payloadSummary }),
-                recordedAt: latestTriggerContext.recordedAt,
-              },
-            };
-      }),
-    ),
-    McpToolAccess.writes((input) =>
-      Effect.gen(function* () {
-        yield* assertCallerWithinTaskLimits(input.taskId);
+        const isRead =
+          input.action === "read" || (input.action === undefined && input.contentMd === undefined);
+        if (isRead) {
+          const memory = yield* automation
+            .readJobMemory({ taskId: input.taskId })
+            .pipe(Effect.mapError(toFailure));
+          const latestTriggerContext = yield* automation.getLatestTriggerContext({
+            taskId: input.taskId,
+          });
+          return latestTriggerContext === null
+            ? memory
+            : {
+                ...memory,
+                latestTriggerContext: {
+                  eventId: latestTriggerContext.eventId,
+                  source: latestTriggerContext.source,
+                  occurredAt: latestTriggerContext.occurredAt,
+                  ...(latestTriggerContext.coalesceKey === undefined
+                    ? {}
+                    : { coalesceKey: latestTriggerContext.coalesceKey }),
+                  ...(latestTriggerContext.payloadSummary === undefined
+                    ? {}
+                    : { payloadSummary: latestTriggerContext.payloadSummary }),
+                  recordedAt: latestTriggerContext.recordedAt,
+                },
+              };
+        }
         if (input.contentMd === undefined) {
           return yield* invalidRequest("Writing job memory requires `contentMd`.");
         }
-        const automation = yield* AutomationService.AutomationTriggerService;
         return yield* automation
           .writeJobMemory({
             taskId: input.taskId,
@@ -177,7 +189,7 @@ const handlers = {
           })
           .pipe(Effect.mapError(toFailure));
       }),
-    ),
+    { linkedCallers: { refused: "read or change this environment's automation memory" } },
   ),
 } satisfies McpToolAccess.Handlers<typeof Phase2AutomationToolkit.tools>;
 
