@@ -1537,6 +1537,137 @@ function queuedRunCancellationEvents(
   return events;
 }
 
+function isCoalescibleCommandWakeMessage(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "notification" | "delegatedCompletion"
+  >,
+): boolean {
+  return (
+    message.delegatedCompletion === undefined &&
+    message.notification?.source.kind === "command" &&
+    !isBufferedProviderNotification(message)
+  );
+}
+
+function isHumanUserTurnMessage(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    | "createdBy"
+    | "notification"
+    | "delegatedCompletion"
+    | "scheduledTaskId"
+    | "idleCompaction"
+    | "text"
+    | "attachments"
+  >,
+): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.scheduledTaskId === undefined &&
+    message.idleCompaction === undefined &&
+    !isNativeMaintenanceCommand(message)
+  );
+}
+
+function isHumanUserTurnRun(
+  run: Pick<
+    OrchestrationV2Run,
+    "restartContinuationOfRunId" | "manualContinuationOfRunId" | "usageLimitContinuationOfRunId"
+  >,
+  message:
+    | Pick<
+        OrchestrationV2ConversationMessage,
+        | "createdBy"
+        | "notification"
+        | "delegatedCompletion"
+        | "scheduledTaskId"
+        | "idleCompaction"
+        | "text"
+        | "attachments"
+      >
+    | undefined,
+): boolean {
+  return (
+    message !== undefined &&
+    run.restartContinuationOfRunId === undefined &&
+    run.manualContinuationOfRunId === undefined &&
+    run.usageLimitContinuationOfRunId === undefined &&
+    isHumanUserTurnMessage(message)
+  );
+}
+
+const DERIVED_RUN_ORDINAL_PATTERN = /^run:thread:[^:]+:ordinal:([1-9]\d*)$/;
+
+function derivedRunCreationOrdinal(runId: RunId): number | undefined {
+  const raw = DERIVED_RUN_ORDINAL_PATTERN.exec(runId)?.[1];
+  if (raw === undefined) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+interface RunCreationOrder {
+  readonly requestedAt: DateTime.Utc;
+  readonly ordinal: number;
+  readonly derivedOrdinal: number | undefined;
+}
+
+function runCreationOrder(
+  run: Pick<OrchestrationV2Run, "id" | "ordinal" | "requestedAt">,
+): RunCreationOrder {
+  const derivedOrdinal = derivedRunCreationOrdinal(run.id);
+  return {
+    requestedAt: run.requestedAt,
+    ordinal: derivedOrdinal ?? run.ordinal,
+    derivedOrdinal,
+  };
+}
+
+function incomingRunCreationOrder(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs">,
+  requestedAt: DateTime.Utc,
+): RunCreationOrder {
+  const ordinal = nextRunOrdinal(projection);
+  return {
+    requestedAt,
+    ordinal,
+    derivedOrdinal: ordinal,
+  };
+}
+
+function compareRunCreationOrder(left: RunCreationOrder, right: RunCreationOrder): number {
+  if (left.derivedOrdinal !== undefined && right.derivedOrdinal !== undefined) {
+    return left.derivedOrdinal - right.derivedOrdinal;
+  }
+  return DateTime.Order(left.requestedAt, right.requestedAt) || left.ordinal - right.ordinal;
+}
+
+function staleQueuedCommandWakeRuns(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  humanOrder: RunCreationOrder,
+  options?: {
+    readonly excludeRunId?: RunId;
+    readonly releasedRunIds?: ReadonlySet<RunId>;
+  },
+): ReadonlyArray<OrchestrationV2Run> {
+  const messageById = new Map(projection.messages.map((message) => [message.id, message]));
+  return projection.runs.filter((run) => {
+    const queueHeld = run.queueHeld === true && !(options?.releasedRunIds?.has(run.id) ?? false);
+    if (
+      run.status !== "queued" ||
+      queueHeld ||
+      run.id === options?.excludeRunId ||
+      compareRunCreationOrder(runCreationOrder(run), humanOrder) >= 0
+    ) {
+      return false;
+    }
+    const message = messageById.get(run.userMessageId);
+    return message !== undefined && isCoalescibleCommandWakeMessage(message);
+  });
+}
+
 function latestStartedRun(runs: ReadonlyArray<OrchestrationV2Run>): OrchestrationV2Run | undefined {
   return runs
     .filter((run) => run.status !== "queued" && !cancelledBeforeStart(run))
@@ -2904,10 +3035,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection: OrchestrationV2ThreadProjection,
       winnerRun: OrchestrationV2Run,
       now: DateTime.Utc,
+      excludedRunIds?: ReadonlySet<RunId>,
     ) {
       if (winnerRun.queueHeld === true) return undefined;
       const orderedQueued = queuedRunsInDeliveryOrder(projection).filter(
-        (run) => run.queueHeld !== true,
+        (run) => run.queueHeld !== true && !(excludedRunIds?.has(run.id) ?? false),
       );
       if (orderedQueued.length < 2) return undefined;
       const messageById = new Map(projection.messages.map((message) => [message.id, message]));
@@ -2915,19 +3047,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (winnerMessage === undefined) return undefined;
 
       const winnerFreshContext = winnerRun.freshContext === true;
-      const isCoalescibleCommandWake = (message: OrchestrationV2ConversationMessage): boolean =>
-        message.delegatedCompletion === undefined &&
-        message.notification?.source.kind === "command" &&
-        !isBufferedProviderNotification(message);
 
       const extraEvents: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
       const threadId = projection.thread.id;
 
-      if (isCoalescibleCommandWake(winnerMessage)) {
+      if (isCoalescibleCommandWakeMessage(winnerMessage)) {
         const group = orderedQueued.flatMap((run) => {
           if ((run.freshContext === true) !== winnerFreshContext) return [];
           const message = messageById.get(run.userMessageId);
-          return message !== undefined && isCoalescibleCommandWake(message)
+          return message !== undefined && isCoalescibleCommandWakeMessage(message)
             ? [{ run, message }]
             : [];
         });
@@ -3163,6 +3291,64 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const latestStartedHumanRunCreationOrder = Effect.fn(
+    "Orchestrator.latestStartedHumanRunCreationOrder",
+  )(function* (
+    threadId: ThreadId,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+    queuedCommandWakes: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const firstWake = queuedCommandWakes[0];
+    if (firstWake === undefined) return undefined;
+    let earliestWakeOrder = runCreationOrder(firstWake);
+    for (let index = 1; index < queuedCommandWakes.length; index += 1) {
+      const wake = queuedCommandWakes[index];
+      if (wake === undefined) continue;
+      const order = runCreationOrder(wake);
+      if (compareRunCreationOrder(order, earliestWakeOrder) < 0) {
+        earliestWakeOrder = order;
+      }
+    }
+    const candidateRuns = projection.runs.filter(
+      (run) =>
+        run.status !== "queued" &&
+        run.status !== "rolled_back" &&
+        !cancelledBeforeStart(run) &&
+        compareRunCreationOrder(runCreationOrder(run), earliestWakeOrder) > 0 &&
+        run.restartContinuationOfRunId === undefined &&
+        run.manualContinuationOfRunId === undefined &&
+        run.usageLimitContinuationOfRunId === undefined,
+    );
+    if (candidateRuns.length === 0) return undefined;
+    const messageById = new Map(projection.messages.map((message) => [message.id, message]));
+    const missingMessageIds = Array.from(
+      new Set(
+        candidateRuns
+          .map((run) => run.userMessageId)
+          .filter((messageId) => !messageById.has(messageId)),
+      ),
+    );
+    if (missingMessageIds.length > 0) {
+      const loaded = yield* projectionStore
+        .getMessagesById(threadId, missingMessageIds)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      for (const [messageId, message] of loaded) {
+        messageById.set(messageId, message);
+      }
+    }
+    let latestOrder: RunCreationOrder | undefined;
+    for (const run of candidateRuns) {
+      const message = messageById.get(run.userMessageId);
+      if (message !== undefined && isHumanUserTurnMessage(message)) {
+        const order = runCreationOrder(run);
+        if (latestOrder === undefined || compareRunCreationOrder(order, latestOrder) > 0) {
+          latestOrder = order;
+        }
+      }
+    }
+    return latestOrder;
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -3173,6 +3359,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        /** Let an incoming human turn supersede unheld command wakes instead of starting them first. */
+        readonly deferCommandWakesForIncomingHumanTurn?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -3315,7 +3503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               payload: { ...run, queueHeld: true },
             })),
         );
-        return wakes.length > 0;
+        return wakes.length > 0 ? ("retry_unheld" as const) : undefined;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
@@ -3535,6 +3723,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })),
         );
         return;
+      }
+      // Strictly after queue-hold and restart_and_resume guards so held or restarting work stays intact.
+      const unheldQueuedCommandWakes = projection.runs.filter((run) => {
+        if (run.status !== "queued" || run.queueHeld === true) return false;
+        const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+        return message !== undefined && isCoalescibleCommandWakeMessage(message);
+      });
+      const latestHumanCreationOrder =
+        unheldQueuedCommandWakes.length === 0
+          ? undefined
+          : yield* latestStartedHumanRunCreationOrder(
+              threadId,
+              projection,
+              unheldQueuedCommandWakes,
+            );
+      const staleCommandWakes =
+        latestHumanCreationOrder === undefined
+          ? []
+          : unheldQueuedCommandWakes.filter(
+              (run) => compareRunCreationOrder(runCreationOrder(run), latestHumanCreationOrder) < 0,
+            );
+      if (staleCommandWakes.some((run) => run.id === storedQueuedRun.id)) {
+        yield* writeSystemEvents(
+          staleCommandWakes.flatMap((run) => queuedRunCancellationEvents(projection, run, now)),
+        );
+        return "retry_after_stale" as const;
+      }
+      if (
+        options?.deferCommandWakesForIncomingHumanTurn === true &&
+        isCoalescibleCommandWakeMessage(initialQueuedMessage)
+      ) {
+        const nextNonCommandRun = queuedRunsInDeliveryOrder(projection).find((run) => {
+          if (run.queueHeld === true || pullRequestWatchWakeAwaitsRead(projection, run)) {
+            return false;
+          }
+          const message = projection.messages.find(
+            (candidate) => candidate.id === run.userMessageId,
+          );
+          return message === undefined || !isCoalescibleCommandWakeMessage(message);
+        });
+        if (nextNonCommandRun === undefined) {
+          return undefined;
+        }
+        return { type: "retry_run" as const, queuedRunId: nextNonCommandRun.id };
       }
       const sessionsToDetach = releasableSessions.filter(
         (session) => !busySessionIds.has(session.id),
@@ -3794,7 +4026,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
-      const coalesced = yield* coalesceQueuedCompletionWakes(projection, storedQueuedRun, now);
+      const queuedHumanCreationOrder = isHumanUserTurnRun(queuedRun, initialQueuedMessage)
+        ? runCreationOrder(queuedRun)
+        : undefined;
+      const effectiveHumanCreationOrder =
+        queuedHumanCreationOrder === undefined
+          ? latestHumanCreationOrder
+          : latestHumanCreationOrder === undefined ||
+              compareRunCreationOrder(queuedHumanCreationOrder, latestHumanCreationOrder) > 0
+            ? queuedHumanCreationOrder
+            : latestHumanCreationOrder;
+      const staleCommandWakesToCancel =
+        effectiveHumanCreationOrder === undefined
+          ? []
+          : unheldQueuedCommandWakes.filter(
+              (run) =>
+                run.id !== storedQueuedRun.id &&
+                compareRunCreationOrder(runCreationOrder(run), effectiveHumanCreationOrder) < 0,
+            );
+      const coalesced = yield* coalesceQueuedCompletionWakes(
+        projection,
+        storedQueuedRun,
+        now,
+        staleCommandWakesToCancel.length === 0
+          ? undefined
+          : new Set(staleCommandWakesToCancel.map((run) => run.id)),
+      );
       const queuedMessage = coalesced?.winnerMessage ?? initialQueuedMessage;
       const turnNotificationTasks = yield* notificationTasks(
         threadId,
@@ -3959,6 +4216,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : "Provider or model selection changed.";
       yield* writeSystemEvents(
         [
+          ...staleCommandWakesToCancel.flatMap((run) =>
+            queuedRunCancellationEvents(projection, run, now),
+          ),
           ...(coalesced?.events ?? []),
           ...(selectionChanged
             ? [
@@ -4144,13 +4404,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
   );
 
-  // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
-      ),
-    );
+  // A provider failure hold leaves buffered wakes unheld, and superseding stale command wakes
+  // may uncover the next queued run; follow-up passes start it.
+  const startNextQueuedRun =
+    /* Each pass runs startNextQueuedRunOnce, which owns the Orchestrator.startNextQueuedRun span. */
+    Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      options?: Parameters<typeof startNextQueuedRunOnce>[1],
+    ) {
+      let nextOptions = options;
+      for (let pass = 0; pass < 4; pass += 1) {
+        const next = yield* startNextQueuedRunOnce(threadId, nextOptions);
+        if (next === undefined) return;
+        if (next === "retry_unheld") {
+          nextOptions = undefined;
+        } else if (next === "retry_after_stale") {
+          if (nextOptions?.queuedRunId !== undefined) {
+            const { queuedRunId: _cancelledRunId, ...rest } = nextOptions;
+            nextOptions = rest;
+          }
+        } else {
+          nextOptions = { ...nextOptions, queuedRunId: next.queuedRunId };
+        }
+      }
+    });
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -7776,6 +8053,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
+    readonly supersedeBefore?: RunCreationOrder;
   }) {
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
@@ -8000,6 +8278,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       },
     );
+    const cancelStaleCommandWakes = Effect.fnUntraced(function* () {
+      if (!isHumanUserTurnMessage(input)) return;
+      const humanOrder = input.supersedeBefore ?? incomingRunCreationOrder(input.projection, now);
+      for (const staleRun of staleQueuedCommandWakeRuns(input.projection, humanOrder)) {
+        yield* emitQueuedRunCancellation({
+          command: input.command,
+          events: input.events,
+          projection: input.projection,
+          run: staleRun,
+          now,
+        });
+      }
+    });
     // A selection the provider applies on its next turn joins the running
     // turn as a steer and waits for the next turn. Restarting the turn for it
     // would end the turn's native subagents, which a steer must never do.
@@ -8082,6 +8373,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: providerThread.id,
         providerInstanceId: targetRun.providerInstanceId,
       });
+      yield* cancelStaleCommandWakes();
       yield* Ref.update(input.effects, (existing) => [
         ...existing,
         {
@@ -8554,6 +8846,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Active run ${targetRun.id} has no attempt to interrupt.`,
       });
     }
+    yield* cancelStaleCommandWakes();
     yield* Ref.update(input.effects, (existing) => [
       ...existing,
       {
@@ -9521,8 +9814,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
         ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
         : [];
+    const releasedRunIds = new Set(heldRunsToRelease.map((run) => run.id));
     const releasedAt = yield* DateTime.now;
+    const incomingHumanTurn = isHumanUserTurnRun(command, {
+      createdBy: command.createdBy,
+      notification,
+      delegatedCompletion,
+      scheduledTaskId: command.scheduledTaskId,
+      idleCompaction: command.idleCompaction,
+      text: dispatchText,
+      attachments: command.attachments,
+    });
+    const staleCommandWakesToCancel =
+      incomingHumanTurn && (!shouldQueue || queuedRunStop !== undefined)
+        ? staleQueuedCommandWakeRuns(projection, incomingRunCreationOrder(projection, releasedAt), {
+            releasedRunIds,
+          })
+        : [];
+    const staleCommandWakeIds = new Set(staleCommandWakesToCancel.map((run) => run.id));
     for (const held of heldRunsToRelease) {
+      if (staleCommandWakeIds.has(held.id)) continue;
       yield* emit(
         events,
         command,
@@ -9882,6 +10193,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (queuedRunStop !== undefined) {
+        for (const staleRun of staleCommandWakesToCancel) {
+          yield* emitQueuedRunCancellation({
+            command,
+            events,
+            projection,
+            run: releasedRunIds.has(staleRun.id) ? { ...staleRun, queueHeld: false } : staleRun,
+            now,
+          });
+        }
         return yield* stopRunForQueuedCommand({
           command,
           events,
@@ -10357,6 +10677,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: modelSelection.instanceId,
           occurredAt: now,
           payload: preparationTurnItem,
+        });
+      }
+      for (const staleRun of staleCommandWakesToCancel) {
+        yield* emitQueuedRunCancellation({
+          command,
+          events,
+          projection,
+          run: releasedRunIds.has(staleRun.id) ? { ...staleRun, queueHeld: false } : staleRun,
+          now,
         });
       }
       for (const session of sessionsToDetach) {
@@ -11456,6 +11785,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
           consumedAt: now,
         },
+      });
+    }
+    for (const staleRun of staleCommandWakesToCancel) {
+      yield* emitQueuedRunCancellation({
+        command,
+        events,
+        projection,
+        run: releasedRunIds.has(staleRun.id) ? { ...staleRun, queueHeld: false } : staleRun,
+        now,
       });
     }
 
@@ -14313,6 +14651,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
       forceRestart: false,
+      supersedeBefore: runCreationOrder(queuedRun),
     });
   });
 
@@ -16827,13 +17166,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       >;
       readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
       readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
-      readonly projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">;
+      readonly projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "runs" | "messages" | "nodes" | "attempts"
+      >;
       readonly queuedRunId: RunId;
       readonly targetRunId: RunId | undefined;
       readonly reason: string;
       readonly now: DateTime.Utc;
     }) {
       const { command, events, effects, projection, now, targetRunId } = input;
+      const queuedRun = projection.runs.find((run) => run.id === input.queuedRunId);
+      const queuedMessage =
+        queuedRun === undefined
+          ? undefined
+          : projection.messages.find((message) => message.id === queuedRun.userMessageId);
+      if (queuedRun !== undefined && isHumanUserTurnRun(queuedRun, queuedMessage)) {
+        const staleRuns = staleQueuedCommandWakeRuns(projection, runCreationOrder(queuedRun), {
+          excludeRunId: queuedRun.id,
+        });
+        for (const staleRun of staleRuns) {
+          yield* emitQueuedRunCancellation({
+            command,
+            events,
+            projection,
+            run: staleRun,
+            now,
+          });
+        }
+      }
       const others = queuedRunsInDeliveryOrder(projection).filter(
         (run) => run.id !== input.queuedRunId && !isAutomaticCompletionRun(projection, run),
       );
@@ -19493,7 +19854,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
-          Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),
+          Effect.andThen(
+            startNextQueuedRun(command.threadId, {
+              latestRunEnded: true,
+              ...(command.dispatchMode.type === "start_immediately" &&
+              isHumanUserTurnRun(command, command)
+                ? { deferCommandWakesForIncomingHumanTurn: true }
+                : {}),
+            }),
+          ),
         ),
       );
     }

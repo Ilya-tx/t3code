@@ -5379,3 +5379,1621 @@ it.effect(
     }).pipe(Effect.provide(customLayer), Effect.scoped);
   },
 );
+
+it.effect(
+  "drops stale queued command wakes older than a newer human turn while keeping newer command wakes",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+
+      // Case 1: 13 queued command wakes + newer human turn starting immediately after run completes.
+      const directThreadId = ThreadId.make("thread:stale-cmd-direct");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-stale-cmd-direct"),
+        threadId: directThreadId,
+        projectId: ProjectId.make("project:stale-cmd-direct"),
+        title: "Drop stale command wakes directly",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stale-cmd-direct-1"),
+        threadId: directThreadId,
+        messageId: MessageId.make("message:stale-cmd-direct:1"),
+        text: "Run long job",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const directRun1 = (yield* projections.getThreadRecords(directThreadId, ["runs"])).runs[0]!;
+      const staleDirectMsgIds: Array<MessageId> = [];
+      for (let index = 0; index < 13; index += 1) {
+        const messageId = MessageId.make(`message:stale-cmd-direct:wake-${index}`);
+        staleDirectMsgIds.push(messageId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cmd:stale-cmd-direct:wake-${index}`),
+          threadId: directThreadId,
+          messageId,
+          text: `Watchdog command ${index} finished.`,
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: `stale-step-${index}: finished in 1.0s`,
+            detail: `Watchdog command ${index} finished.`,
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-direct:run1-completed"),
+        type: "run.updated",
+        threadId: directThreadId,
+        runId: directRun1.id,
+        occurredAt: now,
+        payload: { ...directRun1, status: "completed", completedAt: now },
+      });
+
+      const humanDirectMsgId = MessageId.make("message:stale-cmd-direct:human-next");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stale-cmd-direct-human-next"),
+        threadId: directThreadId,
+        messageId: humanDirectMsgId,
+        text: "no dont need to let it",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const afterHumanStart = yield* projections.getThreadRecords(directThreadId, ["runs"]);
+      const humanDirectRun = afterHumanStart.runs.find(
+        (run) => run.userMessageId === humanDirectMsgId,
+      )!;
+      assert.equal(humanDirectRun.status, "starting");
+      assert.isAbove(humanDirectRun.ordinal, 14);
+      for (const staleMsgId of staleDirectMsgIds) {
+        const staleRun = afterHumanStart.runs.find((run) => run.userMessageId === staleMsgId);
+        assert.equal(staleRun?.status, "cancelled");
+      }
+
+      // Queue a brand-new command wake AFTER the human turn (ordinal > humanDirectRun.ordinal).
+      const newerCmdMsgId = MessageId.make("message:stale-cmd-direct:wake-newer");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:stale-cmd-direct:wake-newer"),
+        threadId: directThreadId,
+        messageId: newerCmdMsgId,
+        text: "Fresh command finished.",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "fresh-step: finished in 0.5s",
+          detail: "Fresh command finished.",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-direct:human-completed"),
+        type: "run.updated",
+        threadId: directThreadId,
+        runId: humanDirectRun.id,
+        occurredAt: now,
+        payload: { ...humanDirectRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterDirectDrain = yield* projections.getThreadRecords(directThreadId, [
+        "runs",
+        "messages",
+      ]);
+      const newerCmdRun = afterDirectDrain.runs.find((run) => run.userMessageId === newerCmdMsgId)!;
+      assert.isAbove(newerCmdRun.ordinal, humanDirectRun.ordinal);
+      assert.equal(newerCmdRun.status, "starting");
+      const newerCmdMsg = afterDirectDrain.messages.find((msg) => msg.id === newerCmdMsgId)!;
+      assert.notInclude(newerCmdMsg.text, "stale-step-");
+
+      // Case 2: Defense-in-depth in startNextQueuedRunOnce when 13 older wakes were held during
+      // Stop, released when the human turn started, and remain queued after the human turn ends.
+      const heldThreadId = ThreadId.make("thread:stale-cmd-held-release");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-stale-cmd-held-release"),
+        threadId: heldThreadId,
+        projectId: ProjectId.make("project:stale-cmd-held-release"),
+        title: "Drop stale wakes after release",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stale-cmd-held-1"),
+        threadId: heldThreadId,
+        messageId: MessageId.make("message:stale-cmd-held:1"),
+        text: "Long turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const heldRun1 = (yield* projections.getThreadRecords(heldThreadId, ["runs"])).runs[0]!;
+      const staleHeldMsgIds: Array<MessageId> = [];
+      for (let index = 0; index < 13; index += 1) {
+        const messageId = MessageId.make(`message:stale-cmd-held:wake-${index}`);
+        staleHeldMsgIds.push(messageId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cmd:stale-cmd-held:wake-${index}`),
+          threadId: heldThreadId,
+          messageId,
+          text: `Held watchdog command ${index} finished.`,
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: `held-stale-${index}: finished in 1.0s`,
+            detail: `Held watchdog command ${index} finished.`,
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+      }
+      // Stop holds the queue (queueHeld: true) while ending run 1.
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-stale-cmd-held-1"),
+        threadId: heldThreadId,
+        runId: heldRun1.id,
+        holdQueue: true,
+      });
+      // Human sends a new turn from web, releasing the hold and starting ordinal 15.
+      const humanHeldMsgId = MessageId.make("message:stale-cmd-held:human-next");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stale-cmd-held-human-next"),
+        threadId: heldThreadId,
+        messageId: humanHeldMsgId,
+        text: "no dont need to let it",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const humanHeldRun = (yield* projections.getThreadRecords(heldThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === humanHeldMsgId,
+      )!;
+      assert.equal(humanHeldRun.status, "starting");
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-held:human-completed"),
+        type: "run.updated",
+        threadId: heldThreadId,
+        runId: humanHeldRun.id,
+        occurredAt: now,
+        payload: { ...humanHeldRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterHeldDrain = yield* projections.getThreadRecords(heldThreadId, ["runs"]);
+      const staleHeldRuns = afterHeldDrain.runs.filter((run) =>
+        staleHeldMsgIds.includes(run.userMessageId),
+      );
+      assert.equal(staleHeldRuns.length, 13);
+      assert.deepEqual(
+        staleHeldRuns.map((run) => run.status),
+        Array.from({ length: 13 }, () => "cancelled"),
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "preserves older delegatedCompletion, human, queueHeld, and buffered provider wakes when a human turn supersedes stale command wakes",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("thread:stale-cmd-invariants");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-stale-cmd-invariants"),
+        threadId,
+        projectId: ProjectId.make("project:stale-cmd-invariants"),
+        title: "Stale command invariants",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentMsgId = MessageId.make("message:invariants:parent");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-invariants-parent"),
+        threadId,
+        messageId: parentMsgId,
+        text: "Delegate worker",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-invariants-worker"),
+        parentThreadId: threadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        title: "Worker",
+        task: "Do work",
+        completionWake: "always",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const task = (yield* projections.getThreadRecords(threadId, ["subagents"])).subagents[0]!;
+      const updatedParentRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === parentRun.id,
+      )!;
+      yield* projections.apply({
+        id: EventId.make("event:invariants:parent-completed"),
+        type: "run.updated",
+        threadId,
+        runId: updatedParentRun.id,
+        occurredAt: now,
+        payload: { ...updatedParentRun, status: "completed", startedAt: now, completedAt: now },
+      });
+
+      const activeMsgId = MessageId.make("message:invariants:active");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-invariants-active"),
+        threadId,
+        messageId: activeMsgId,
+        text: "Active work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === activeMsgId,
+      )!;
+
+      // Complete child task so delegatedCompletion delivery is reserved on parentRun.
+      const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"]))
+        .runs[0]!;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:invariants-child"),
+        events: [
+          {
+            id: EventId.make("event:invariants:child-completed"),
+            type: "run.updated",
+            threadId: task.childThreadId!,
+            runId: childRun.id,
+            occurredAt: now,
+            payload: { ...childRun, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      const delivery = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === parentRun.id,
+      )!.delegatedCompletion!.delivery!;
+
+      // Queue: older stale command wake, older delegatedCompletion, older human message,
+      // older held command wake, and older buffered provider command wake.
+      const staleCmdMsgId = MessageId.make("message:invariants:stale-cmd");
+      const heldCmdMsgId = MessageId.make("message:invariants:held-cmd");
+      const bufferedCmdMsgId = MessageId.make("message:invariants:buffered-cmd");
+      const olderHumanMsgId = MessageId.make("message:invariants:older-human");
+      const newerHumanMsgId = MessageId.make("message:invariants:newer-human");
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:stale-cmd"),
+        threadId,
+        messageId: staleCmdMsgId,
+        text: "Stale server command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "stale-cmd: finished",
+          detail: "Stale server command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:delegated"),
+        threadId,
+        messageId: delivery.messageId,
+        text: "",
+        attachments: [],
+        delegatedCompletion: {
+          parentRunId: parentRun.id,
+          generation: delivery.generation,
+          taskIds: delivery.taskIds,
+        },
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:older-human"),
+        threadId,
+        messageId: olderHumanMsgId,
+        text: "Older queued human prompt",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:held-cmd"),
+        threadId,
+        messageId: heldCmdMsgId,
+        text: "Held server command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "held-cmd: finished",
+          detail: "Held server command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:buffered-cmd"),
+        threadId,
+        messageId: bufferedCmdMsgId,
+        text: "CLI buffered command output",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "CLI buffered command",
+          detail: "CLI buffered command output",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "provider",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:invariants:newer-human"),
+        threadId,
+        messageId: newerHumanMsgId,
+        text: "Newer human turn",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const beforeStart = yield* projections.getThreadRecords(threadId, ["runs"]);
+      const heldCmdRun = beforeStart.runs.find((run) => run.userMessageId === heldCmdMsgId)!;
+      const newerHumanRun = beforeStart.runs.find((run) => run.userMessageId === newerHumanMsgId)!;
+      const staleCmdRun = beforeStart.runs.find((run) => run.userMessageId === staleCmdMsgId)!;
+      assert.isBelow(staleCmdRun.ordinal, newerHumanRun.ordinal);
+
+      // Complete activeRun and mark newerHumanRun as completed while keeping heldCmdRun held.
+      yield* projections.apply({
+        id: EventId.make("event:invariants:active-completed"),
+        type: "run.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:invariants:held-cmd-hold"),
+        type: "run.updated",
+        threadId,
+        runId: heldCmdRun.id,
+        occurredAt: now,
+        payload: { ...heldCmdRun, queueHeld: true },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:invariants:newer-human-completed"),
+        type: "run.updated",
+        threadId,
+        runId: newerHumanRun.id,
+        occurredAt: now,
+        payload: {
+          ...newerHumanRun,
+          status: "completed",
+          queuePosition: null,
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+
+      // Drain 1: staleCmdRun (earliest requestedAt) must be cancelled, and delegatedCompletion runs.
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDrain1 = yield* projections.getThreadRecords(threadId, ["runs"]);
+      const statusOf = (runs: ReadonlyArray<OrchestrationV2Run>, messageId: MessageId) =>
+        runs.find((run) => run.userMessageId === messageId)?.status;
+      assert.equal(statusOf(afterDrain1.runs, staleCmdMsgId), "cancelled");
+      assert.equal(statusOf(afterDrain1.runs, delivery.messageId), "starting");
+      assert.equal(statusOf(afterDrain1.runs, olderHumanMsgId), "queued");
+      assert.equal(statusOf(afterDrain1.runs, bufferedCmdMsgId), "queued");
+      const heldAfter1 = afterDrain1.runs.find((run) => run.userMessageId === heldCmdMsgId)!;
+      assert.equal(heldAfter1.status, "queued");
+      assert.equal(heldAfter1.queueHeld, true);
+
+      // Drain 2: complete delegatedCompletion -> older queued human message starts.
+      const delegatedRun = afterDrain1.runs.find(
+        (run) => run.userMessageId === delivery.messageId,
+      )!;
+      yield* projections.apply({
+        id: EventId.make("event:invariants:delegated-completed"),
+        type: "run.updated",
+        threadId,
+        runId: delegatedRun.id,
+        occurredAt: now,
+        payload: { ...delegatedRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDrain2 = yield* projections.getThreadRecords(threadId, ["runs"]);
+      assert.equal(statusOf(afterDrain2.runs, olderHumanMsgId), "starting");
+      assert.equal(statusOf(afterDrain2.runs, bufferedCmdMsgId), "queued");
+      assert.equal(
+        afterDrain2.runs.find((run) => run.userMessageId === heldCmdMsgId)?.queueHeld,
+        true,
+      );
+
+      // Drain 3: complete olderHuman -> buffered provider command wake starts; held wake stays held.
+      const olderHumanRun = afterDrain2.runs.find((run) => run.userMessageId === olderHumanMsgId)!;
+      yield* projections.apply({
+        id: EventId.make("event:invariants:older-human-completed"),
+        type: "run.updated",
+        threadId,
+        runId: olderHumanRun.id,
+        occurredAt: now,
+        payload: { ...olderHumanRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterDrain3 = yield* projections.getThreadRecords(threadId, ["runs"]);
+      assert.equal(statusOf(afterDrain3.runs, bufferedCmdMsgId), "starting");
+      const heldAfter3 = afterDrain3.runs.find((run) => run.userMessageId === heldCmdMsgId)!;
+      assert.equal(heldAfter3.status, "queued");
+      assert.equal(heldAfter3.queueHeld, true);
+    }).pipe(
+      Effect.provide(
+        makeTestLayer(undefined, {
+          continuationRequests: Layer.succeed(
+            ProviderContinuationRequests.ProviderContinuationRequests,
+            {
+              offer: () => Effect.void,
+              take: Effect.never,
+            },
+          ),
+        }),
+      ),
+    ),
+);
+
+it.effect(
+  "cancels older unheld queued command wakes when a human steers or restarts an active turn",
+  () => {
+    const customAdapter = {
+      ...adapter,
+      openSession: (input) =>
+        Effect.succeed({
+          providerSession: {
+            id: input.providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: input.runtimePolicy.cwd,
+            model: input.modelSelection.model,
+            capabilities: CodexProviderCapabilities,
+            createdAt: DateTime.makeUnsafe(0),
+            updatedAt: DateTime.makeUnsafe(0),
+            lastError: null,
+          },
+          events: Stream.empty,
+          ensureThread: () => Effect.die("unused"),
+          resumeThread: () => Effect.die("unused"),
+          startTurn: () => Effect.void,
+          resumeTurn: () => Effect.void,
+          compactThread: () => Effect.void,
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          unloadThread: () => Effect.void,
+          respondRuntimeRequest: () => Effect.void,
+          close: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+    } satisfies ProviderAdapter.ProviderAdapter["Service"];
+    const customLayer = Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "stale-cmd-steer" },
+        ProviderAdapterRegistry.layerFromAdapters([customAdapter]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const threadId = ThreadId.make("thread:stale-cmd-steer");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-stale-cmd-steer"),
+        threadId,
+        projectId: ProjectId.make("project:stale-cmd-steer"),
+        title: "Stale command steer",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stale-cmd-steer"),
+        threadId,
+        messageId: MessageId.make("message:stale-cmd-steer:active"),
+        text: "Start active turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const initial = yield* projections.getThreadRecords(threadId, ["runs", "providerThreads"]);
+      const activeRun = initial.runs[0]!;
+      const providerThread = initial.providerThreads.find(
+        (candidate) => candidate.id === activeRun.providerThreadId,
+      )!;
+      const liveSessionId = ProviderSessionId.make("session:stale-cmd-steer");
+      yield* sessionManager.open({
+        threadId,
+        providerSessionId: liveSessionId,
+        modelSelection,
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-steer:session"),
+        type: "provider-session.attached",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: liveSessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: process.cwd(),
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-steer:pt"),
+        type: "provider-thread.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...providerThread,
+          providerSessionId: liveSessionId,
+          status: "active",
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-steer:running"),
+        type: "run.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "running", startedAt: now },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:stale-cmd-steer:turn"),
+        type: "provider-turn.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:stale-cmd-steer"),
+          providerThreadId: providerThread.id,
+          nodeId: activeRun.rootNodeId!,
+          runAttemptId: activeRun.activeAttemptId!,
+          nativeTurnRef: {
+            driver: adapter.driver,
+            nativeId: "native:stale-cmd-steer",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+
+      const stale1 = MessageId.make("message:stale-cmd-steer:cmd-1");
+      const stale2 = MessageId.make("message:stale-cmd-steer:cmd-2");
+      const buffered = MessageId.make("message:stale-cmd-steer:buffered");
+      const queuedHuman = MessageId.make("message:stale-cmd-steer:human");
+      for (const item of [
+        { messageId: stale1, creationSource: "server" as const, isCommand: true },
+        { messageId: stale2, creationSource: "server" as const, isCommand: true },
+        { messageId: buffered, creationSource: "provider" as const, isCommand: true },
+        { messageId: queuedHuman, creationSource: "web" as const, isCommand: false },
+      ]) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cmd:${item.messageId}`),
+          threadId,
+          messageId: item.messageId,
+          text: `Payload ${item.messageId}`,
+          ...(item.isCommand
+            ? {
+                notification: {
+                  source: { kind: "command" as const },
+                  outcome: "completed" as const,
+                  summary: `Summary ${item.messageId}`,
+                  detail: `Payload ${item.messageId}`,
+                },
+              }
+            : {}),
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: item.isCommand ? "agent" : "user",
+          creationSource: item.creationSource,
+        });
+      }
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("steer-stale-cmd"),
+        threadId,
+        messageId: MessageId.make("message:stale-cmd-steer:steer"),
+        text: "no dont need to let it",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const afterSteer = yield* projections.getThreadRecords(threadId, ["runs"]);
+      const statusOf = (runs: ReadonlyArray<OrchestrationV2Run>, messageId: MessageId) =>
+        runs.find((run) => run.userMessageId === messageId)?.status;
+      assert.equal(statusOf(afterSteer.runs, stale1), "cancelled");
+      assert.equal(statusOf(afterSteer.runs, stale2), "cancelled");
+      assert.equal(statusOf(afterSteer.runs, buffered), "queued");
+      assert.equal(statusOf(afterSteer.runs, queuedHuman), "queued");
+
+      const stale3 = MessageId.make("message:stale-cmd-steer:cmd-3");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:stale-cmd-steer:cmd-3"),
+        threadId,
+        messageId: stale3,
+        text: "Another server command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "Summary cmd-3",
+          detail: "Another server command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("restart-stale-cmd"),
+        threadId,
+        messageId: MessageId.make("message:stale-cmd-steer:restart"),
+        text: "Restart with new direction",
+        attachments: [],
+        dispatchMode: { type: "restart_active", targetRunId: activeRun.id },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const afterRestart = yield* projections.getThreadRecords(threadId, ["runs"]);
+      assert.equal(statusOf(afterRestart.runs, stale3), "cancelled");
+      assert.equal(statusOf(afterRestart.runs, buffered), "queued");
+      assert.equal(statusOf(afterRestart.runs, queuedHuman), "queued");
+    }).pipe(Effect.provide(customLayer), Effect.scoped);
+  },
+);
+
+it.effect(
+  "preserves newer queued command wakes when startedAhead bumps an older queued human run's ordinal",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+
+      // Case 1: Deterministic TestClock (identical timestamps) with an older wake (ordinal 2),
+      // older queued human run (ordinal 3), newer non-human run (ordinal 4) that starts ahead,
+      // and a fresh command wake (ordinal 5). Starting the older human run bumps its ordinal
+      // to 6 (> 5): older wake 2 is dropped, while fresh wake 5 is preserved and runs afterward.
+      const tieThreadId = ThreadId.make("thread:started-ahead-tie-clock");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-started-ahead-tie"),
+        threadId: tieThreadId,
+        projectId: ProjectId.make("project:started-ahead-tie"),
+        title: "startedAhead tie clock",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-started-ahead-tie-1"),
+        threadId: tieThreadId,
+        messageId: MessageId.make("message:started-ahead-tie:1"),
+        text: "Initial turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const tieRun1 = (yield* projections.getThreadRecords(tieThreadId, ["runs"])).runs[0]!;
+      const olderWakeMsgId = MessageId.make("message:started-ahead-tie:older-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-tie:older-wake"),
+        threadId: tieThreadId,
+        messageId: olderWakeMsgId,
+        text: "Older command finished.",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "older-cmd: finished",
+          detail: "Older command finished.",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const olderHumanMsgId = MessageId.make("message:started-ahead-tie:older-human");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-tie:older-human"),
+        threadId: tieThreadId,
+        messageId: olderHumanMsgId,
+        text: "Older queued human prompt",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      // Stop holds the queue so a newer non-human run (ordinal 4) can start ahead of ordinal 3.
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-started-ahead-tie-1"),
+        threadId: tieThreadId,
+        runId: tieRun1.id,
+        holdQueue: true,
+      });
+      const aheadMsgId = MessageId.make("message:started-ahead-tie:ahead-agent");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-tie:ahead-agent"),
+        threadId: tieThreadId,
+        messageId: aheadMsgId,
+        text: "Agent follow-up running ahead",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const freshWakeMsgId = MessageId.make("message:started-ahead-tie:fresh-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-tie:fresh-wake"),
+        threadId: tieThreadId,
+        messageId: freshWakeMsgId,
+        text: "Fresh command finished.",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "fresh-cmd: finished",
+          detail: "Fresh command finished.",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const beforeStartTie = yield* projections.getThreadRecords(tieThreadId, ["runs"]);
+      const aheadRun = beforeStartTie.runs.find((run) => run.userMessageId === aheadMsgId)!;
+      const olderHumanQueued = beforeStartTie.runs.find(
+        (run) => run.userMessageId === olderHumanMsgId,
+      )!;
+      const freshWakeQueued = beforeStartTie.runs.find(
+        (run) => run.userMessageId === freshWakeMsgId,
+      )!;
+      assert.equal(olderHumanQueued.ordinal, 3);
+      assert.equal(aheadRun.ordinal, 4);
+      assert.equal(freshWakeQueued.ordinal, 5);
+
+      yield* projections.apply({
+        id: EventId.make("event:started-ahead-tie:ahead-completed"),
+        type: "run.updated",
+        threadId: tieThreadId,
+        runId: aheadRun.id,
+        occurredAt: now,
+        payload: { ...aheadRun, status: "completed", startedAt: now, completedAt: now },
+      });
+      // Starting the older human run bumps its transcript ordinal from 3 to 6 (> freshWake 5).
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make("start-queued-older-human-tie"),
+        threadId: tieThreadId,
+        runId: olderHumanQueued.id,
+      });
+
+      const afterHumanStarts = yield* projections.getThreadRecords(tieThreadId, ["runs"]);
+      const olderWakeAfterStart = afterHumanStarts.runs.find(
+        (run) => run.userMessageId === olderWakeMsgId,
+      )!;
+      const olderHumanStarted = afterHumanStarts.runs.find(
+        (run) => run.userMessageId === olderHumanMsgId,
+      )!;
+      const freshWakeAfterStart = afterHumanStarts.runs.find(
+        (run) => run.userMessageId === freshWakeMsgId,
+      )!;
+      assert.equal(olderHumanStarted.status, "starting");
+      assert.equal(olderHumanStarted.ordinal, 6);
+      assert.equal(olderWakeAfterStart.status, "cancelled");
+      assert.equal(freshWakeAfterStart.status, "queued");
+
+      // Completing the bumped human run and draining must NOT drop freshWake (ordinal 5 < 6).
+      yield* projections.apply({
+        id: EventId.make("event:started-ahead-tie:human-completed"),
+        type: "run.updated",
+        threadId: tieThreadId,
+        runId: olderHumanStarted.id,
+        occurredAt: now,
+        payload: { ...olderHumanStarted, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterTieDrain = yield* projections.getThreadRecords(tieThreadId, ["runs"]);
+      const freshWakeStarted = afterTieDrain.runs.find(
+        (run) => run.userMessageId === freshWakeMsgId,
+      )!;
+      assert.equal(freshWakeStarted.status, "starting");
+      assert.equal(freshWakeStarted.ordinal, 7);
+
+      // Case 2: Exact ordinal 2 (human) -> 3 (newer run) -> 4 (fresh wake), bumping human 2 -> 5
+      // on queue.resume with advancing timestamps.
+      const advThreadId = ThreadId.make("thread:started-ahead-advancing");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-started-ahead-adv"),
+        threadId: advThreadId,
+        projectId: ProjectId.make("project:started-ahead-adv"),
+        title: "startedAhead advancing clock",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-started-ahead-adv-1"),
+        threadId: advThreadId,
+        messageId: MessageId.make("message:started-ahead-adv:1"),
+        text: "Initial turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const advRun1 = (yield* projections.getThreadRecords(advThreadId, ["runs"])).runs[0]!;
+      yield* TestClock.adjust("10 millis");
+      const advHumanMsgId = MessageId.make("message:started-ahead-adv:human-2");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-adv:human-2"),
+        threadId: advThreadId,
+        messageId: advHumanMsgId,
+        text: "Queued human ordinal 2",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-started-ahead-adv-1"),
+        threadId: advThreadId,
+        runId: advRun1.id,
+        holdQueue: true,
+      });
+      yield* TestClock.adjust("10 millis");
+      const advRun3MsgId = MessageId.make("message:started-ahead-adv:run-3");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-adv:run-3"),
+        threadId: advThreadId,
+        messageId: advRun3MsgId,
+        text: "Newer non-human run 3",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* TestClock.adjust("10 millis");
+      const advWakeMsgId = MessageId.make("message:started-ahead-adv:wake-4");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:started-ahead-adv:wake-4"),
+        threadId: advThreadId,
+        messageId: advWakeMsgId,
+        text: "Fresh command wake 4",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "wake-4: finished",
+          detail: "Fresh command wake 4",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const advRun3 = (yield* projections.getThreadRecords(advThreadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === advRun3MsgId,
+      )!;
+      assert.equal(advRun3.ordinal, 3);
+      const completedAt = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:started-ahead-adv:run-3-completed"),
+        type: "run.updated",
+        threadId: advThreadId,
+        runId: advRun3.id,
+        occurredAt: completedAt,
+        payload: { ...advRun3, status: "completed", startedAt: completedAt, completedAt },
+      });
+
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-started-ahead-adv"),
+        threadId: advThreadId,
+      });
+      const afterAdvResume = yield* projections.getThreadRecords(advThreadId, ["runs"]);
+      const advHumanStarted = afterAdvResume.runs.find(
+        (run) => run.userMessageId === advHumanMsgId,
+      )!;
+      const advWakeAfterResume = afterAdvResume.runs.find(
+        (run) => run.userMessageId === advWakeMsgId,
+      )!;
+      assert.equal(advHumanStarted.status, "starting");
+      assert.equal(advHumanStarted.ordinal, 5);
+      assert.equal(advWakeAfterResume.status, "queued");
+      assert.equal(advWakeAfterResume.ordinal, 4);
+
+      yield* projections.apply({
+        id: EventId.make("event:started-ahead-adv:human-2-completed"),
+        type: "run.updated",
+        threadId: advThreadId,
+        runId: advHumanStarted.id,
+        occurredAt: completedAt,
+        payload: { ...advHumanStarted, status: "completed", startedAt: completedAt, completedAt },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterAdvDrain = yield* projections.getThreadRecords(advThreadId, ["runs"]);
+      const advWakeStarted = afterAdvDrain.runs.find((run) => run.userMessageId === advWakeMsgId)!;
+      assert.equal(advWakeStarted.status, "starting");
+      assert.equal(advWakeStarted.ordinal, 6);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "cancels held older command wakes immediately on release during start_immediately, restart_active, and promote-to-steer",
+  () => {
+    const noInterruptRestartCapabilities = {
+      ...CodexProviderCapabilities,
+      turns: {
+        ...CodexProviderCapabilities.turns,
+        supportsInterrupt: true,
+        supportsQueuedMessages: true,
+        supportsSteeringByInterruptRestart: false,
+      },
+    };
+    const customAdapter = {
+      ...adapter,
+      getCapabilities: () => Effect.succeed(noInterruptRestartCapabilities),
+      openSession: (input) =>
+        Effect.succeed({
+          providerSession: {
+            id: input.providerSessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: input.runtimePolicy.cwd,
+            model: input.modelSelection.model,
+            capabilities: noInterruptRestartCapabilities,
+            createdAt: DateTime.makeUnsafe(0),
+            updatedAt: DateTime.makeUnsafe(0),
+            lastError: null,
+          },
+          events: Stream.empty,
+          ensureThread: () => Effect.die("unused"),
+          resumeThread: () => Effect.die("unused"),
+          startTurn: () => Effect.void,
+          resumeTurn: () => Effect.void,
+          compactThread: () => Effect.void,
+          steerTurn: () => Effect.void,
+          interruptTurn: () => Effect.void,
+          unloadThread: () => Effect.void,
+          respondRuntimeRequest: () => Effect.void,
+          close: () => Effect.void,
+        } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+    } satisfies ProviderAdapter.ProviderAdapter["Service"];
+    const customLayer = Layer.mergeAll(
+      layerDatabase,
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "held-stale-cmd-release" },
+        ProviderAdapterRegistry.layerFromAdapters([customAdapter]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+
+      // Case 1: Stop holds older command wakes + older human message + buffered wake.
+      // Human sends start_immediately from web -> held command wakes are cancelled immediately
+      // with a single cancelled run.updated event (never released-then-cancelled), while other
+      // held runs are released as unheld queued runs.
+      const startThreadId = ThreadId.make("thread:held-release-start-immediately");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-held-release-start"),
+        threadId: startThreadId,
+        projectId: ProjectId.make("project:held-release-start"),
+        title: "Held release start_immediately",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-held-release-1"),
+        threadId: startThreadId,
+        messageId: MessageId.make("message:held-release-start:1"),
+        text: "Initial turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const startRun1 = (yield* projections.getThreadRecords(startThreadId, ["runs"])).runs[0]!;
+      const heldCmd1MsgId = MessageId.make("message:held-release-start:cmd-1");
+      const heldCmd2MsgId = MessageId.make("message:held-release-start:cmd-2");
+      const heldHumanMsgId = MessageId.make("message:held-release-start:human");
+      const heldMonitorMsgId = MessageId.make("message:held-release-start:monitor");
+      for (const item of [
+        { messageId: heldCmd1MsgId, kind: "command" as const },
+        { messageId: heldCmd2MsgId, kind: "command" as const },
+        { messageId: heldHumanMsgId, kind: "human" as const },
+        { messageId: heldMonitorMsgId, kind: "monitor" as const },
+      ]) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cmd:${item.messageId}`),
+          threadId: startThreadId,
+          messageId: item.messageId,
+          text: `Payload ${item.messageId}`,
+          ...(item.kind === "human"
+            ? {}
+            : {
+                notification: {
+                  source: { kind: item.kind },
+                  outcome: "completed" as const,
+                  summary: `Summary ${item.messageId}`,
+                  detail: `Payload ${item.messageId}`,
+                },
+              }),
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: item.kind === "human" ? "user" : "agent",
+          creationSource: item.kind === "human" ? "web" : "server",
+        });
+      }
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-held-release-start-1"),
+        threadId: startThreadId,
+        runId: startRun1.id,
+        holdQueue: true,
+      });
+
+      const runByMsg = (runs: ReadonlyArray<OrchestrationV2Run>, messageId: MessageId) =>
+        runs.find((run) => run.userMessageId === messageId)!;
+      const beforeStartImmediate = yield* projections.getThreadRecords(startThreadId, ["runs"]);
+      assert.equal(runByMsg(beforeStartImmediate.runs, heldCmd1MsgId).queueHeld, true);
+      assert.equal(runByMsg(beforeStartImmediate.runs, heldCmd2MsgId).queueHeld, true);
+      assert.equal(runByMsg(beforeStartImmediate.runs, heldHumanMsgId).queueHeld, true);
+      assert.equal(runByMsg(beforeStartImmediate.runs, heldMonitorMsgId).queueHeld, true);
+
+      const humanStartMsgId = MessageId.make("message:held-release-start:human-next");
+      const startDispatch = yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-held-release-human-next"),
+        threadId: startThreadId,
+        messageId: humanStartMsgId,
+        text: "Skip stale commands and do this instead",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      // Immediately during the human turn (before it finishes or resumes the queue):
+      const afterStartImmediate = yield* projections.getThreadRecords(startThreadId, ["runs"]);
+      const humanStartRun = runByMsg(afterStartImmediate.runs, humanStartMsgId);
+      const heldCmd1Run = runByMsg(afterStartImmediate.runs, heldCmd1MsgId);
+      const heldCmd2Run = runByMsg(afterStartImmediate.runs, heldCmd2MsgId);
+      const heldHumanRun = runByMsg(afterStartImmediate.runs, heldHumanMsgId);
+      const heldMonitorRun = runByMsg(afterStartImmediate.runs, heldMonitorMsgId);
+      assert.equal(humanStartRun.status, "starting");
+      assert.equal(heldCmd1Run.status, "cancelled");
+      assert.equal(heldCmd1Run.queueHeld, false);
+      assert.equal(heldCmd2Run.status, "cancelled");
+      assert.equal(heldCmd2Run.queueHeld, false);
+      assert.equal(heldHumanRun.status, "queued");
+      assert.equal(heldHumanRun.queueHeld, false);
+      assert.equal(heldMonitorRun.status, "queued");
+      assert.equal(heldMonitorRun.queueHeld, false);
+      for (const cancelledRunId of [heldCmd1Run.id, heldCmd2Run.id]) {
+        const runUpdates = startDispatch.storedEvents.filter(
+          (stored) =>
+            stored.event.type === "run.updated" && stored.event.payload.id === cancelledRunId,
+        );
+        assert.equal(runUpdates.length, 1);
+        assert.equal(
+          runUpdates[0]!.event.type === "run.updated" && runUpdates[0]!.event.payload.status,
+          "cancelled",
+        );
+      }
+
+      // Case 2: queuedRunStop (restart_active when !supportsSteeringByInterruptRestart) with a
+      // held older command wake -> cancelled immediately (no release event), so it NEVER runs
+      // ahead of or after the human's queued restart.
+      const restartThreadId = ThreadId.make("thread:held-release-restart-active");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-held-release-restart"),
+        threadId: restartThreadId,
+        projectId: ProjectId.make("project:held-release-restart"),
+        title: "Held release restart_active",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-held-release-restart-1"),
+        threadId: restartThreadId,
+        messageId: MessageId.make("message:held-release-restart:1"),
+        text: "Active turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const restartInitial = yield* projections.getThreadRecords(restartThreadId, [
+        "runs",
+        "providerThreads",
+      ]);
+      const restartActiveRun = restartInitial.runs[0]!;
+      const restartProviderThread = restartInitial.providerThreads.find(
+        (candidate) => candidate.id === restartActiveRun.providerThreadId,
+      )!;
+      const liveSessionId = ProviderSessionId.make("session:held-release-restart");
+      yield* sessionManager.open({
+        threadId: restartThreadId,
+        providerSessionId: liveSessionId,
+        modelSelection,
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:session"),
+        type: "provider-session.attached",
+        threadId: restartThreadId,
+        occurredAt: now,
+        payload: {
+          id: liveSessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: process.cwd(),
+          model: modelSelection.model,
+          capabilities: noInterruptRestartCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:pt"),
+        type: "provider-thread.updated",
+        threadId: restartThreadId,
+        occurredAt: now,
+        payload: {
+          ...restartProviderThread,
+          providerSessionId: liveSessionId,
+          status: "active",
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:running"),
+        type: "run.updated",
+        threadId: restartThreadId,
+        runId: restartActiveRun.id,
+        occurredAt: now,
+        payload: { ...restartActiveRun, status: "running", startedAt: now },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:turn"),
+        type: "provider-turn.updated",
+        threadId: restartThreadId,
+        runId: restartActiveRun.id,
+        occurredAt: now,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:held-release-restart"),
+          providerThreadId: restartProviderThread.id,
+          nodeId: restartActiveRun.rootNodeId!,
+          runAttemptId: restartActiveRun.activeAttemptId!,
+          nativeTurnRef: {
+            driver: adapter.driver,
+            nativeId: "native:held-release-restart",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+
+      const heldRestartWakeMsgId = MessageId.make("message:held-release-restart:held-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:held-release-restart:held-wake"),
+        threadId: restartThreadId,
+        messageId: heldRestartWakeMsgId,
+        text: "Old held command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "old-held-wake: finished",
+          detail: "Old held command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const heldRestartWake = runByMsg(
+        (yield* projections.getThreadRecords(restartThreadId, ["runs"])).runs,
+        heldRestartWakeMsgId,
+      );
+      // Mark held (e.g., carried over from an earlier Stop/provider-failure hold).
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:hold-wake"),
+        type: "run.updated",
+        threadId: restartThreadId,
+        runId: heldRestartWake.id,
+        occurredAt: now,
+        payload: { ...heldRestartWake, queueHeld: true },
+      });
+
+      yield* TestClock.adjust("10 millis");
+      const restartHumanMsgId = MessageId.make("message:held-release-restart:human-restart");
+      const restartDispatch = yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:held-release-restart:human-restart"),
+        threadId: restartThreadId,
+        messageId: restartHumanMsgId,
+        text: "Restart with new human prompt",
+        attachments: [],
+        dispatchMode: { type: "restart_active", targetRunId: restartActiveRun.id },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const afterRestartQueued = yield* projections.getThreadRecords(restartThreadId, ["runs"]);
+      const heldWakeAfterRestart = runByMsg(afterRestartQueued.runs, heldRestartWakeMsgId);
+      const restartHumanRun = runByMsg(afterRestartQueued.runs, restartHumanMsgId);
+      assert.equal(heldWakeAfterRestart.status, "cancelled");
+      assert.equal(heldWakeAfterRestart.queueHeld, false);
+      assert.equal(restartHumanRun.status, "queued");
+      assert.equal(restartHumanRun.queuePosition, 1);
+      assert.notEqual(restartHumanRun.queueHeld, true);
+      const heldWakeEvents = restartDispatch.storedEvents.filter(
+        (stored) =>
+          stored.event.type === "run.updated" && stored.event.payload.id === heldRestartWake.id,
+      );
+      assert.equal(heldWakeEvents.length, 1);
+      assert.equal(
+        heldWakeEvents[0]!.event.type === "run.updated" && heldWakeEvents[0]!.event.payload.status,
+        "cancelled",
+      );
+
+      // Interrupt/complete the active run and drain: human restart runs FIRST, held wake never runs.
+      const afterStopTime = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:active-interrupted"),
+        type: "run.updated",
+        threadId: restartThreadId,
+        runId: restartActiveRun.id,
+        occurredAt: afterStopTime,
+        payload: {
+          ...restartActiveRun,
+          status: "interrupted",
+          startedAt: now,
+          completedAt: afterStopTime,
+        },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterRestartDrain1 = yield* projections.getThreadRecords(restartThreadId, ["runs"]);
+      const restartHumanStarted = runByMsg(afterRestartDrain1.runs, restartHumanMsgId);
+      assert.equal(restartHumanStarted.status, "starting");
+      assert.equal(runByMsg(afterRestartDrain1.runs, heldRestartWakeMsgId).status, "cancelled");
+
+      yield* projections.apply({
+        id: EventId.make("event:held-release-restart:human-completed"),
+        type: "run.updated",
+        threadId: restartThreadId,
+        runId: restartHumanStarted.id,
+        occurredAt: afterStopTime,
+        payload: {
+          ...restartHumanStarted,
+          status: "completed",
+          startedAt: afterStopTime,
+          completedAt: afterStopTime,
+        },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const afterRestartDrain2 = yield* projections.getThreadRecords(restartThreadId, ["runs"]);
+      assert.equal(runByMsg(afterRestartDrain2.runs, heldRestartWakeMsgId).status, "cancelled");
+
+      // Case 3: queued-message.promote-to-steer via stopRunForQueuedCommand (skipping /compact)
+      // cancels older unheld command wakes while preserving newer command wakes.
+      const compactThreadId = ThreadId.make("thread:promote-skip-compact-stale-wake");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-promote-skip-compact"),
+        threadId: compactThreadId,
+        projectId: ProjectId.make("project:promote-skip-compact"),
+        title: "Promote skip compact",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-promote-skip-compact"),
+        threadId: compactThreadId,
+        messageId: MessageId.make("message:promote-skip-compact:compact"),
+        text: "/compact",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const compactRun = (yield* projections.getThreadRecords(compactThreadId, ["runs"])).runs[0]!;
+      yield* projections.apply({
+        id: EventId.make("event:promote-skip-compact:running"),
+        type: "run.updated",
+        threadId: compactThreadId,
+        runId: compactRun.id,
+        occurredAt: afterStopTime,
+        payload: { ...compactRun, status: "running", startedAt: afterStopTime },
+      });
+
+      const oldCompactWakeMsgId = MessageId.make("message:promote-skip-compact:old-wake");
+      const promotedHumanMsgId = MessageId.make("message:promote-skip-compact:human");
+      const newCompactWakeMsgId = MessageId.make("message:promote-skip-compact:new-wake");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:promote-skip-compact:old-wake"),
+        threadId: compactThreadId,
+        messageId: oldCompactWakeMsgId,
+        text: "Older command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "old-compact-wake: finished",
+          detail: "Older command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:promote-skip-compact:human"),
+        threadId: compactThreadId,
+        messageId: promotedHumanMsgId,
+        text: "Skip compaction and answer now",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* TestClock.adjust("10 millis");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:promote-skip-compact:new-wake"),
+        threadId: compactThreadId,
+        messageId: newCompactWakeMsgId,
+        text: "Newer command wake",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "new-compact-wake: finished",
+          detail: "Newer command wake",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+      const promotedHumanQueued = runByMsg(
+        (yield* projections.getThreadRecords(compactThreadId, ["runs"])).runs,
+        promotedHumanMsgId,
+      );
+
+      yield* orchestrator.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("cmd:promote-skip-compact:promote"),
+        threadId: compactThreadId,
+        queuedRunId: promotedHumanQueued.id,
+        targetRunId: compactRun.id,
+      });
+
+      const afterPromote = yield* projections.getThreadRecords(compactThreadId, ["runs"]);
+      assert.equal(runByMsg(afterPromote.runs, oldCompactWakeMsgId).status, "cancelled");
+      assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).status, "queued");
+      assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).queuePosition, 1);
+      assert.equal(runByMsg(afterPromote.runs, newCompactWakeMsgId).status, "queued");
+
+      const compactEndedAt = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:promote-skip-compact:compact-interrupted"),
+        type: "run.updated",
+        threadId: compactThreadId,
+        runId: compactRun.id,
+        occurredAt: compactEndedAt,
+        payload: {
+          ...compactRun,
+          status: "interrupted",
+          startedAt: afterStopTime,
+          completedAt: compactEndedAt,
+        },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterCompactDrain1 = yield* projections.getThreadRecords(compactThreadId, ["runs"]);
+      const promotedStarted = runByMsg(afterCompactDrain1.runs, promotedHumanMsgId);
+      assert.equal(promotedStarted.status, "starting");
+      assert.equal(runByMsg(afterCompactDrain1.runs, newCompactWakeMsgId).status, "queued");
+
+      yield* projections.apply({
+        id: EventId.make("event:promote-skip-compact:human-completed"),
+        type: "run.updated",
+        threadId: compactThreadId,
+        runId: promotedStarted.id,
+        occurredAt: compactEndedAt,
+        payload: {
+          ...promotedStarted,
+          status: "completed",
+          startedAt: compactEndedAt,
+          completedAt: compactEndedAt,
+        },
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const afterCompactDrain2 = yield* projections.getThreadRecords(compactThreadId, ["runs"]);
+      assert.equal(runByMsg(afterCompactDrain2.runs, newCompactWakeMsgId).status, "starting");
+    }).pipe(Effect.provide(customLayer), Effect.scoped);
+  },
+);
