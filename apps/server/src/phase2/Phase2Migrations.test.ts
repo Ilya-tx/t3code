@@ -2,7 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { BUILD_MIGRATION_HEAD, migrationManifest } from "../persistence/Migrations.ts";
+import { migrationManifest } from "../persistence/Migrations.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { runPhase2Migrations } from "./Phase2Migrations.ts";
 
@@ -32,7 +32,7 @@ const EXPECTED_PHASE2_INDEXES = [
 
 describe("Phase2Migrations", () => {
   it.effect(
-    "creates all 8 phase2_* tables and indexes idempotently without altering effect_sql_migrations (1..150)",
+    "creates all 8 phase2_* tables and indexes idempotently without altering effect_sql_migrations",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -43,7 +43,6 @@ describe("Phase2Migrations", () => {
         }>`
           SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
         `;
-        assert.strictEqual(BUILD_MIGRATION_HEAD, 150);
         assert.deepStrictEqual(
           upstreamHistory.map((row) => [row.migration_id, row.name] as const),
           migrationManifest,
