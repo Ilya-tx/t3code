@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **Unofficial Fork Notice:** This repository (`EliaSupernova/t3code`) is an **unofficial fork** derived from the MIT-licensed source code of [T3 Code](https://github.com/pingdotgg/t3code). It is **not affiliated with, endorsed by, or maintained by T3 Tools, Inc.** All T3 Code trademarks, logos, wordmarks, and brand assets remain the property of T3 Tools, Inc. (see [TRADEMARK.md](./TRADEMARK.md)).
+>
+> Releases published from this repository are unofficial fork builds, not official T3 Tools, Inc. distributions. For official releases, visit [t3.codes](https://t3.codes) or [github.com/pingdotgg/t3code](https://github.com/pingdotgg/t3code).
+
+## Updating this fork
+
+- **Linux / Server (`t3` CLI):** `t3 update` (pulls directly from [`https://github.com/EliaSupernova/t3code/releases`](https://github.com/EliaSupernova/t3code/releases), verified against `SHA256SUMS`).
+- **macOS (Desktop app):** `./scripts/update-fork-mac.sh` (downloads and verifies the latest GitHub Release from `EliaSupernova/t3code`, quits cleanly, backs up the existing app, installs the update, and relaunches; pass `--check` for a read-only version check).
+- **Publishing a new release:** Trigger the **Fork Release** GitHub Action on `EliaSupernova/t3code` (or push a `v<version>` tag).
+
+---
+
 <p align="center">
   <a href="https://t3.codes">
     <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />

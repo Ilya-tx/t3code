@@ -1,36 +1,24 @@
 <!--
-Read CONTRIBUTING.md before opening a PR. Review capacity is limited, and meeting
-the requirements does not guarantee review or merging. Solve one underlying problem.
-The same requirements apply to drafts. Draft status does not defer triage or closure.
-Use a conventional commit title in plain language, such as "fix(web): new threads no longer spike CPU".
+Use a conventional commit title in plain language, such as:
+"fix(web): keep chat column anchored when interface font size changes"
+Keep each PR focused on a single problem or enhancement.
 -->
 
 ## Problem
 
-<!-- Explain the problem in a sentence or two. Include expected behavior and
-reproduction steps or environment where relevant. -->
+<!-- Briefly describe the bug, limitation, or goal. Link any related issue. -->
 
 ## Change
 
-<!-- Explain how this fixes the problem. If it spans components or clients,
-explain why those changes are needed for the same fix. Split independent fixes. -->
-
-## Scope
-
-<!-- We accept bug fixes, not features. Link the issue that shows the bug. For a
-small fix of an obvious bug, say why it needs no issue. If a maintainer asked for
-this PR, link the request. -->
+<!-- Summarize what changed and why. If the change spans multiple apps or packages, explain how they fit together. -->
 
 ## Verification
 
-<!-- Describe the focused tests or manual checks you ran and the observed results
-for the changed behavior. Ephemeral repro output or before/after captures satisfy
-verification when a narrow fix does not warrant a permanent CI test ("Tests kept: none"
-is fine). State anything you could not check. "Tests pass" alone is insufficient;
-broad repo-wide checks are not required.
+<!-- List the checks, tests, or manual verification you ran and the observed results (e.g., `vp run check`, focused unit/integration tests, or desktop/web checks).
+For UI changes, include before/after screenshots or a short recording uploaded directly to GitHub (never commit PR-only assets). -->
 
-For UI changes, include clear before/after screenshots. Include a short recording
-when motion, timing, transitions, or interaction details are needed to demonstrate
-the change. Upload evidence to GitHub and embed or link it here. Never commit PR-only assets. -->
+## Checklist
 
-<!-- If you used an agent, end with the model and harness that did the work. -->
+- [ ] Focused on a single concern with a clear, conventional title
+- [ ] Ran relevant checks (`vp run check` and targeted tests)
+- [ ] Verified no secrets, credentials, or local machine paths are included
