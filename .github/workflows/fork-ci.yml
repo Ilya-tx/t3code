@@ -16,7 +16,7 @@ concurrency:
 jobs:
   check:
     name: Check
-    if: github.repository == 'EliaSupernova/t3code'
+    if: github.repository == 'Ilya-tx/t3code'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

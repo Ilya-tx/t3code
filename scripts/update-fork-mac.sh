@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-DEFAULT_REPO="EliaSupernova/t3code"
+DEFAULT_REPO="Ilya-tx/t3code"
 DEFAULT_APP_PATH="/Applications/T3 Code (Beta).app"
 
 REPO="$DEFAULT_REPO"
@@ -30,7 +30,7 @@ fork repository with automatic backup and rollback on failure.
 Options:
   --check             Read-only check: compare installed version vs GitHub Release
   --version <ver>     Install or check a specific release version (e.g. 0.0.48 or v0.0.48)
-  --repo <owner/repo> GitHub repository (default: EliaSupernova/t3code)
+  --repo <owner/repo> GitHub repository (default: Ilya-tx/t3code)
   --app-path <path>   Installed .app bundle path (default: /Applications/T3 Code (Beta).app)
   --allow-detached    Allow running even when invoked from inside T3 Code
   -h, --help          Show this help message

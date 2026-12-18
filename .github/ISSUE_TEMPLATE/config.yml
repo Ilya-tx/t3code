@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Releases
-    url: https://github.com/EliaSupernova/t3code/releases
+    url: https://github.com/Ilya-tx/t3code/releases
     about: Download the latest unofficial fork builds and read release notes.
   - name: Upstream T3 Code
     url: https://github.com/pingdotgg/t3code/issues
