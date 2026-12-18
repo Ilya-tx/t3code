@@ -338,7 +338,7 @@ async function play() {
         effectiveSettings,
         next.from > 0 ? next.from : undefined,
         next.from > 0,
-        false,
+        undefined,
         {
           until: next.until,
           ...(next.from > 0 ? { exactFrom: true } : {}),

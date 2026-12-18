@@ -68,19 +68,21 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       );
       // A full dictionary plus a hint still stays within xAI's 100-term limit.
       const words = Array.from({ length: 99 }, (_, index) => `word${index}`);
+      // OpenAI and ElevenLabs reject this hint, so it must not take one of their 100 slots.
+      const rejected = "<one two three four five six>";
       const transcribe = (pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer)) =>
         service
           .transcribe(provider, pcm, {
             ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
             speechLanguage: "en",
             speechCustomWords: ["T3 Code", ...words].map((term) => ({ term, aliases: [] })),
-            speechHints: ["Server"],
+            speechHints: ["Server", "T3 Code", rejected],
           })
           .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
       yield* service.setKey(provider === "openai" ? "xai" : "openai", Redacted.make("other"));
       expect((yield* Effect.flip(transcribe()))._tag).toBe("CloudSpeechError");
       yield* service.setKey(provider, Redacted.make("chosen"));
-      expect(yield* service.configured).toEqual({
+      expect(yield* service.configured()).toEqual({
         openai: true,
         xai: provider !== "elevenlabs",
         openrouter: false,
@@ -113,7 +115,11 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
           provider
         ],
       );
-      expect(form.getAll(fields.keyterms)).toEqual(["Server", "T3 Code", ...words.slice(0, 98)]);
+      expect(form.getAll(fields.keyterms)).toEqual(
+        provider === "xai"
+          ? ["Server", "T3 Code", rejected, ...words.slice(0, 97)]
+          : ["Server", "T3 Code", ...words.slice(0, 98)],
+      );
       expect(form.get(fields.language)).toBe("en");
       expect([...form.keys()].at(-1)).toBe("file");
       const wav = new DataView(
@@ -126,11 +132,11 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       );
       expect(yield* Effect.flip(transcribe())).toMatchObject({ provider, reason: "rejected-key" });
       yield* service.setKey(provider, null);
-      expect((yield* service.configured)[provider]).toBe(false);
+      expect((yield* service.configured())[provider]).toBe(false);
       yield* Effect.flip(transcribe());
       expect(upstream).toHaveBeenCalledTimes(2);
       yield* service.setKey(provider, reference);
-      expect((yield* service.configured)[provider]).toBe(true);
+      expect((yield* service.configured())[provider]).toBe(true);
       expect(read).not.toHaveBeenCalled();
       resolved = "resolved-fixture";
       expect(yield* transcribe()).toBe("hello");
@@ -358,7 +364,7 @@ it.effect("uses this machine's ElevenLabs key until a key is saved in settings",
     const lastKeys = (count: number) =>
       fake.upstream.mock.calls.slice(-count).map(([, init]) => sentKey(init));
 
-    expect((yield* service.configured).elevenlabs).toBe(true);
+    expect((yield* service.configured()).elevenlabs).toBe(true);
     const ready = yield* catalog();
     expect(ready.error).toBeUndefined();
     expect(ready.defaultModel).toBe("eleven_multilingual_v2");
@@ -373,11 +379,11 @@ it.effect("uses this machine's ElevenLabs key until a key is saved in settings",
 
     // Removing it goes back to the machine's key.
     yield* service.setKey("elevenlabs", null);
-    expect((yield* service.configured).elevenlabs).toBe(true);
+    expect((yield* service.configured()).elevenlabs).toBe(true);
     yield* catalog();
     expect(lastKeys(2)).toEqual([MACHINE_KEY, MACHINE_KEY]);
     // Other providers never use it.
-    expect((yield* service.configured).xai).toBe(false);
+    expect((yield* service.configured()).xai).toBe(false);
   }),
 );
 
@@ -402,10 +408,10 @@ it.effect("never sends the stored-secret marker as a key", () =>
     const service = yield* fake.service;
     // A settings value still holding the marker never reached the secret store.
     yield* service.setKey("elevenlabs", Redacted.make(STORED_SECRET_MARKER));
-    expect((yield* service.configured).elevenlabs).toBe(false);
+    expect((yield* service.configured()).elevenlabs).toBe(false);
     for (const provider of ["openai", "xai", "openrouter"] as const) {
       yield* service.setKey(provider, Redacted.make(STORED_SECRET_MARKER));
-      expect((yield* service.configured)[provider]).toBe(false);
+      expect((yield* service.configured())[provider]).toBe(false);
     }
     const catalog = yield* service
       .synthesisModels("elevenlabs")
@@ -431,7 +437,7 @@ it.effect("never sends the stored-secret marker as a key", () =>
 
     // With a machine key, that key is sent instead, never the marker.
     machine.key = MACHINE_KEY;
-    expect((yield* service.configured).elevenlabs).toBe(true);
+    expect((yield* service.configured()).elevenlabs).toBe(true);
     yield* service
       .synthesisModels("elevenlabs")
       .pipe(Effect.provideService(FetchHttpClient.Fetch, fake.upstream));
@@ -516,7 +522,7 @@ it.effect("waits for a Keychain prompt beyond the catalog's network deadline", (
     const upstream = fakeElevenLabs(timedSpeech);
     const service = yield* fake.service;
     // A presence check holds the one lookup while the catalog waits for it.
-    const presence = yield* Effect.forkChild(service.configured);
+    const presence = yield* Effect.forkChild(service.configured());
     const catalog = yield* service
       .synthesisModels("elevenlabs")
       .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream), Effect.forkChild);
@@ -533,22 +539,22 @@ it.effect("says where the ElevenLabs key comes from", () =>
   Effect.gen(function* () {
     const machine = { key: MACHINE_KEY as string | undefined };
     const service = yield* withMachineKey(machine).service;
-    expect(yield* service.configured).toMatchObject({
+    expect(yield* service.configured()).toMatchObject({
       elevenlabs: true,
       elevenlabsKey: { saved: false, machine: true },
     });
     yield* service.setKey("elevenlabs", Redacted.make("sk_fake_saved_key"));
-    expect(yield* service.configured).toMatchObject({
+    expect(yield* service.configured()).toMatchObject({
       elevenlabs: true,
       elevenlabsKey: { saved: true, machine: true },
     });
     machine.key = undefined;
-    expect(yield* service.configured).toMatchObject({
+    expect(yield* service.configured()).toMatchObject({
       elevenlabs: true,
       elevenlabsKey: { saved: true, machine: false },
     });
     yield* service.setKey("elevenlabs", null);
-    expect(yield* service.configured).toMatchObject({
+    expect(yield* service.configured()).toMatchObject({
       elevenlabs: false,
       elevenlabsKey: { saved: false, machine: false },
     });
@@ -908,4 +914,57 @@ it.effect(
       expect(fake.keychain).toHaveBeenCalledTimes(2);
       expect(records.some((line) => JSON.parse(line).name === "CloudSpeech.transcribe")).toBe(true);
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "prewarms the OpenRouter catalog on an OpenRouter key check without weakening the ZDR guard",
+  () => {
+    const catalogRequested = Promise.withResolvers<void>();
+    const catalog = Promise.withResolvers<Response>();
+    let catalogRequests = 0;
+    const upstream = vi.fn<typeof fetch>(async (input) => {
+      if (!new URL(String(input)).pathname.endsWith("/models"))
+        return Response.json({ text: "hello" });
+      catalogRequests += 1;
+      catalogRequested.resolve();
+      return await catalog.promise;
+    });
+    const cloudLayer = CloudSpeech.layer.pipe(
+      Layer.provide(SecretResolverLayer.layer),
+      Layer.provide(NodeCrypto.layerSecureRandom),
+      Layer.provide(NodeServices.layer),
+      Layer.provide(FetchHttpClient.layer),
+      Layer.provide(ServerSettings.ServerSettingsService.layerTest()),
+    );
+    return Effect.gen(function* () {
+      const service = yield* CloudSpeech.CloudSpeech;
+      const pcm = new Uint8Array(new Float32Array([0, 0.5]).buffer);
+      const transcribe = (model: string) =>
+        service.transcribe(
+          "openrouter",
+          pcm,
+          { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, speechLanguage: "en" },
+          model,
+        );
+
+      expect(yield* service.configured("openrouter")).toMatchObject({ openrouter: false });
+      yield* service.setKey("openrouter", Redacted.make("router-key"));
+      expect(yield* service.configured()).toMatchObject({ openrouter: true });
+      expect(yield* service.configured("openai")).toMatchObject({ openrouter: true });
+      expect(catalogRequests).toBe(0);
+
+      // The key check answers while the catalog fetch is still pending.
+      expect(yield* service.configured("openrouter")).toMatchObject({ openrouter: true });
+      yield* Effect.promise(() => catalogRequested.promise);
+      const pending = yield* transcribe("acme/transcribe-1").pipe(Effect.forkChild);
+      catalog.resolve(Response.json({ data: [{ id: "acme/transcribe-1" }] }));
+      expect(yield* Fiber.join(pending)).toBe("hello");
+
+      expect(yield* Effect.flip(transcribe("acme/delisted"))).toMatchObject({
+        provider: "openrouter",
+        reason: "model-unavailable",
+      });
+      expect(catalogRequests).toBe(1);
+    }).pipe(Effect.provide(cloudLayer), Effect.provideService(FetchHttpClient.Fetch, upstream));
+  },
 );

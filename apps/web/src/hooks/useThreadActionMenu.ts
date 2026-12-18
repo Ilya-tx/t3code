@@ -168,7 +168,7 @@ export function useThreadActionMenu(input: {
         isRegeneratingTitle,
         isRunning: !threadRuntimeCanArchive(thread.runtime),
         hasRunningSubagents: (thread.runningSubagentCount ?? 0) > 0,
-        hasCompletedRun: canMarkLatestRunUnread(thread.latestRun),
+        hasCompletedRun: canMarkLatestRunUnread(thread.latestRun, thread.source),
         supports,
         snoozePresets,
         canShareWithGuest,

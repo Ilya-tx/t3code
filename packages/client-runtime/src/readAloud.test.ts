@@ -729,7 +729,7 @@ it("reads only the finished sentences of a reply still being written, then on fr
   const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
   const sofar = "**Done.** Next one. Thi";
   const until = sofar.indexOf(" Thi");
-  const first = controller.start("1", sofar, settings, undefined, false, false, { until });
+  const first = controller.start("1", sofar, settings, undefined, false, undefined, { until });
   await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
   // The bold mark is read as the reply shows it, not cut in half.
   expect(texts).toEqual(["Done. Next one."]);
@@ -739,7 +739,7 @@ it("reads only the finished sentences of a reply still being written, then on fr
   expect(controller.getSnapshot().status).toBe("idle");
 
   const whole = "**Done.** Next one. Third and last.";
-  const rest = controller.start("1", whole, settings, until, true, false, {
+  const rest = controller.start("1", whole, settings, until, true, undefined, {
     until: whole.length,
   });
   await vi.waitFor(() => expect(texts).toHaveLength(2));
@@ -749,7 +749,9 @@ it("reads only the finished sentences of a reply still being written, then on fr
   await rest;
 
   // Nothing is read past the end of what is finished.
-  await controller.start("1", whole, settings, whole.length, true, false, { until: whole.length });
+  await controller.start("1", whole, settings, whole.length, true, undefined, {
+    until: whole.length,
+  });
   expect(texts).toHaveLength(2);
 });
 
@@ -758,7 +760,7 @@ it("follows a rewrite's words in the reply as shown, and reads from a place pick
   const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
   const shown = "## Done\n\nI fixed `speech.ts` today.";
   const prose = "I fixed the speech file today.";
-  void controller.start("1", prose, settings, undefined, false, false, { shown });
+  void controller.start("1", prose, settings, undefined, false, undefined, { shown });
   await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
   expect(texts).toEqual([prose]);
   // Renderers align what they show with the reply, not with the words heard.

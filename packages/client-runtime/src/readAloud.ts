@@ -348,7 +348,10 @@ function spokenExactStart(speech: ReadAloudSpeech, from: number) {
 }
 
 /** Where in the speech the word at or after markdown offset `from` starts. */
-function spokenWordStart(speech: ReadAloudSpeech, from: number) {
+function spokenWordStart(speech: ReadAloudSpeech, from: number, resumeAt?: number) {
+  // A hard chunk split can fall inside a word. Looking it up in the whole reply would
+  // replay the previous chunk. Reuse the boundary if it still maps to the same source.
+  if (resumeAt !== undefined && speech.sources[resumeAt] === from) return resumeAt;
   const at = speech.sources.findIndex((source) => source >= from);
   return at === -1 ? undefined : spokenWordAt(speech.text, at).start;
 }
@@ -395,13 +398,15 @@ function spokenPlace(
   from: number | undefined,
   fromWord: boolean,
   exactFrom = false,
+  resumeAt?: number,
 ) {
   if (from === undefined) return 0;
   const within = rewrite?.speech ?? speech;
   const at = exactFrom
     ? spokenExactStart(within, from)
     : fromWord
-      ? spokenWordStart(within, from)
+      ? // `resumeAt` is an offset in `speech`, so it cannot place a word in a rewrite's shown reply.
+        spokenWordStart(within, from, rewrite ? undefined : resumeAt)
       : readAloudBlockFrom(within, from)?.spokenStart;
   return rewrite && at !== undefined ? rewrite.map.rewriteAt(at) : at;
 }
@@ -541,8 +546,8 @@ export function createReadAloudController(
   };
   /**
    * Reads `markdown` aloud from the top, or from the first block that ends after markdown offset
-   * `from`; speech is made only from there on. With `keepPaused`, a reading paused when the new
-   * speech is ready stays paused. `part` reads part of the reply, or a rewrite of it.
+   * `from`; speech is made only from there on. On a speed change, `resumeAt` keeps the spoken
+   * offset and the current pause state. `part` reads part of the reply, or a rewrite of it.
    */
   const start = async (
     id: string,
@@ -550,7 +555,7 @@ export function createReadAloudController(
     settings: ReadAloudSettings,
     from?: number,
     fromWord = false,
-    keepPaused = false,
+    resumeAt?: number,
     part?: ReadAloudPart,
   ) => {
     const request = ++requests;
@@ -568,12 +573,12 @@ export function createReadAloudController(
       speech: shownSpeech,
       map: readAloudRewriteMap(speech, shownSpeech),
     };
-    const offset = spokenPlace(speech, rewrite, from, fromWord, part?.exactFrom === true);
+    const offset = spokenPlace(speech, rewrite, from, fromWord, part?.exactFrom === true, resumeAt);
     // Nothing is read after `from`, such as in a skipped closing code block: keep reading.
     if (offset === undefined) return;
     const end = part?.until === undefined ? speech.text.length : spokenEnd(speech, part.until);
     // Read after the wait, so a pause or resume made meanwhile is kept.
-    const startPaused = keepPaused && paused;
+    const startPaused = resumeAt !== undefined && paused;
     release();
     if (settings.provider === "off") return;
     reading = { id, markdown, settings, words, part, rewrite };
@@ -755,7 +760,7 @@ export function createReadAloudController(
      */
     jump(id: string, from: number) {
       return reading && isReading(id)
-        ? start(id, reading.markdown, reading.settings, from, false, false, reading.part)
+        ? start(id, reading.markdown, reading.settings, from, false, undefined, reading.part)
         : null;
     },
     /**
@@ -774,7 +779,7 @@ export function createReadAloudController(
       if (at === undefined) return null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
         return Promise.resolve();
-      return start(id, reading.markdown, reading.settings, from, true, false, reading.part);
+      return start(id, reading.markdown, reading.settings, from, true, undefined, reading.part);
     },
     /** Reads on at `speed`; players that cannot change rate read again from the current word. */
     setSpeed(speed: number) {
@@ -797,7 +802,7 @@ export function createReadAloudController(
         : speech.sources.slice(spokenAt).find((source) => source >= 0);
       return from === undefined || from === null
         ? null
-        : start(current.id, current.markdown, reading.settings, from, true, true, current.part);
+        : start(current.id, current.markdown, reading.settings, from, true, spokenAt, current.part);
     },
     /** How loud the reply being read is, from 0 to 1, while it plays. */
     subscribeLevel(listener: (level: number) => void) {

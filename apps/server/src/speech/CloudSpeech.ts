@@ -344,8 +344,9 @@ function elevenLabsAudioBody(
   for (const term of speechRecognitionWords(
     options.speechHints,
     options.speechCustomWords.map(({ term }) => term),
+    (term) => term.length <= 50 && term.split(/\s+/).length <= 5,
   )) {
-    if (term.length <= 50 && term.split(/\s+/).length <= 5) form.append("keyterms", term);
+    form.append("keyterms", term);
   }
   form.set("tag_audio_events", "false");
   form.set("file", new Blob([audio], { type: "audio/wav" }), "dictation.wav");
@@ -364,8 +365,8 @@ function audioBody(
   for (const term of speechRecognitionWords(
     options.speechHints,
     options.speechCustomWords.map(({ term }) => term),
+    provider === "openai" ? (term) => !/[<>\r\n]/.test(term) : undefined,
   )) {
-    if (provider === "openai" && /[<>\r\n]/.test(term)) continue;
     form.append(provider === "openai" ? "keywords[]" : "keyterm", term);
   }
   if (provider === "xai") {
@@ -401,7 +402,9 @@ export class CloudSpeech extends Context.Service<
       provider: CloudSpeechSynthesisProvider,
       request: SpeechSynthesisRequest,
     ) => Stream.Stream<SpeechSynthesisPart, SpeechSynthesisError | ServerSettingsError>;
-    readonly configured: Effect.Effect<CloudSpeechKeys, ServerSettingsError>;
+    readonly configured: (
+      warm?: CloudSpeechProvider,
+    ) => Effect.Effect<CloudSpeechKeys, ServerSettingsError>;
     /** OpenRouter's public transcription catalog, cached briefly on this server. */
     readonly models: Effect.Effect<ReadonlyArray<CloudSpeechModel>, CloudSpeechError>;
     readonly setKey: (
@@ -429,6 +432,7 @@ export const layer = Layer.effect(
       yield* Effect.serviceOption(MachineSpeechKey),
       () => noMachineSpeechKey,
     );
+    const scope = yield* Effect.scope;
     const credentials = settings.getSettings.pipe(
       Effect.map((value) => value.cloudSpeechCredentials),
     );
@@ -463,26 +467,6 @@ export const layer = Layer.effect(
       source !== undefined && "machine" in source && (status === 401 || status === 403)
         ? machineKey.forgetElevenLabs
         : Effect.void;
-    // Both ElevenLabs sources are reported, so removing a saved key can say what takes over.
-    const configured = credentials.pipe(
-      Effect.flatMap(({ openai, xai, openrouter, elevenlabs }) =>
-        machineKey.elevenlabs.pipe(
-          Effect.map((machine) => {
-            const elevenlabsKey = {
-              saved: savedCredential(elevenlabs) !== undefined,
-              machine: Option.isSome(machine),
-            };
-            return {
-              openai: savedCredential(openai) !== undefined,
-              xai: savedCredential(xai) !== undefined,
-              openrouter: savedCredential(openrouter) !== undefined,
-              elevenlabs: elevenlabsKey.saved || elevenlabsKey.machine,
-              elevenlabsKey,
-            };
-          }),
-        ),
-      ),
-    );
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
       http.execute(request).pipe(
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
@@ -516,6 +500,26 @@ export const layer = Layer.effect(
       ),
       (exit) => (Exit.isSuccess(exit) ? "10 minutes" : 0),
     );
+    const configured = Effect.fn("CloudSpeech.configured")(function* (warm?: CloudSpeechProvider) {
+      const { openai, xai, openrouter, elevenlabs } = yield* credentials;
+      // Both ElevenLabs sources are reported, so removing a saved key can say what takes over.
+      const elevenlabsKey = {
+        saved: savedCredential(elevenlabs) !== undefined,
+        machine: Option.isSome(yield* machineKey.elevenlabs),
+      };
+      const keys: CloudSpeechKeys = {
+        openai: savedCredential(openai) !== undefined,
+        xai: savedCredential(xai) !== undefined,
+        openrouter: savedCredential(openrouter) !== undefined,
+        elevenlabs: elevenlabsKey.saved || elevenlabsKey.machine,
+        elevenlabsKey,
+      };
+      // Warm the public ZDR catalog while the user records so stopping does not wait on a cold fetch.
+      if (warm === "openrouter" && keys.openrouter) {
+        yield* models.pipe(Effect.ignore, Effect.forkIn(scope));
+      }
+      return keys;
+    });
     const withCatalogDeadline = <A, E, R>(
       provider: CloudSpeechSynthesisProvider,
       effect: Effect.Effect<A, E, R>,

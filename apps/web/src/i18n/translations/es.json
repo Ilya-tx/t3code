@@ -2651,186 +2651,6 @@
       }
     ]
   ],
-  "c64dc6177aadc324": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Respondió a ", ["count"], " aprobación secundaria"],
-        "other": ["Respondió a ", ["count"], " aprobaciones secundarias"]
-      }
-    ]
-  ],
-  "740aef2bb0e5e885": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó responder a ", ["count"], " aprobación secundaria"],
-        "other": ["Intentó responder a ", ["count"], " aprobaciones secundarias"]
-      }
-    ]
-  ],
-  "dc78de041c12a7d0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Reconcilió ", ["count"], " enlace de tarea"],
-        "other": ["Reconcilió ", ["count"], " enlaces de tarea"]
-      }
-    ]
-  ],
-  "dd0498072910917f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó reconciliar ", ["count"], " enlace de tarea"],
-        "other": ["Intentó reconciliar ", ["count"], " enlaces de tarea"]
-      }
-    ]
-  ],
-  "eeb1e2222dbdd235": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Ejecutó ", ["count"], " herramienta MCP con secretos"],
-        "other": ["Ejecutó ", ["count"], " herramientas MCP con secretos"]
-      }
-    ]
-  ],
-  "0d108c2099e84e7b": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó ejecutar ", ["count"], " herramienta MCP con secretos"],
-        "other": ["Intentó ejecutar ", ["count"], " herramientas MCP con secretos"]
-      }
-    ]
-  ],
-  "6f3487f751641bb2": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Buscó en el historial de sesiones ", ["count"], " vez"],
-        "other": ["Buscó en el historial de sesiones ", ["count"], " veces"]
-      }
-    ]
-  ],
-  "e21151f3a60c2734": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó buscar en el historial de sesiones ", ["count"], " vez"],
-        "other": ["Intentó buscar en el historial de sesiones ", ["count"], " veces"]
-      }
-    ]
-  ],
-  "dbeaed392d764a29": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Comprobó el estado de conmutación de cuentas ", ["count"], " vez"],
-        "other": ["Comprobó el estado de conmutación de cuentas ", ["count"], " veces"]
-      }
-    ]
-  ],
-  "50f66b54aa472f7f": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " vez"],
-        "other": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " veces"]
-      }
-    ]
-  ],
-  "877be136240c1df3": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Gestionó ", ["count"], " disparador de automatización"],
-        "other": ["Gestionó ", ["count"], " disparadores de automatización"]
-      }
-    ]
-  ],
-  "f9475a4fd95dc0c0": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó gestionar ", ["count"], " disparador de automatización"],
-        "other": ["Intentó gestionar ", ["count"], " disparadores de automatización"]
-      }
-    ]
-  ],
-  "cb1e4a78186f70f3": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Desactivó ", ["count"], " automatización"],
-        "other": ["Desactivó ", ["count"], " automatizaciones"]
-      }
-    ]
-  ],
-  "897316ce2d361ee8": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó desactivar ", ["count"], " automatización"],
-        "other": ["Intentó desactivar ", ["count"], " automatizaciones"]
-      }
-    ]
-  ],
-  "53ca7dac1079bc7c": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Leyó ", ["count"], " memoria de automatización"],
-        "other": ["Leyó ", ["count"], " memorias de automatización"]
-      }
-    ]
-  ],
-  "a00c927b55f8a477": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó leer ", ["count"], " memoria de automatización"],
-        "other": ["Intentó leer ", ["count"], " memorias de automatización"]
-      }
-    ]
-  ],
-  "085fd876c27f62cf": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Actualizó ", ["count"], " memoria de automatización"],
-        "other": ["Actualizó ", ["count"], " memorias de automatización"]
-      }
-    ]
-  ],
-  "f62f665d69f4ce07": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Intentó actualizar ", ["count"], " memoria de automatización"],
-        "other": ["Intentó actualizar ", ["count"], " memorias de automatización"]
-      }
-    ]
-  ],
   "5887433c45d03e78": "Hilo copiado",
   "f8dd92a3549f906f": "No se pudo copiar el hilo",
   "86dc00963b0c0848": "Enlace de la PR copiado",
@@ -2884,7 +2704,16 @@
   "fa8574804caba656": ["Durmiendo en ", ["step"]],
   "2f83677044ff3a39": ["En cola para ", ["pool"]],
   "9857884318f5d36c": ["Ejecuta ", ["run"]],
-  "b587ba15d20394a8": [["count"], " ejecuciones en curso"],
+  "9be4e622660e62f6": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ejecución en curso"],
+        "other": [["count"], " ejecuciones en curso"]
+      }
+    ]
+  ],
   "6826ad7049c1da32": "Esperando",
   "3f4c4394275ba960": ["Esperando a ", ["step"]],
   "96e261ec462ae465": "Finalizada",
@@ -3324,6 +3153,7 @@
     ]
   ],
   "5906e2d9c2a37c35": ["'", ["name"], "' supera el límite de adjuntos de ", ["size"], "."],
+  "b4761d662bed1fc9": "No se puede bifurcar desde la última respuesta.",
   "7a852a806bf97a90": "No se pudo llegar a ese entorno a través de T3 Connect con esta cuenta.",
   "2cab5cc58b8bf952": "No se han comprobado las versiones de las herramientas del dispositivo.",
   "faf9a54c3da0cfa0": "Device hub",
@@ -4201,7 +4031,6 @@
     ]
   ],
   "55be5bf2ac6ed38e": [["first"], " y ", ["second"]],
-  "b3b574a4fc90cc14": [["items"], " y ", ["last"]],
   "645318050ff9cf71": "Razonamiento",
   "fa44b4c161a9e427": ["Razonamiento (×", ["count"], ")"],
   "db156f54150910d9": [
@@ -6895,7 +6724,6 @@
   "6e63446be265174c": "Abrir issues",
   "c239ef746faef305": "Usar T3 Code en otra app (MCP)",
   "c4a57796810f295b": "Abrir flujos de trabajo",
-  "35cf7a3d120e0122": "Abrir controles de trabajadores",
   "cb786d50180baabf": "Abrir uso",
   "43bf8f748f083289": "Enfocar la siguiente área de trabajo",
   "b67bb846c01caafa": "Enfocar el área de trabajo anterior",
@@ -6926,11 +6754,7 @@
   "ad9786acbc987855": "Crear repositorio privado",
   "6e384a750c45e36f": ["Crear repositorio privado en ", ["host"]],
   "8fba2e6a4e322633": ["Tu cuenta de ", ["host"]],
-  "d3af95d8b64e1eba": "Cambiar carpeta de trabajo",
-  "f502e5c423767861": "Mover aquí · desde la carpeta actual",
-  "d2aa4866bf9e6886": ["Mover aquí · desde ", ["source"]],
   "e7bd97e7e42f893c": "Elegir una carpeta de trabajo",
-  "f538dfadd4fc839b": "Mover aquí",
   "39db243430e8a76e": "Usar esta carpeta",
   "afeb64b247fd2852": "Crear y clonar",
   "5af4328e261126f1": "Clonar",
@@ -6956,7 +6780,6 @@
   "31b2ff2fd55d999b": "Seleccionar",
   "fbe4817d2282af64": ["Abrir en ", ["app"]],
   "dacf5e91681c0bf1": "Atrás",
-  "3d6da2da1ace30ce": "El hilo ya trabaja en esta carpeta.",
   "187648445dbb3bbb": "Introduce una URL de clonación de Git y pulsa Enter para continuar.",
   "1ba8526e25ddf11d": "Introduce la ruta de un repositorio y pulsa Enter para buscarlo.",
   "00db4a9a7aee6adb": "Elige una ruta de destino y pulsa Enter para clonar.",
@@ -8126,6 +7949,7 @@
   "58be89b53188dea6": "Esto borra de forma permanente el historial de conversación de este hilo.",
   "2713f967f437f01d": "No se pudo eliminar el hilo",
   "2a75a0477e58f02c": ["Proyectos: ", ["projects"]],
+  "055d31a92a3431ab": [["projects"], " · ", ["environments"]],
   "985e9f1dac7c604e": "Buscar proyectos",
   "c5411f9b4e5753a8": "Buscar proyectos...",
   "a39800db88f2d5c6": ["Ajustes del proyecto ", ["project"]],
@@ -8854,15 +8678,12 @@
   "a63790d180d14271": "Regenerar título",
   "9d28d58651b90271": "Marcar como no leído",
   "37217296b2d03faf": "Mover a un proyecto…",
-  "46688dc0db4f7a31": "Cambiar carpeta de trabajo…",
   "73b1134b02efda15": "Continuar en otra máquina…",
   "be9c6f9e4e9bd781": "Convertir en proyecto",
   "662e3aee2fab6995": "Resolución automática",
   "b342eb56e62beedd": "Según los ajustes",
   "8f769eaef1b7d7e8": "Nunca",
   "53f81ff92ff07943": "ID del hilo",
-  "ba62d6dab59f5b9a": "Detén o termina el turno actual para mover este hilo.",
-  "e266bd706b8baf0f": "Espera a que terminen los agentes de este hilo antes de moverlo.",
   "875235e18aff9e7e": "Archivar hilo",
   "22cdd22bba830acc": "Eliminar",
   "6ac6617c5cc58099": "Falló la generación del título.",
@@ -9376,7 +9197,6 @@
   "1b97c33e42a717f1": "El entorno del borrador no está disponible para limpiar la transcripción.",
   "1db011556ef33d67": "Se añadió la transcripción original.",
   "6efe47ed9a984825": "Falló la limpieza de la transcripción",
-  "22f9b68b29064bc9": "El comando se interrumpió.",
   "148bdf408bc16284": "El comando t3 no está disponible.",
   "1fd1fd941607f813": "No se pudo cargar el estado del comando t3.",
   "9b0bc9933df21dd0": "El acceso a la red del escritorio no está disponible.",
@@ -9632,10 +9452,13 @@
   "d3287679a6193a80": "En ejecución",
   "2188eee8f81b0f51": "Abrir subagente",
   "b90e87f4b7125237": "Detalles",
-  "16dc67f5429d8bae": "Trabajo en segundo plano",
+  "d95c0ec500affcbd": "Ocultar",
+  "a3a757da09429992": "Trabajo en segundo plano",
   "cd4d7b3556bc9fdf": "La imagen pegada aún no ha terminado de copiarse. Vuelve a pegarla en un momento.",
   "3a630343c380cc91": "La salida de la terminal no se puede añadir a la respuesta de una pregunta.",
   "f18898795b277134": "Responde o descarta primero la pregunta y luego añádelo al chat.",
+  "f375755981ab2e2b": "Resuelve los nombres de clave duplicados antes de enviar.",
+  "32137d14e14a2f21": "Protege o elimina las claves pendientes antes de enviar.",
   "8178a60ae9696668": "Actualiza este servidor para enviar archivos con las respuestas a preguntas",
   "ed9c6eb7c5321dcf": "Vuelve a adjuntar el archivo interrumpido o quítalo",
   "9c1fd8d1616cfe23": "Vuelve a adjuntar los archivos interrumpidos o quítalos",
@@ -9657,6 +9480,8 @@
   "bbe74fb72b580e54": "No se puede añadir la carpeta",
   "3d8f1885a3a44cc6": "Solo se puede hacer referencia a carpetas en un servidor que se ejecuta en este equipo",
   "06b27eebdd3f33be": "No se pudo abrir el selector de carpetas",
+  "107939c6a1f8b95e": "Esta respuesta requiere una selección. Revisa las claves pegadas en el borrador después de responder.",
+  "ceb38970ff933095": "No se pudieron proteger todas las claves. Inténtalo de nuevo.",
   "e09777ac514010b6": "Cargando el contexto del hilo…",
   "479375e8d537cea3": [
     [
@@ -9689,6 +9514,8 @@
   "dda50387fe076103": "Elige un proyecto arriba para iniciar un hilo",
   "94722bcbd8fb621e": "Activa un proveedor en Ajustes para enviar un mensaje",
   "aa043d5d3cbc027c": "Usar el prompt sugerido",
+  "6f4555929091e289": "Proteger clave",
+  "c26bcadea290b1d5": ["Proteger todas (", ["count"], ")"],
   "f8f53a7be3e36bb7": [
     "Cambiar a",
     " ",
@@ -10438,6 +10265,11 @@
   "c49793ad30124210": "Maximizar el panel",
   "624adfca6a962529": ["Restaurar el tamaño del panel (", ["shortcut"], ")"],
   "045ede436cff0fe1": ["Maximizar el panel (", ["shortcut"], ")"],
+  "e899a947a2091ee6": "Nombre de la clave",
+  "0754bbb9be3c7dbc": "Pegar tal cual",
+  "9b20df3e21a3d401": "Renombrar",
+  "8cbef9d49220e19b": "Nombre de clave duplicado",
+  "8322e484448eb9c1": "Reemplazar la anterior",
   "6235ffd3f9e6e53e": "La API del portapapeles no está disponible al copiar el plan.",
   "b2087513c8c98673": "No se pudo copiar el plan al portapapeles.",
   "4ec45d8f95fdcfe2": "No se pudo copiar el plan",
@@ -10566,7 +10398,6 @@
       }
     ]
   ],
-  "6e1cf7870eb5af9c": "En pausa",
   "5d10a3131a8d5949": "Automatización",
   "5582011065039481": "Agente",
   "d506b798402041ab": "Enviar ahora",
@@ -10581,6 +10412,7 @@
   "9d4dd7d1d3c2c1bf": "Issues no disponibles",
   "c9036646186708d6": "Actualiza el servidor de T3 Code de este entorno para explorar issues.",
   "d11234c744676a1e": ["Mostrar ", ["label"]],
+  "fe7cbb7c366db384": "La clave completa aparecerá en el borrador y, si lo envías, en el historial del chat.",
   "993dcd04611f9571": "Guardar de forma segura",
   "c4e024a0269050de": ["¿Eliminar el chat lateral \"", ["title"], "\"?"],
   "a64b88f40d61fcbb": "Esto borra de forma permanente su historial de conversación.",
@@ -10750,7 +10582,6 @@
       }
     ]
   ],
-  "84abaaf04253aea5": "El trabajo espera una CPU libre o el disco, así que los agentes van lentos.",
   "74e11fa4858279e7": "Memoria",
   "1c528b5b00db717f": [["available"], " disponibles"],
   "2a38ecc77815d9a8": "Los agentes esperan una y otra vez mientras el sistema libera memoria.",
@@ -11024,11 +10855,8 @@
   "31c8f30f37ec949b": "Delegado desde un entorno vinculado. Conéctate a él para abrir el hilo principal.",
   "a11ac76703e592b9": ["Abrir el agente principal en ", ["label"]],
   "2f1833ad03b2c8e2": "Agentes anteriores",
-  "6fa9c8bb7bff95b8": "Anteriores",
   "a5e8accd9ab1ecdd": "No se pudo fusionar de vuelta",
   "23d9cb78e50a71b5": "No se pudo desconectar la sesión del agente",
-  "042e6c3043feea7e": "No se pudo desarchivar el hilo",
-  "285a81db1c306669": "No se pudo quitar el hilo de resueltos",
   "4366cec76d6e7174": "No se pudo detener el subagente",
   "82da957e7e4f0b27": "No se pudo detener el flujo de trabajo",
   "7816664d19416de2": ["Fusionar de vuelta en ", ["parentTitle"]],
@@ -11036,17 +10864,12 @@
   "7de8abc5df9004cc": "Completa una ejecución en esta bifurcación antes de fusionarla de vuelta",
   "3e43ba38dc317506": ["Fusionar esta conversación de vuelta en ", ["parentTitle"]],
   "74a75caba8d196d3": "Fusionar esta conversación de vuelta en su original",
-  "3015df77dcd330a6": ["Desarchivar ", ["threadTitle"]],
-  "9943ed4d72cfff42": ["Quitar de resueltos ", ["threadTitle"]],
-  "77864456e9174eaa": "Desarchivar este hilo",
-  "7444b66755da46cd": "Quitar este hilo de resueltos",
   "70072b424c800470": ["Detener el subagente ", ["threadTitle"]],
   "010274c4de338057": ["Linaje · ", ["runningCount"], " en ejecución"],
   "205aebd39280171b": "Linaje",
   "e9cc11706d0f04d4": "Más acciones del hilo",
   "e570baebc968676c": ["Chats laterales · ", ["runningSideChats"], " en curso"],
   "f3867dc4375508d8": "Chats laterales",
-  "c4f0909d2f4221cb": "Chats laterales resueltos",
   "89dbdb4e59a009c0": [
     {
       "i": 1,
@@ -11067,25 +10890,10 @@
   "e1aa7836151aae97": ["Repositorio ", ["name"]],
   "7972b771c0723991": "No es un repositorio Git",
   "8731715f1dd2fde8": "HEAD desacoplado",
-  "7b62624f80eef55c": ["Carpeta no encontrada ", ["name"]],
-  "4daa9caeee65a453": ["Carpeta sin Git ", ["name"]],
-  "3864a6c328945b28": ["Quitar ", ["name"], " de este hilo"],
   "b4f7b1026cc9d789": "Cargando repositorios...",
   "649cf2b56d20bc6c": "Los repositorios aparecen aquí cuando este hilo los modifica.",
   "712008dc3d24f18f": "Este hilo aún no tiene worktrees de repositorio.",
-  "ac741458ae982f1c": "Ocultar carpetas inactivas",
-  "184a32a344bac2fd": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [["count"], " carpeta inactiva"],
-        "other": [["count"], " carpetas inactivas"]
-      }
-    ]
-  ],
   "97979066245a093e": ["Mostrar ", ["count"], " más"],
-  "2c975f55cb518dfc": "Sin vincular a un hilo",
   "04abeda4a56d909d": "Otros repositorios...",
   "320889a026aa8c2a": ["Añadiendo un worktree de ", ["name"], "..."],
   "e89974d6fdbe5552": "Quitar de este hilo",
@@ -11129,9 +10937,6 @@
   "2df76011417604dd": "Este hilo continuará en una carpeta vacía. La conversación se queda aquí.",
   "9ed416604a3e6a5f": "La conversación sigue en el hilo. Los archivos se quedan en su carpeta actual.",
   "cf13d3cec58613fb": "Sin proyecto",
-  "088dacbc6981a3a1": "Desde",
-  "60be3c52ab343df4": "Hacia",
-  "c575f7940591293e": "Elige un destino",
   "7ac4455553fe632a": "Continuar",
   "dbdefddd97dbdbac": "Mover hilo",
   "2eb5dc55455e0d27": "(respuesta vacía)",
@@ -11356,8 +11161,6 @@
       }
     }
   ],
-  "651867f1b03e9729": "Se cambió a otra cuenta",
-  "06d2e65664585dfc": ["Continuando con ", ["accountLabel"], " tras alcanzar un límite de uso."],
   "46119b67f9a0235a": ["Se reanuda ", ["time"]],
   "d476966d0432c477": ["Se restableció ", ["time"]],
   "48ccf4190b671dc7": ["Se restablece ", ["time"]],
@@ -11705,6 +11508,7 @@
   "9b9e4718603d7ee4": "Cambiar el modelo de respuesta de este hilo",
   "7622fc5f36567f48": "Hacer una pregunta aparte en un chat lateral nuevo",
   "fc03ea4f0b8998b7": "Igual que /side",
+  "18617c48ad63b6fb": "Bifurcar desde la última respuesta",
   "cdba0f49a3696806": "Iniciar una sesión nueva; los mensajes anteriores siguen visibles",
   "5b64e8bec77304dd": "Ejecutar comando del proveedor",
   "e9be2b28ba668425": ["Skill de ", ["scope"]],
@@ -11783,6 +11587,7 @@
   "742ce4cd7cd769fd": "Algunos adjuntos no se restauraron",
   "6ca648b265e746d8": "Puede que la entrada del stash vuelva",
   "989a6088ad746efc": "El almacenamiento del navegador rechazó la eliminación, así que este prompt podría volver a aparecer tras recargar.",
+  "fca93266dde179b4": "Protege o elimina las claves pendientes antes de guardar el borrador.",
   "b345a9b725d6628f": "Vuelve a guardarlo en el stash cuando se resuelva su chip.",
   "eb62502ae9bd9efb": "Aún se está comprimiendo una imagen pegada.",
   "007822d7fd32df98": "Vuelve a guardarlo en el stash cuando termine de comprimirse.",
@@ -12946,6 +12751,7 @@
   "df5572b5037fcc00": "Este enlace terminó",
   "b9c414af6d2a3ed0": "El propietario dejó de compartir este hilo.",
   "f6edcb17e2af24fe": "Tu nombre",
+  "04251538afa1eaf4": "Propietario",
   "f5506b73a24c8877": "Tú",
   "9133aab202ae40be": ["Modelo: ", ["model"]],
   "d850daf1b6b2ef12": "Archivos adjuntos",
@@ -14012,6 +13818,12 @@
       }
     }
   ],
+  "8ee720af9d54a762": "Vista previa no disponible",
+  "21143872c444ccc5": "No se pudieron cargar los artefactos",
+  "8a1f9bbe21d7c3c8": "Anterior",
+  "5eb8c8980296dbfb": "Siguiente",
+  "c317fa79a76d4963": "Código fuente",
+  "552a619e54d5a384": "No hay artefactos para esta revisión",
   "92bb23bf0e906311": ["Esta rama está desactualizada respecto a ", ["baseBranch"], "."],
   "03183bdbc98d63e5": [
     [
@@ -14393,6 +14205,7 @@
   "024ec064a9f0b185": "Guía",
   "74e3163daa24f352": "Cronología",
   "260d3f90ee2189e8": "Código",
+  "fbbc0fcfaa7c13a2": "Artefactos",
   "2b93a48530141456": "No se pudo copiar el comando de checkout",
   "3024842038c65a19": [
     "La API del portapapeles no está disponible al copiar la referencia de la ",
@@ -16095,8 +15908,11 @@
   "8945d4f46f6f548f": "Restablecer la visualización del esfuerzo al valor predeterminado",
   "ed11c79aa6b8865d": "Visualización del esfuerzo",
   "09e3374ce6e149d0": "Palabra (predeterminado)",
+  "45b09710cf223ed7": "Oculta en pantalla los correos electrónicos, las direcciones IP y las claves de API que se detecten. Algunos datos podrían seguir visibles. El texto enviado y copiado no cambia.",
   "b39959839820cb3f": "Compone matemáticas LaTeX, como $x^2$ o \\[x^2\\], en los mensajes y las vistas previas de Markdown. El cuadro de mensaje mantiene editable el código TeX.",
   "fbf55f7b88a7ed01": "Restablecer el renderizado matemático al valor predeterminado",
+  "a81738c75c1f0847": "Modo de transmisión",
+  "2b918a120ee107fa": "streaming compartir pantalla privacidad secretos",
   "742e09370bcf1022": "Renderizar matemáticas",
   "d63c0bde4186681f": "Define la rapidez con la que se abren y cierran los paneles.",
   "a7bf434e6b31c8fd": "Duración de la animación de los paneles",
@@ -16495,6 +16311,25 @@
     "Otro t3 en ",
     ["path"],
     " se ejecuta primero en una terminal nueva. Quítalo para usar el de T3 Code."
+  ],
+  "fa6555b0b7d0ae5c": [
+    "Ejecuta la CLI de T3 Code como `t3` desde cualquier terminal en WSL (",
+    ["distro"],
+    ")."
+  ],
+  "985671631c3dd1db": [
+    "Instalado en WSL (",
+    ["distro"],
+    ") en ",
+    ["path"],
+    ". Abre una terminal de WSL nueva para usarlo."
+  ],
+  "b5de56eab5cea1d8": [
+    "Instalado en WSL (",
+    ["distro"],
+    ") en ",
+    ["path"],
+    ", que aún no está en tu PATH. Añade su carpeta a tu PATH para ejecutar `t3`."
   ],
   "003d296d65c98d09": "Ejecuta la CLI de T3 Code como `t3` desde cualquier terminal.",
   "497204e7b2dfae2d": ["Instalado en ", ["path"], ". Abre una terminal nueva para usarlo."],
@@ -21214,16 +21049,6 @@
   "745975a3581da25c": "Limpiar transcripciones",
   "5d9225bd1bc83965": "Desactivado por defecto. Envía la transcripción y el texto cercano del borrador, nunca el audio, al modelo de limpieza.",
   "0e41d5b23fff4d46": "Instrucciones",
-  "cf8bc46f6a5b88d0": "Notas del proyecto (opcional)",
-  "a11e656453f6d308": [
-    ["used"],
-    " de ",
-    ["max"],
-    " caracteres. Solo se añaden a un borrador cuando las incluyes."
-  ],
-  "19bae4253f4bddc1": "Solo se añaden a un borrador cuando las incluyes.",
-  "cc5d1ef791be2af7": "No se pudo guardar en este dispositivo. Tu texto sigue aquí.",
-  "b9688ab09835ba2d": "Guardar preajuste",
   "ce53e96e7b145637": "Tus propias instrucciones para la limpieza.",
   "0c21176a74dca79a": "Corrige la puntuación, los números, las listas y las correcciones habladas.",
   "4ce02140c8e4c830": "Instrucciones de limpieza",
@@ -21722,11 +21547,14 @@
   "c153f5c952ec25fd": [["count"], " máquinas necesitan atención"],
   "dbf65348c52b51c2": [["count"], " máquinas tienen poca memoria"],
   "a7bebb258ce00a08": [["count"], " máquinas casi no tienen espacio en disco"],
+  "5941295d99a5750d": ["Esperas de E/S de disco en ", ["count"], " equipos"],
   "363c45212a7c270b": [["count"], " máquinas están sobrecargadas"],
   "a5f1381358ff85c4": "Poca memoria",
   "17cd422cc04c96ad": [["name"], " tiene poca memoria"],
   "73c1c19ec2b2398d": "Casi sin espacio en disco",
   "ac73cf5a2fe2e009": [["name"], " casi no tiene espacio en disco"],
+  "761dcc4ab9495a43": "Esperas de E/S de disco",
+  "7a223883fd320bba": ["Esperas de E/S de disco en ", ["name"]],
   "d931ea4a823c5243": "Equipo sobrecargado",
   "20de429f218cecde": [["name"], " está sobrecargado"],
   "cc68f10e6c5a1150": "Los agentes esperan una y otra vez mientras el sistema libera memoria, así que pueden dejar de responder. Detener el agente más grande ayuda al resto.",
@@ -21736,8 +21564,8 @@
     ["free"],
     " donde T3 Code guarda sus datos y worktrees. Los agentes fallan cuando se llena. Elimina los worktrees que ya no necesites."
   ],
-  "79c1175191d93fb9": "El trabajo espera una CPU libre la mayor parte del tiempo, así que los agentes y las compilaciones van lentos.",
-  "a6932d527b6e3772": "El trabajo espera la mayor parte del tiempo a lecturas y escrituras del disco, así que los agentes van lentos.",
+  "a2ef71d438eccb33": "Algunas tareas esperan a que se libere una CPU.",
+  "17fa2f20e4ca5c3f": "Algunas tareas esperan a que finalicen las lecturas o escrituras en disco.",
   "3bcac46e6636e88c": [
     [
       "count",
@@ -22520,6 +22348,7 @@
       }
     ]
   ],
+  "6595ad358d877e28": "Filtrar entornos",
   "05df841368f3c7ec": "Algunos entornos no pudieron informar del uso",
   "d66fb5526257009b": "Escaneando…",
   "9e0cde6ba449c59f": "Listo",
@@ -22560,7 +22389,6 @@
   "cf5409d12fc3f53b": "Todos los proveedores",
   "624edfb10567d447": "No se cargaron los precios",
   "2614b8d802282577": "Acceso de solo lectura",
-  "cd0f7275b0c275db": "Identificador",
   "2ffd304d8c1d42b1": "Introduce un ID de modelo.",
   "851047236f2ca6d3": "Este modelo ya tiene una fila. Edita sus precios allí.",
   "7473d7e64ef5e2f7": "Entorno quitado",
@@ -23045,9 +22873,6 @@
     }
   ],
   "3d9761e81798fcd8": "Reanudar",
-  "afdabb0d2c538b01": ["Selecciones mínimas: ", ["count"]],
-  "65ad422d24f5314e": "Selecciona todas las opciones que correspondan",
-  "79b7449bf3dedc6c": "Otra respuesta",
   "8cebd63fc4c967d5": "Solo se vuelve a ejecutar el paso que falló; lo que terminó antes se conserva.",
   "bc1e0a2a0f1e9552": "Te necesitan",
   "baafd874834e2074": "Ir a la decisión",
@@ -23107,35 +22932,6 @@
   "eeb1387135b7fac1": "Se agotó el tiempo de espera de la sesión autenticada tras el arranque.",
   "aee0d3fc14ca731a": "Introduce un token de emparejamiento para continuar.",
   "819c3ca502415a0b": "El entorno local está desactivado.",
-  "27534c99e5122dba": ["Evento: ", ["event"]],
-  "87f30b933c64d0dc": ["Memoria ", ["used"], " de ", ["max"]],
-  "68384502ebdcdcef": "Disparador no disponible",
-  "7378cc45da66e5cd": "Se cambió a otra cuenta",
-  "9e923c9cd8e46730": [
-    "Continuando con ",
-    {
-      "i": 1,
-      "v": "v"
-    },
-    " tras alcanzar un límite de uso."
-  ],
-  "4696e6a4a0b1fccb": "Requiere tu revisión",
-  "b6b46a9fb4e0cbb5": "Puede que un paso se ejecutara antes de que se cortara la conexión. Revísalo antes de reanudar.",
-  "8e6ecb76d11c9279": [["ready"], " de ", ["total"], " listas"],
-  "e8bd99a91abaaa07": "Todas las cuentas en pausa",
-  "0a0a81d780f3ef92": ["Todas las cuentas en pausa hasta ", ["time"]],
-  "0325345a208bc875": "Activa",
-  "c4ca5ba3bd6676de": "Agotada",
-  "d8fd5c106627c553": "En enfriamiento",
-  "6f281a1f2f84e14b": ["En enfriamiento · se restablece ", ["time"]],
-  "b663f820fe48e896": "Ocultar cuentas",
-  "e851cdd9503172d8": "Mostrar cuentas",
-  "01fc9f76f59fca54": "Cuentas",
-  "064f5a074622c184": "Fijada por ti",
-  "bd88c7183bd05586": "Liberar",
-  "97d253b4d88776dd": "Sesiones anteriores",
-  "b6293977d59a7256": "Sesiones anteriores",
-  "e494a60b50b94efe": "Búsqueda no disponible en este ámbito",
   "79183ccad52902e4": "Entrada de la terminal",
   "44d5235a44eca3e1": "Historial de desplazamiento de la terminal",
   "b10c32722fb81062": ["Diapositiva ", ["number"]],
@@ -23470,6 +23266,9 @@
   "dad537d19fd2b20d": [["free"], " libres de ", ["total"]],
   "5e392fe6184a9cfd": [["percent"], "% usado"],
   "41301931ddd142c7": [["used"], " de ", ["total"], " usados, ", ["free"], " libres"],
+  "1e8399e4f616e26d": "E/S de disco",
+  "e8b1eff0331c7115": "Espera alta",
+  "4c87b38125336ea7": "Espera moderada",
   "8c4d63afc3ec27fc": "Poco espacio en disco",
   "efe351f7ec99eea8": "No se pudo leer esta respuesta.",
   "15dd6ee655517763": "No se pudo reanudar la lectura.",
@@ -23993,8 +23792,319 @@
     }
   ],
   "1d39176684bf17b3": "No se pudieron insertar las instrucciones de la habilidad. Elige un archivo de habilidad local completo y legible.",
+  "c626556267b04869": "No se envió el dictado. Guarda de forma segura o elimina las claves del borrador original y vuelve a enviarlo.",
   "215ec8bfe5df602c": "Aún se están insertando las instrucciones de la habilidad en este mensaje.",
   "3f03e263cdc77407": "Vuelve a enviar cuando aparezcan en el borrador.",
+  "1774ab1bf4f8947d": "Ancho de panel compartido",
+  "0a29678f5952bd2d": "derecho lateral panel diff cambios navegador redimensionar tamaño cada todos hilos",
+  "b782e83d7a9d58a7": "Usa un mismo ancho para el panel derecho en todos los hilos. Si está desactivado, cada hilo conserva su propio ancho.",
+  "73002d07c97d5cdf": "Restablecer el ancho de panel compartido al valor predeterminado",
+  "7617d40445b3d64c": "Usar el mismo ancho del panel derecho en todos los hilos",
+  "ecc1823f3b7b99dc": ["Cuenta de ", ["label"], " para ", ["owner"], " en ", ["host"]],
+  "371d90deafc56de4": ["Cuenta de ", ["label"], " para ", ["repository"], " en ", ["host"]],
+  "54603e12d94d2b7d": ["Cuenta de ", ["label"], " · ", ["environment"]],
+  "d9d03bb9f1e156ab": ["Cuenta de ", ["label"]],
+  "639231705b9eebf8": "El inicio de sesión elegido ya no está activo, así que se usa la cuenta predeterminada.",
+  "cdea84304882e4b6": [
+    "El inicio de sesión con el que se leen y escriben las pull requests de ",
+    ["repository"],
+    ". Predeterminado sigue al propietario ",
+    ["owner"],
+    " en la configuración de Control de versiones."
+  ],
+  "a21254b9f28477f8": ["Cuenta de ", ["label"], " para ", ["repository"]],
+  "ee6b90e6f14ca6b5": [
+    "Predeterminada (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
+  "affaa9baf4210546": "Predeterminada",
+  "9074ac3bf0bf490a": [
+    "Este inicio de sesión ya no está activo, así que ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " usa la cuenta predeterminada."
+  ],
+  "4e1b110c75783939": "Quitar anulación",
+  "8c55d525001ecbb6": "Propietarios de repositorios",
+  "4e15e440ba9dc3f5": "Repositorios",
+  "3835b3c7433ed636": [
+    ["variable"],
+    " está definido en el servidor, así que anula esta elección hasta que se quite."
+  ],
+  "aaa9c9ba42349d8f": ["Quitar anulación de ", ["name"]],
+  "a53fb5c2c4ea1862": "Cuenta predeterminada",
+  "db7510b9fd01d062": "Anulaciones",
+  "4b0d04596075e4c8": "Todos los repositorios usan la cuenta predeterminada. Añade una anulación para usar otro inicio de sesión en un propietario o repositorio.",
+  "1c62629150f90c20": "Todos los repositorios de este propietario",
+  "d474542c17ada902": "Añadir anulación",
+  "c64dc6177aadc324": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Respondió a ", ["count"], " aprobación secundaria"],
+        "other": ["Respondió a ", ["count"], " aprobaciones secundarias"]
+      }
+    ]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó responder a ", ["count"], " aprobación secundaria"],
+        "other": ["Intentó responder a ", ["count"], " aprobaciones secundarias"]
+      }
+    ]
+  ],
+  "dc78de041c12a7d0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Reconcilió ", ["count"], " enlace de tarea"],
+        "other": ["Reconcilió ", ["count"], " enlaces de tarea"]
+      }
+    ]
+  ],
+  "dd0498072910917f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó reconciliar ", ["count"], " enlace de tarea"],
+        "other": ["Intentó reconciliar ", ["count"], " enlaces de tarea"]
+      }
+    ]
+  ],
+  "eeb1e2222dbdd235": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Ejecutó ", ["count"], " herramienta MCP con secretos"],
+        "other": ["Ejecutó ", ["count"], " herramientas MCP con secretos"]
+      }
+    ]
+  ],
+  "0d108c2099e84e7b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó ejecutar ", ["count"], " herramienta MCP con secretos"],
+        "other": ["Intentó ejecutar ", ["count"], " herramientas MCP con secretos"]
+      }
+    ]
+  ],
+  "6f3487f751641bb2": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Buscó en el historial de sesiones ", ["count"], " vez"],
+        "other": ["Buscó en el historial de sesiones ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "e21151f3a60c2734": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó buscar en el historial de sesiones ", ["count"], " vez"],
+        "other": ["Intentó buscar en el historial de sesiones ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "dbeaed392d764a29": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Comprobó el estado de conmutación de cuentas ", ["count"], " vez"],
+        "other": ["Comprobó el estado de conmutación de cuentas ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " vez"],
+        "other": ["Intentó comprobar el estado de conmutación de cuentas ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "877be136240c1df3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Gestionó ", ["count"], " disparador de automatización"],
+        "other": ["Gestionó ", ["count"], " disparadores de automatización"]
+      }
+    ]
+  ],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó gestionar ", ["count"], " disparador de automatización"],
+        "other": ["Intentó gestionar ", ["count"], " disparadores de automatización"]
+      }
+    ]
+  ],
+  "cb1e4a78186f70f3": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Desactivó ", ["count"], " automatización"],
+        "other": ["Desactivó ", ["count"], " automatizaciones"]
+      }
+    ]
+  ],
+  "897316ce2d361ee8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó desactivar ", ["count"], " automatización"],
+        "other": ["Intentó desactivar ", ["count"], " automatizaciones"]
+      }
+    ]
+  ],
+  "53ca7dac1079bc7c": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Leyó ", ["count"], " memoria de automatización"],
+        "other": ["Leyó ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "a00c927b55f8a477": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó leer ", ["count"], " memoria de automatización"],
+        "other": ["Intentó leer ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "085fd876c27f62cf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Actualizó ", ["count"], " memoria de automatización"],
+        "other": ["Actualizó ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó actualizar ", ["count"], " memoria de automatización"],
+        "other": ["Intentó actualizar ", ["count"], " memorias de automatización"]
+      }
+    ]
+  ],
+  "35cf7a3d120e0122": "Abrir controles de trabajadores",
+  "d3af95d8b64e1eba": "Cambiar carpeta de trabajo",
+  "f502e5c423767861": "Mover aquí · desde la carpeta actual",
+  "d2aa4866bf9e6886": ["Mover aquí · desde ", ["source"]],
+  "f538dfadd4fc839b": "Mover aquí",
+  "3d6da2da1ace30ce": "El hilo ya trabaja en esta carpeta.",
+  "46688dc0db4f7a31": "Cambiar carpeta de trabajo…",
+  "ba62d6dab59f5b9a": "Detén o termina el turno actual para mover este hilo.",
+  "e266bd706b8baf0f": "Espera a que terminen los agentes de este hilo antes de moverlo.",
+  "22f9b68b29064bc9": "El comando se interrumpió.",
+  "6e1cf7870eb5af9c": "En pausa",
+  "6fa9c8bb7bff95b8": "Anteriores",
+  "042e6c3043feea7e": "No se pudo desarchivar el hilo",
+  "285a81db1c306669": "No se pudo quitar el hilo de resueltos",
+  "3015df77dcd330a6": ["Desarchivar ", ["threadTitle"]],
+  "9943ed4d72cfff42": ["Quitar de resueltos ", ["threadTitle"]],
+  "77864456e9174eaa": "Desarchivar este hilo",
+  "7444b66755da46cd": "Quitar este hilo de resueltos",
+  "c4f0909d2f4221cb": "Chats laterales resueltos",
+  "7b62624f80eef55c": ["Carpeta no encontrada ", ["name"]],
+  "4daa9caeee65a453": ["Carpeta sin Git ", ["name"]],
+  "3864a6c328945b28": ["Quitar ", ["name"], " de este hilo"],
+  "ac741458ae982f1c": "Ocultar carpetas inactivas",
+  "184a32a344bac2fd": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " carpeta inactiva"],
+        "other": [["count"], " carpetas inactivas"]
+      }
+    ]
+  ],
+  "2c975f55cb518dfc": "Sin vincular a un hilo",
+  "088dacbc6981a3a1": "Desde",
+  "60be3c52ab343df4": "Hacia",
+  "c575f7940591293e": "Elige un destino",
+  "651867f1b03e9729": "Se cambió a otra cuenta",
+  "06d2e65664585dfc": ["Continuando con ", ["accountLabel"], " tras alcanzar un límite de uso."],
+  "cf8bc46f6a5b88d0": "Notas del proyecto (opcional)",
+  "a11e656453f6d308": [
+    ["used"],
+    " de ",
+    ["max"],
+    " caracteres. Solo se añaden a un borrador cuando las incluyes."
+  ],
+  "19bae4253f4bddc1": "Solo se añaden a un borrador cuando las incluyes.",
+  "cc5d1ef791be2af7": "No se pudo guardar en este dispositivo. Tu texto sigue aquí.",
+  "b9688ab09835ba2d": "Guardar preajuste",
+  "cd0f7275b0c275db": "Identificador",
+  "afdabb0d2c538b01": ["Selecciones mínimas: ", ["count"]],
+  "65ad422d24f5314e": "Selecciona todas las opciones que correspondan",
+  "79b7449bf3dedc6c": "Otra respuesta",
+  "27534c99e5122dba": ["Evento: ", ["event"]],
+  "87f30b933c64d0dc": ["Memoria ", ["used"], " de ", ["max"]],
+  "68384502ebdcdcef": "Disparador no disponible",
+  "7378cc45da66e5cd": "Se cambió a otra cuenta",
+  "9e923c9cd8e46730": [
+    "Continuando con ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " tras alcanzar un límite de uso."
+  ],
+  "4696e6a4a0b1fccb": "Requiere tu revisión",
+  "b6b46a9fb4e0cbb5": "Puede que un paso se ejecutara antes de que se cortara la conexión. Revísalo antes de reanudar.",
+  "8e6ecb76d11c9279": [["ready"], " de ", ["total"], " listas"],
+  "e8bd99a91abaaa07": "Todas las cuentas en pausa",
+  "0a0a81d780f3ef92": ["Todas las cuentas en pausa hasta ", ["time"]],
+  "0325345a208bc875": "Activa",
+  "c4ca5ba3bd6676de": "Agotada",
+  "d8fd5c106627c553": "En enfriamiento",
+  "6f281a1f2f84e14b": ["En enfriamiento · se restablece ", ["time"]],
+  "b663f820fe48e896": "Ocultar cuentas",
+  "e851cdd9503172d8": "Mostrar cuentas",
+  "01fc9f76f59fca54": "Cuentas",
+  "064f5a074622c184": "Fijada por ti",
+  "bd88c7183bd05586": "Liberar",
+  "97d253b4d88776dd": "Sesiones anteriores",
+  "b6293977d59a7256": "Sesiones anteriores",
+  "e494a60b50b94efe": "Búsqueda no disponible en este ámbito",
   "64e2f637d6757bf7": "Mostrar agentes como",
   "9269c09d29f9796a": "Mapa",
   "c383e0f9b5bad85d": "Lista",
