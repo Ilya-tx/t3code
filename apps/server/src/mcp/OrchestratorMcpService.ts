@@ -3460,6 +3460,7 @@ const make = Effect.gen(function* () {
             type: "worktree",
             baseRef: explicitBaseRef,
             startFromOrigin: false,
+            ...(parent.thread.worktreePath === null ? yield* childRepositories() : {}),
           };
         } else {
           const base = yield* gitDriver
