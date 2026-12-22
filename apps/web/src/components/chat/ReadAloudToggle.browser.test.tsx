@@ -127,7 +127,8 @@ const threadAtom = (threadId: string) => {
   return atom as Atom.Writable<unknown>;
 };
 
-vi.mock(import("../../state/threads"), () => ({
+vi.mock(import("../../state/threads"), async (importOriginal) => ({
+  ...(await importOriginal()),
   environmentThreadDetails: {
     stateAtom: (ref: { threadId: string }) => threadAtom(ref.threadId),
   } as never,

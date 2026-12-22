@@ -56,9 +56,9 @@ it("falls back to the system default when the saved microphone is gone, and repo
 
 it("releases the microphone and fails the start at once when cancelled while the audio worklet is still loading", async () => {
   const stop = vi.fn();
-  using _microphone = vi
-    .spyOn(navigator.mediaDevices, "getUserMedia")
-    .mockResolvedValue({ getTracks: () => [{ stop }] } as unknown as MediaStream);
+  using _microphone = vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue({
+    getTracks: () => [Object.assign(new EventTarget(), { stop, muted: false, readyState: "live" })],
+  } as unknown as MediaStream);
   // The module load never settles, as on a stalled worker fetch.
   using _module = vi
     .spyOn(AudioWorklet.prototype, "addModule")
