@@ -51,11 +51,13 @@ interface Position {
   readonly itemRow: number;
   readonly itemId: string | null;
   readonly event: number;
+  /** SQLite's own counter, which a VACUUM moves and deleted rows do not. */
+  readonly schema: number;
   /** 1 once the first full pass finished. */
   readonly built: number;
 }
 
-type Heads = Pick<Position, "messageRow" | "itemRow" | "event">;
+type Heads = Pick<Position, "messageRow" | "itemRow" | "event" | "schema">;
 
 const START: Position = {
   messageRow: 0,
@@ -63,6 +65,7 @@ const START: Position = {
   itemRow: 0,
   itemId: null,
   event: 0,
+  schema: 0,
   built: 0,
 };
 
@@ -140,7 +143,8 @@ const openIndex = Effect.fn("SessionSearch.openIndex")(function* (stateDir: stri
   yield* index`PRAGMA synchronous = NORMAL`;
   yield* index`PRAGMA journal_size_limit = 4194304`;
   yield* index`CREATE TABLE IF NOT EXISTS position (
-    messageRow INTEGER, messageId TEXT, itemRow INTEGER, itemId TEXT, event INTEGER, built INTEGER
+    messageRow INTEGER, messageId TEXT, itemRow INTEGER, itemId TEXT, event INTEGER,
+    schema INTEGER, built INTEGER
   )`;
   yield* index`CREATE TABLE IF NOT EXISTS threads (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)`;
   yield* index`CREATE TABLE IF NOT EXISTS docs (id INTEGER PRIMARY KEY, thread INTEGER NOT NULL)`;
@@ -164,7 +168,7 @@ const make = Effect.gen(function* () {
     return position;
   });
 
-  /** Which rows sit at a position. A VACUUM or a rebuilt projection can give rowids to other rows. */
+  /** Which rows sit at a position. A VACUUM can give rowids to other rows. */
   const rowsAt = (position: Position) =>
     sql<Pick<Position, "messageId" | "itemId">>`
       SELECT
@@ -184,7 +188,8 @@ const make = Effect.gen(function* () {
     SELECT
       (SELECT COALESCE(MAX(rowid), 0) FROM orchestration_v2_projection_messages) AS messageRow,
       (SELECT COALESCE(MAX(rowid), 0) FROM orchestration_v2_projection_turn_items) AS itemRow,
-      (SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events) AS event
+      (SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events) AS event,
+      (SELECT schema_version FROM pragma_schema_version) AS schema
   `.pipe(
     NodeSqliteClient.readOnly,
     Effect.map(([heads = START]) => heads),
@@ -292,10 +297,12 @@ const make = Effect.gen(function* () {
       const heads = yield* readHeads;
       let position = yield* readPosition(index);
       const rows = yield* rowsAt(position);
+      const moved = rows.messageId !== position.messageId || rows.itemId !== position.itemId;
       if (
         position.event === 0 ||
-        rows.messageId !== position.messageId ||
-        rows.itemId !== position.itemId
+        // An older copy of the database was put back.
+        position.event > heads.event ||
+        (moved && position.schema !== heads.schema)
       ) {
         yield* index.withTransaction(
           Effect.gen(function* () {
@@ -306,7 +313,12 @@ const make = Effect.gen(function* () {
           }),
         );
         // Rows are read later than this, so only later events can change what they said.
-        position = { ...START, event: heads.event };
+        position = { ...START, event: heads.event, schema: heads.schema };
+      } else if (moved || position.schema !== heads.schema) {
+        // Deleting the newest chat took the row at the position. Rows that get its number later
+        // have newer events, so they are read as changes.
+        position = { ...position, ...rows, schema: heads.schema };
+        yield* store(index, [], position);
       }
       position = yield* syncChanged(index, position, heads, pause);
       position = yield* syncNew(index, position, heads, pause);

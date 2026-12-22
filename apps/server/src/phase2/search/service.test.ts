@@ -212,10 +212,49 @@ describe("SessionSearch", () => {
       assert.deepStrictEqual(yield* threadsFor("sleepy"), ["t:command"]);
 
       yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm1'`;
+      yield* sql`VACUUM`;
       yield* sql`UPDATE orchestration_v2_projection_messages SET rowid = rowid - 1`;
       yield* sessions.sync;
       assert.deepStrictEqual(yield* threadsFor("wording"), []);
       assert.deepStrictEqual(yield* threadsFor("half"), ["u:message"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("keeps the index when the newest chat is deleted, and reads what takes its place", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sessions = yield* SessionSearch.SessionSearch;
+      yield* seedThread("t");
+      yield* seedThread("newest");
+      yield* seedEvent("message.updated", "before", 1);
+      yield* seedMessage("m1", "t", "kept");
+      yield* seedMessage("m2", "newest", "gone");
+      yield* sessions.sync;
+
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm2'`;
+      // An index that started over would read this again and lose it.
+      yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = '{}'
+        WHERE message_id = 'm1'`;
+      yield* sessions.sync;
+      yield* sql`UPDATE orchestration_v2_projection_messages
+        SET payload_json = '{"id":"m1","text":"kept"}' WHERE message_id = 'm1'`;
+      assert.deepStrictEqual(yield* threadsFor("kept"), ["t:message"]);
+
+      yield* seedMessage("m3", "t", "replacement");
+      yield* seedEvent("message.updated", "m3", 2);
+      yield* sessions.sync;
+      assert.deepStrictEqual(yield* threadsFor("replacement"), ["t:message"]);
+      assert.deepStrictEqual(yield* threadsFor("gone"), []);
+
+      yield* sql`DELETE FROM orchestration_events`;
+      yield* sql`UPDATE orchestration_v2_projection_messages
+        SET payload_json = '{"id":"m1","text":"older copy"}' WHERE message_id = 'm1'`;
+      yield* sql`INSERT INTO orchestration_events (sequence, event_id, aggregate_kind, stream_id,
+        stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json,
+        application_event_version) VALUES (1, 'old', 'thread', 'events', 1, 'message.updated',
+        ${AT}, 'agent', '{"id":"before"}', '{}', 2)`;
+      yield* sessions.sync;
+      assert.deepStrictEqual(yield* threadsFor("older"), ["t:message"]);
     }).pipe(Effect.provide(layer)),
   );
 

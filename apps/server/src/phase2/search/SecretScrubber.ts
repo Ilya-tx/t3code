@@ -5,7 +5,11 @@ const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 
 const ASSIGNED_SECRET =
-  /(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)=)(?!\$|\[redacted\])(?:"[^"]*"|'[^']*'|[^\s"'&;|]+)/g;
+  /(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)=)(?!\$|\[redacted\])(?:"[^"]*"|'[^']*'|[^\s"'&;|]+)/gi;
+
+/** The same names in lower case, as config files, JSON and tool inputs write them. */
+const NAMED_SECRET =
+  /(\b[\w-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)\\?["']?\s*[:=]\s*)(?!\$|\[redacted\])(?:\\"[^"]*\\"|"[^"]*"|'[^']*')/gi;
 
 const WEBHOOK_PATH_TOKEN =
   /(\\*\/(?:v1\\*\/hooks\\*\/[0-9a-f]{16}|api\\*\/hooks)\\*\/[^/\s"'\\]+\\*\/)(?:[A-Za-z0-9_-]|%[\da-fA-F]{2})+/g;
@@ -35,6 +39,7 @@ const REPLACEMENTS = [
   [AUTH_HEADER_TOKEN, `$1${REDACTED}`],
   [BEARER_TOKEN, `$1${REDACTED}`],
   [ASSIGNED_SECRET, `$1${REDACTED}`],
+  [NAMED_SECRET, `$1${REDACTED}`],
   [API_KEY_PREFIX, REDACTED],
   [SENSITIVE_PATH, REDACTED],
 ] as const;
