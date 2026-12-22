@@ -344,6 +344,8 @@ else
 fi
 rm -f "$launcher_tmp"
 trap - EXIT
+# TX's own name for the same command. Something else called tx is left alone.
+[ -e "${bin_dir}/tx" ] || [ -L "${bin_dir}/tx" ] || ln -s t3 "${bin_dir}/tx"
 # Pruning keeps what this launcher points at; a background service cannot see bin_dir otherwise.
 launcher="$(CDPATH='' cd -P -- "$bin_dir" && pwd)/t3"
 launchers="${t3_home}/runtime/launchers"

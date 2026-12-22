@@ -29,6 +29,7 @@ count="$(git rev-list --count "$base..$upstream")"
 [ "$count" -gt 0 ] || finish 3 "TX already has every official change."
 
 git checkout --quiet -B "$BRANCH" "$base"
+git config merge.ours.driver true
 if ! git merge --no-ff --no-commit "$upstream" >"$LOGS/merge.log" 2>&1; then
   conflicts="$(git diff --name-only --diff-filter=U | grep -Ev "$GENERATED" || true)"
   if [ -n "$conflicts" ]; then

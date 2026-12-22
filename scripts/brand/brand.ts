@@ -132,6 +132,16 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     from: "?.environment.capabilities.triage === true",
     to: "?.environment.capabilities.triage === true && false",
   },
+  {
+    file: "/apps/web/src/components/settings/SettingsPanels.tsx",
+    from: '<SettingsSection id="legal" title={gt`Legal`}>',
+    to: '<SettingsSection id="legal" title={gt`Legal`}><SettingsRow title="Credits" description="TX is based on T3 Code. It is not made by or connected to T3 Tools." />',
+  },
+  {
+    file: "/apps/web/src/components/settings/SettingsPanels.tsx",
+    from: "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
+    to: "The official T3 Code policy, for the services TX still uses. TX sends no usage data unless you turn it on.",
+  },
 ];
 
 /** Phrases rewritten besides the full name. A bare "T3" is never touched. */
@@ -150,6 +160,7 @@ export const PHRASES: ReadonlyArray<readonly [from: string, to: string]> = [
 export const KEPT_TEXT: ReadonlyArray<string> = [
   // Attribution.
   "based on T3 Code",
+  "official T3 Code",
   // The official GitHub App and phone apps people sign in to or install.
   "T3 Code for GitHub",
   "T3 Code mobile app",
