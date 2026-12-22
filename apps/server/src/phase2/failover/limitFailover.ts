@@ -147,8 +147,10 @@ const makeSweep = Effect.gen(function* () {
       for (const { thread_id } of yield* droppedContinuations(now)) {
         const thread = yield* projections.getThread(ThreadId.make(thread_id));
         const recovery = thread.limitRecovery;
-        if (recovery == null || retryAtMs.has(recovery.runId)) continue;
-        wakeAtMs = nowMs + RECHECK_MS;
+        if (recovery == null) continue;
+        const retryAt = retryAtMs.get(recovery.runId);
+        wakeAtMs = Math.min(wakeAtMs, retryAt ?? nowMs + RECHECK_MS);
+        if (retryAt !== undefined) continue;
         yield* resume({
           thread,
           limitedRunId: recovery.runId,

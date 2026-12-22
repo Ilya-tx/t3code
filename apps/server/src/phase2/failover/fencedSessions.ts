@@ -190,6 +190,7 @@ export const wrap = Effect.fn("FencedSessions.wrap")(function* (
         undrained.get(threadId)?.delete(providerSessionId);
       }
       const runtime = yield* inner.open(input);
+      for (const id of opened.keys()) if (!(yield* inner.isLive(id))) opened.delete(id);
       noteOpened(threadId, providerSessionId, before);
       // Opening is not under the thread's lock, so the account can change while a process starts.
       const epoch = yield* verify(before).pipe(

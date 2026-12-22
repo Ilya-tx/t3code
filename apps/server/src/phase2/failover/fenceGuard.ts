@@ -62,9 +62,8 @@ export class AdapterFenceGuard extends Context.Service<
 const makeAdapterFenceGuard = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  const verifyLiveBoundary = Effect.fn("Phase2Failover.verifyLiveBoundary")(function* (
-    input: LiveBoundaryCheckInput,
-  ) {
+  // Untraced: it runs for every event a provider writes.
+  const verifyLiveBoundary = Effect.fnUntraced(function* (input: LiveBoundaryCheckInput) {
     const [row] = yield* sql<{
       readonly active_handle_id: string | null;
       readonly account_epoch: number;
