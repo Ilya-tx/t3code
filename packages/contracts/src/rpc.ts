@@ -7,15 +7,7 @@ import {
   ReconcileEdgeResult,
   TaskControlError,
 } from "./phase2/control.ts";
-import {
-  GrantSearchScopeInput,
-  GrantSearchScopeResult,
-  ReclassifySearchScopeInput,
-  ReclassifySearchScopeResult,
-  ScopedSearchError,
-  ScopedSearchInput,
-  ScopedSearchResult,
-} from "./phase2/search.ts";
+import { SessionSearchError, SessionSearchInput, SessionSearchResult } from "./phase2/search.ts";
 import {
   AccountFailoverError,
   FailoverStatus,
@@ -861,9 +853,7 @@ export const WS_METHODS = {
   phase2ControlRespondApproval: "phase2.control.respondApproval",
   phase2ControlReconcileEdge: "phase2.control.reconcileEdge",
   phase2ControlListReviewEdges: "phase2.control.listReviewEdges",
-  phase2SearchQueryScoped: "phase2.search.queryScoped",
-  phase2SearchGrantScope: "phase2.search.grantScope",
-  phase2SearchReclassifyScope: "phase2.search.reclassifyScope",
+  phase2SearchSessions: "phase2.search.sessions",
   phase2FailoverGetStatus: "phase2.failover.getStatus",
   phase2FailoverSwitchHumanAccount: "phase2.failover.switchHumanAccount",
   phase2AutomationIngestEvent: "phase2.automation.ingestEvent",
@@ -2856,22 +2846,10 @@ const WsPhase2ControlListReviewEdgesRpc = Rpc.make(WS_METHODS.phase2ControlListR
   error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
 });
 
-const WsPhase2SearchQueryScopedRpc = Rpc.make(WS_METHODS.phase2SearchQueryScoped, {
-  payload: ScopedSearchInput,
-  success: ScopedSearchResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
-});
-
-const WsPhase2SearchGrantScopeRpc = Rpc.make(WS_METHODS.phase2SearchGrantScope, {
-  payload: GrantSearchScopeInput,
-  success: GrantSearchScopeResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
-});
-
-const WsPhase2SearchReclassifyScopeRpc = Rpc.make(WS_METHODS.phase2SearchReclassifyScope, {
-  payload: ReclassifySearchScopeInput,
-  success: ReclassifySearchScopeResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
+const WsPhase2SearchSessionsRpc = Rpc.make(WS_METHODS.phase2SearchSessions, {
+  payload: SessionSearchInput,
+  success: SessionSearchResult,
+  error: Schema.Union([SessionSearchError, EnvironmentAuthorizationError]),
 });
 
 const WsPhase2FailoverGetStatusRpc = Rpc.make(WS_METHODS.phase2FailoverGetStatus, {
@@ -3205,9 +3183,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPhase2ControlRespondApprovalRpc,
   WsPhase2ControlReconcileEdgeRpc,
   WsPhase2ControlListReviewEdgesRpc,
-  WsPhase2SearchQueryScopedRpc,
-  WsPhase2SearchGrantScopeRpc,
-  WsPhase2SearchReclassifyScopeRpc,
+  WsPhase2SearchSessionsRpc,
   WsPhase2FailoverGetStatusRpc,
   WsPhase2FailoverSwitchHumanAccountRpc,
   WsPhase2AutomationIngestEventRpc,

@@ -13,7 +13,7 @@ import {
   ProjectTrackedFolders,
   RunId,
   RuntimeRequestId,
-  ScopedSearchResult,
+  SessionSearchResult,
   ThreadId,
   TrimmedNonEmptyString,
   type OrchestratorMcpThreadDetail,
@@ -43,6 +43,7 @@ import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
+import { searchOffline } from "../phase2/search/offline.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -1480,7 +1481,7 @@ const threadConfigureCommand = Command.make("configure", {
 const threadSearchCommand = Command.make("search", {
   ...projectLocationFlags,
   query: Argument.String("query").pipe(
-    Argument.withDescription("FTS5 search query across indexed sessions (<=200 chars)."),
+    Argument.withDescription("Words that must all appear, the last one as a prefix (<=200 chars)."),
   ),
   project: Flag.String("project").pipe(
     Flag.withDescription(
@@ -1496,7 +1497,7 @@ const threadSearchCommand = Command.make("search", {
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Search indexed cross-provider session history within your granted project scope.",
+    "Search messages, commands, tool calls, files and subagents in active and archived threads.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -1509,7 +1510,8 @@ const threadSearchCommand = Command.make("search", {
             }),
         ),
       );
-      yield* withThreadTools(
+      const limit = Option.isSome(flags.limit) ? { limit: flags.limit.value } : {};
+      const result = yield* withThreadTools(
         flags,
         Effect.fn("cli.thread.search")(function* (tools) {
           const projectIds =
@@ -1518,33 +1520,36 @@ const threadSearchCommand = Command.make("search", {
               : yield* Effect.forEach(flags.project, (identifier) =>
                   Effect.map(resolveProject(tools, identifier), (project) => project.id),
                 );
-          const result = yield* tools.call(
+          return yield* tools.call(
             "t3_session_search",
             {
               query,
+              ...limit,
               ...(projectIds === undefined ? {} : { projectIds }),
-              ...Option.match(flags.limit, {
-                onNone: () => ({}),
-                onSome: (limit) => ({ limit }),
-              }),
             },
-            ScopedSearchResult,
+            SessionSearchResult,
           );
-          if (flags.json) {
-            return yield* printJson(result);
-          }
-          if (result.verificationState === "SUPPRESS_ALL") {
-            return yield* Console.log(
-              "Search results suppressed because the grant or provenance scope is restricted.",
-            );
-          }
-          for (const hit of result.hits) {
-            yield* Console.log(
-              `${hit.threadId}  ${hit.providerDriver.padEnd(11)}  ${hit.sourceKind.padEnd(9)}  ${hit.snippet}`,
-            );
-          }
+        }),
+      ).pipe(
+        Effect.catchTags({
+          ThreadServerNotRunningError: Effect.fn("cli.thread.searchOffline")(function* () {
+            const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+              quietLogs: flags.json,
+            });
+            return yield* searchOffline(config, { query, ...limit }, flags.project);
+          }),
         }),
       );
+      if (flags.json) return yield* printJson(result);
+      for (const hit of result.hits) {
+        yield* Console.log(
+          `${hit.threadId}  ${hit.kind.padEnd(8)}  ${hit.title}\n  ${hit.snippet}`,
+        );
+      }
+      if (result.indexing !== undefined) {
+        const { done, total } = result.indexing;
+        yield* Console.log(`Still indexing (${done} of ${total}); older results may be missing.`);
+      }
     }).pipe(reportThreadErrors),
   ),
 );

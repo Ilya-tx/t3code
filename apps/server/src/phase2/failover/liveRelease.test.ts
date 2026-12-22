@@ -222,7 +222,7 @@ const callPhase2Ws = Effect.fnUntraced(function* (
     onFromServer: (response) => Queue.offer(responses, response),
   }).pipe(
     Effect.provide(
-      Phase2WsHandlers.layer({ sessionId }).pipe(
+      Phase2WsHandlers.layer.pipe(
         Layer.merge(
           RpcAuthorization.layer([
             AuthOrchestrationReadScope,
