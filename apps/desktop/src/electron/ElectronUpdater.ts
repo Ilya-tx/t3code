@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Runs the same shell command electron-updater would, without blocking.
 import * as NodeChildProcess from "node:child_process";
+import * as NodePath from "node:path";
 
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -16,6 +17,8 @@ import {
   DebUpdater,
   MacUpdater,
 } from "electron-updater";
+
+import * as MacBundleInstaller from "./MacBundleInstaller.ts";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
@@ -209,6 +212,22 @@ export class ElectronUpdater extends Context.Service<
   }
 >()("@t3tools/desktop/electron/ElectronUpdater") {}
 
+interface MacUpdaterInternals {
+  readonly downloadedUpdateHelper: { readonly file: string | null } | null;
+}
+
+let stagedBundle: MacBundleInstaller.StagedBundle | undefined;
+
+// Undefined when Squirrel can install the update itself.
+const prepareBundleInstall = async (
+  bundlePath: string,
+): Promise<MacBundleInstaller.StagedBundle | undefined> => {
+  if (!(await MacBundleInstaller.needsBundleInstaller(bundlePath))) return undefined;
+  const zipPath = (autoUpdater as unknown as MacUpdaterInternals).downloadedUpdateHelper?.file;
+  if (!zipPath) throw new Error("The downloaded macOS update is unavailable.");
+  return MacBundleInstaller.stageBundle({ bundlePath, zipPath });
+};
+
 const prepareInstall = (() => {
   type Preparation = Deferred.Deferred<void, ElectronUpdaterQuitAndInstallError>;
   let current: Preparation | undefined;
@@ -260,9 +279,8 @@ const prepareInstall = (() => {
   };
 
   // Timing out a caller cannot cancel Squirrel. Even a replacement ZIP must wait its turn.
-  return Effect.fn("ElectronUpdater.prepareInstall")(
+  const prepareSquirrel = Effect.fn("ElectronUpdater.prepareSquirrel")(
     function* () {
-      if (!(autoUpdater instanceof MacUpdater)) return;
       if (!current && inFlight) yield* Deferred.await(inFlight).pipe(Effect.ignore);
       yield* Deferred.await(current ?? start());
     },
@@ -271,6 +289,19 @@ const prepareInstall = (() => {
       orElse: () => Effect.fail(failure(new Error("Timed out preparing the macOS update."))),
     }),
   );
+
+  return Effect.fn("ElectronUpdater.prepareInstall")(function* () {
+    if (!(autoUpdater instanceof MacUpdater)) return;
+    const bundlePath = MacBundleInstaller.bundlePathOf(process.execPath);
+    if (bundlePath !== undefined) {
+      stagedBundle = yield* Effect.tryPromise({
+        try: () => prepareBundleInstall(bundlePath),
+        catch: failure,
+      });
+      if (stagedBundle) return;
+    }
+    yield* prepareSquirrel();
+  });
 })();
 
 /** @public */
@@ -370,6 +401,31 @@ export const make = ElectronUpdater.of({
         const updater = autoUpdater as unknown as DebUpdaterInternals;
         return Effect.tryPromise({
           try: () => installDebInBackground(updater, isSilent, isForceRunAfter),
+          catch: (cause) =>
+            new ElectronUpdaterQuitAndInstallError({
+              channel,
+              isSilent,
+              isForceRunAfter,
+              cause,
+            }),
+        });
+      }
+      const staged = stagedBundle;
+      if (staged) {
+        return Effect.try({
+          try: () => {
+            MacBundleInstaller.swapAfterExit({
+              staged,
+              pid: process.pid,
+              previousPath: NodePath.join(
+                Electron.app.getPath("userData"),
+                "previous-app/Previous.app",
+              ),
+            });
+            // Same signal Squirrel gives, so windows and backends do not hold up the quit.
+            Electron.autoUpdater.emit("before-quit-for-update");
+            Electron.app.quit();
+          },
           catch: (cause) =>
             new ElectronUpdaterQuitAndInstallError({
               channel,
