@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Put TX in place of T3 Code on this machine, with a way back.
+
+  tx_switch.py check            read only: is everything ready, is any chat busy
+  tx_switch.py go               back up, stop T3, start TX, prove it, or go back by itself
+  tx_switch.py back <folder>    undo a finished switch from its backup folder
+
+Run from a plain terminal, never from a chat: stopping T3 ends every chat.
+Settings come from switch.json beside this file; TX_SWITCH_CONFIG names another one (rehearsals).
+"""
+import contextlib, hashlib, json, os, pathlib, platform, plistlib, re, shutil, sqlite3, subprocess, sys, time, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+MAC = platform.system() == "Darwin"
+CFG = json.loads(pathlib.Path(os.environ.get("TX_SWITCH_CONFIG", HERE / "switch.json")).read_text())["mac" if MAC else "pc"]
+path = lambda key: pathlib.Path(os.path.expanduser(CFG[key]))
+HOME = path("home")                       # the T3 data folder
+DATA = HOME / "userdata"
+DB = DATA / "statev2.sqlite"
+NEW = CFG["version"]
+BUSY = ("preparing", "starting", "running", "waiting")
+LOG = None
+
+
+def say(text):
+    line = f"[{time.strftime('%H:%M:%S')}] {text}"
+    print(line, flush=True)
+    if LOG:
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+
+
+class Stop(Exception):
+    pass
+
+
+def run(*command, check=True, **kw):
+    p = subprocess.run([str(c) for c in command], capture_output=True, text=True, **kw)
+    if check and p.returncode:
+        raise Stop(f"{pathlib.Path(str(command[0])).name} failed: {(p.stderr or p.stdout).strip()[-400:]}")
+    return p.stdout.strip()
+
+
+def query(sql, db=DB, args=()):
+    # A closed database without its -shm file cannot be opened read-only on a Mac.
+    mode = "ro" if pathlib.Path(f"{db}-shm").exists() else "rw"
+    with contextlib.closing(sqlite3.connect(f"file:{db}?mode={mode}", uri=True, timeout=20)) as c:
+        c.execute("pragma query_only=on")
+        return c.execute(sql, args).fetchall()
+
+
+step = lambda db=DB: query("select max(migration_id) from effect_sql_migrations", db)[0][0]
+COUNTS = {
+    "projects": "select count(*) from projection_projects where deleted_at is null",
+    "chats": "select count(*) from orchestration_v2_projection_threads where deleted_at is null",
+    "messages": "select count(*) from orchestration_v2_projection_messages",
+    "links": "select count(*) from peer_environment_links",
+    "scheduled tasks": "select count(*) from scheduled_tasks",
+}
+
+
+def counts(db=DB):
+    out = {}
+    for name, sql in COUNTS.items():
+        try:
+            out[name] = query(sql, db)[0][0]
+        except sqlite3.OperationalError:
+            out[name] = None
+    return out
+
+
+def busy():
+    marks = ",".join("?" * len(BUSY))
+    return query(
+        f"""select t.title from orchestration_v2_projection_runs r
+            join orchestration_v2_projection_threads t using (thread_id)
+            where r.status in ({marks}) and t.deleted_at is null""", args=BUSY)
+
+
+def served():
+    """(version, database step) of whatever answers on this home, or None."""
+    try:
+        origin = json.loads((DATA / "server-runtime.json").read_text())["origin"]
+        with urllib.request.urlopen(f"{origin}/.well-known/t3/environment", timeout=5) as r:
+            text = r.read().decode()
+        return re.search(r'"serverVersion":"([^"]+)"', text)[1], int(re.search(r'"databaseMigration":(\d+)', text)[1])
+    except Exception:
+        return None
+
+
+def held():
+    tool = ["lsof", "-t", "--", DB] if MAC else ["fuser", DB]
+    return bool(run(*tool, check=False))
+
+
+def clone(src, dst):
+    """An instant copy: both machines' disks share the blocks until one side changes."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run("cp", "-Rpc" if MAC else "-a", *([] if MAC else ["--reflink=always"]), src, dst)
+
+
+def copy_database(src, dst):
+    for tail in ("", "-wal", "-shm"):
+        if pathlib.Path(f"{src}{tail}").exists():
+            clone(pathlib.Path(f"{src}{tail}"), pathlib.Path(f"{dst}{tail}"))
+
+
+def move_database(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for tail in ("", "-wal", "-shm"):
+        if pathlib.Path(f"{src}{tail}").exists():
+            os.replace(f"{src}{tail}", f"{dst}{tail}")
+
+
+SMALL = [p for p in ("settings.json", "client-settings.json", "desktop-settings.json", "connection-catalog.json",
+                     "keybindings.json", "server-runtime.json", "environment-id", "themes", "secrets")]
+
+
+def wait(what, test, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = test()
+        if got:
+            return got
+        time.sleep(1)
+    raise Stop(f"{what}: nothing after {seconds}s")
+
+
+# --- the two machines -------------------------------------------------------------------------------
+
+class Linux:
+    unit = CFG.get("unit")
+    unit_file = pathlib.Path(os.path.expanduser(CFG.get("unit_file", "/nonexistent")))
+    state = HOME / "runtime/service-state.json"
+    versions = HOME / "runtime/versions"
+    launcher = pathlib.Path(os.path.expanduser(CFG.get("launcher", "/nonexistent")))
+    archive = pathlib.Path(os.path.expanduser(CFG.get("archive", "/nonexistent")))
+
+    def ctl(self, *a, check=True):
+        return run("systemctl", "--user", *a, check=check)
+
+    def old(self):
+        return json.loads(self.state.read_text())["activeVersion"]
+
+    def ready(self):
+        sums = (self.archive.parent / "SHA256SUMS").read_text()
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        if f"{digest}  {self.archive.name}" not in sums:
+            raise Stop("the TX archive is damaged")
+        if f"versions/{self.old()}/t3" not in self.unit_file.read_text():
+            raise Stop("the service does not run the version it says it does")
+
+    def inside(self):
+        return "t3code" in pathlib.Path("/proc/self/cgroup").read_text()
+
+    def prepare(self, backup):
+        target = self.versions / NEW
+        if not target.exists():
+            part = self.versions / f".{NEW}.part"
+            shutil.rmtree(part, ignore_errors=True)
+            part.mkdir(parents=True, mode=0o700)
+            run("tar", "-xzf", self.archive, "-C", part, "--strip-components=1")
+            (part / ".install-complete").write_text(NEW + "\n")
+            part.rename(target)
+        got = run(target / "t3", "--version")
+        if NEW not in got:
+            raise Stop(f"the unpacked program says {got}")
+        for f in (self.unit_file, self.state, self.launcher):
+            shutil.copy2(f, backup / f.name)
+        # TX removes older versions once it runs, so the way back needs its own copy.
+        clone(self.versions / self.old(), backup / "program" / self.old())
+
+    def stop(self):
+        self.ctl("stop", self.unit, check=False)
+        wait("T3 did not close its chats", lambda: self.ctl("show", "-p", "MainPID", "--value", self.unit) == "0" and not held(), 90)
+
+    def place(self, backup):
+        old = self.old()
+        text = self.unit_file.read_text()
+        self.unit_file.write_text(text.replace(f"versions/{old}/", f"versions/{NEW}/").replace("Description=T3 Code server", "Description=TX server"))
+        self.state.write_text(json.dumps({"protocol": json.loads(self.state.read_text())["protocol"], "activeVersion": NEW}, indent=2) + "\n")
+        self.launcher.write_text(self.launcher.read_text().replace(f"versions/{old}/", f"versions/{NEW}/"))
+        tx = self.launcher.with_name("tx")
+        if not os.path.lexists(tx):
+            tx.symlink_to(self.launcher.name)
+
+    def start(self):
+        self.ctl("daemon-reload")
+        self.ctl("reset-failed", self.unit, check=False)
+        self.ctl("start", self.unit)
+
+    def unplace(self, backup):
+        for f in (self.unit_file, self.state, self.launcher):
+            shutil.copy2(backup / f.name, f)
+        kept = next((backup / "program").iterdir())
+        if not (self.versions / kept.name / "t3").exists():
+            shutil.rmtree(self.versions / kept.name, ignore_errors=True)
+            clone(kept, self.versions / kept.name)
+        tx = self.launcher.with_name("tx")
+        if tx.is_symlink() and os.readlink(tx) == self.launcher.name:
+            tx.unlink()
+
+    def tidy(self, backup):
+        pass
+
+
+class Mac:
+    old_app = pathlib.Path(CFG.get("old_app", "/nonexistent"))
+    new_app = pathlib.Path(CFG.get("new_app", "/nonexistent"))
+    archive = pathlib.Path(os.path.expanduser(CFG.get("archive", "/nonexistent")))
+    identity = "TX Local Signing"
+
+    def info(self, app):
+        return plistlib.loads((app / "Contents/Info.plist").read_bytes())
+
+    def program(self, app):
+        return str(app / "Contents/MacOS" / self.info(app)["CFBundleExecutable"])
+
+    def pids(self, app):
+        name = self.program(app)
+        rows = [l.strip().split(None, 1) for l in run("ps", "-axww", "-o", "pid=,comm=").splitlines()]
+        return [pid for pid, comm in rows if comm == name]
+
+    def old(self):
+        return self.info(self.old_app)["CFBundleShortVersionString"]
+
+    def ready(self):
+        sums = (self.archive.parent / "SHA256SUMS").read_text()
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        if f"{digest}  {self.archive.name}" not in sums:
+            raise Stop("the TX app is damaged")
+        if self.new_app.exists():
+            raise Stop(f"{self.new_app} is already there")
+
+    def inside(self):
+        pid, inside = os.getpid(), False
+        while pid > 1:
+            row = run("ps", "-o", "ppid=,comm=", "-p", pid, check=False).split(None, 1)
+            if not row:
+                break
+            inside |= str(self.old_app) in row[1] or str(self.new_app) in row[1]
+            pid = int(row[0])
+        return inside
+
+    def prepare(self, backup):
+        self.staged = backup / "new"
+        self.staged.mkdir()
+        run("ditto", "-x", "-k", self.archive, self.staged)
+        app = next(self.staged.glob("*.app"))
+        run("xattr", "-dr", "com.apple.quarantine", app, check=False)
+        if self.identity in run("security", "find-identity", "-p", "codesigning", check=False):
+            run("codesign", "--force", "--deep", "--preserve-metadata=entitlements,flags", "--sign", self.identity, app)
+        run("codesign", "--verify", "--deep", app)
+        if self.info(app)["CFBundleShortVersionString"] != NEW:
+            raise Stop("the unpacked app is another version")
+
+    def stop(self):
+        app = self.old_app if self.old_app.exists() else self.new_app
+        if self.pids(app):
+            run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', check=False, timeout=60)
+        wait("the app did not close", lambda: not self.pids(app) and not held(), 120)
+
+    def place(self, backup):
+        os.rename(self.old_app, backup / self.old_app.name)
+        os.rename(next(self.staged.glob("*.app")), self.new_app)
+        waiting = pathlib.Path(os.path.expanduser(CFG["updater_cache"]))
+        if waiting.exists():
+            os.rename(waiting, backup / "official-update-that-was-waiting")
+
+    def start(self):
+        app = self.new_app if self.new_app.exists() else self.old_app
+        run("open", app, *CFG.get("open_args", []))
+
+    def unplace(self, backup):
+        if self.new_app.exists():
+            os.rename(self.new_app, backup / f"TX-taken-out-{int(time.time())}.app")
+        if not self.old_app.exists():
+            os.rename(backup / self.old_app.name, self.old_app)
+
+    def tidy(self, backup):
+        shutil.rmtree(backup / "new", ignore_errors=True)
+
+
+BOX = Mac() if MAC else Linux()
+
+# --- steps ------------------------------------------------------------------------------------------
+
+
+def check():
+    for f in (DB, DATA / "environment-id"):
+        if not f.exists():
+            raise Stop(f"{f} is missing")
+    BOX.ready()
+    free = shutil.disk_usage(HOME).free
+    need = DB.stat().st_size + 3_000_000_000
+    if free < need:
+        raise Stop(f"only {free / 1e9:.0f} GB free, {need / 1e9:.0f} GB needed")
+    now, names = counts(), busy()
+    say(f"now: {BOX.old()}, database step {step()}, " + ", ".join(f"{v} {k}" for k, v in now.items()))
+    say(f"next: TX {NEW}, database step {CFG['step']}; {free / 1e9:.0f} GB free")
+    say("no chat is working" if not names else f"{len(names)} chats are working now")
+    if BOX.inside():
+        say("NOTE: this window belongs to T3; 'go' will refuse to run here")
+    return names
+
+
+def put_back(backup):
+    was = json.loads((backup / "before.json").read_text())
+    say("going back to the old app")
+    BOX.stop()
+    move_database(DB, backup / f"database-from-tx-{int(time.time())}" / DB.name)
+    copy_database(backup / DB.name, DB)
+    for name in SMALL:
+        saved = backup / "settings" / name
+        if saved.is_file():
+            shutil.copy2(saved, DATA / name)
+    BOX.unplace(backup)
+    BOX.start()
+    got = wait("the old app did not answer", lambda: (s := served()) and s[0] == was["version"] and s, CFG.get("patience", 300))
+    if got[1] != was["step"] or counts() != was["counts"]:
+        say(f"WARNING: the old app runs, but counts differ: {counts()} instead of {was['counts']}")
+    say(f"the old app {got[0]} is running again, on the chats from before the switch")
+
+
+def go():
+    global LOG
+    names = check()
+    if BOX.inside():
+        raise Stop("run this from a plain terminal window")
+    if names:
+        say("waiting for them to finish (up to 30 minutes; Ctrl-C stops here, nothing has changed)")
+        wait("chats are still working", lambda: not busy(), 1800)
+    backup = path("backups") / f"tx-switch-{time.strftime('%Y%m%d-%H%M%S')}"
+    backup.mkdir(parents=True, mode=0o700)
+    LOG = backup / "switch.log"
+    say(f"backup folder: {backup}")
+    BOX.prepare(backup)
+    # Everything slow is done. From here T3 is away.
+    began = time.time()
+    changed = False
+    try:
+        BOX.stop()
+        # The last writes land when it closes, so the counts to compare are taken now.
+        copy_database(DB, backup / DB.name)
+        (backup / "settings").mkdir()
+        for name in SMALL:
+            if (DATA / name).exists():
+                clone(DATA / name, backup / "settings" / name)
+        was = {"version": BOX.old(), "step": step(backup / DB.name), "counts": counts(backup / DB.name)}
+        (backup / "before.json").write_text(json.dumps(was, indent=2))
+        if None in (was["counts"]["chats"], was["counts"]["projects"]):
+            raise Stop("the backup cannot be read")
+        # An old address must not answer for the new app.
+        (DATA / "server-runtime.json").unlink(missing_ok=True)
+        changed = True
+        BOX.place(backup)
+        if os.environ.get("TX_SWITCH_BREAK") == "place":
+            raise Stop("rehearsed failure")
+        BOX.start()
+        got = wait("TX did not answer", lambda: (s := served()) and s[0] == NEW and s, CFG.get("patience", 300))
+        if os.environ.get("TX_SWITCH_BREAK") == "prove":
+            raise Stop("rehearsed failure")
+        if got[1] != CFG["step"]:
+            raise Stop(f"the database is at step {got[1]}, not {CFG['step']}")
+        after = counts()
+        lost = {k: (v, after[k]) for k, v in was["counts"].items() if v is not None and (after[k] is None or after[k] < v)}
+        if lost:
+            raise Stop(f"fewer than before: {lost}")
+        say(f"TX {NEW} answers with " + ", ".join(f"{v} {k}" for k, v in after.items()))
+        time.sleep(CFG.get("settle", 20))
+        if not served():
+            raise Stop("TX stopped answering")
+    except BaseException as error:
+        say(f"FAILED: {error}")
+        if changed:
+            put_back(backup)
+        else:
+            BOX.start()
+            say("nothing had been changed; the old app was started again")
+        raise SystemExit(1)
+    say(f"away for {time.time() - began - CFG.get('settle', 20):.0f} seconds")
+    if CFG.get("test_backup", True):
+        say("testing the backup (about two minutes; TX is already usable)")
+        say(f"backup test: {query('pragma quick_check', backup / DB.name)[0][0]}")
+    BOX.tidy(backup)
+    say(f"DONE. To undo: python3 {pathlib.Path(__file__).resolve()} back {backup}")
+
+
+if __name__ == "__main__":
+    try:
+        mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+        if mode == "check":
+            check()
+        elif mode == "go":
+            go()
+        elif mode == "back" and len(sys.argv) == 3:
+            folder = pathlib.Path(sys.argv[2]).resolve()
+            LOG = folder / "switch.log"
+            if BOX.inside():
+                raise Stop("run this from a plain terminal window")
+            put_back(folder)
+        else:
+            print(__doc__)
+            raise SystemExit(2)
+    except Stop as error:
+        say(f"STOPPED: {error}")
+        raise SystemExit(1)
