@@ -13,10 +13,22 @@ describe("scrubSecrets", () => {
       "access_token: 'hunter2'",
       String.raw`{"token":"a\"b hunter2"}`,
       String.raw`TOKEN="a\"b hunter2"`,
+      'password: "a\\\nhunter2"',
+      String.raw`password: "hunter2\"`,
+      String.raw`{"command":"TOKEN=\"a hunter2\" run"}`,
+      String.raw`{\"token\":\"a\\\"b hunter2\"}`,
+      String.raw`{\\\"token\\\":\\\"hunter2\\\"}`,
     ]) {
       assert.notInclude(scrubSecrets(text), "hunter2", text);
       assert.include(scrubSecrets(text), "[redacted]", text);
     }
+  });
+
+  it("hides the value only", () => {
+    assert.strictEqual(
+      scrubSecrets(String.raw`{\"token\":\"abc\",\"user\":\"kim\"}`),
+      String.raw`{\"token\":[redacted],\"user\":\"kim\"}`,
+    );
   });
 
   it("leaves talk about secrets alone, and is stable when run twice", () => {
