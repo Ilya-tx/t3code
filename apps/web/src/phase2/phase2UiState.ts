@@ -1,21 +1,14 @@
 import type { AtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type {
   AccountHandleId,
-  EffectClass,
   EnvironmentId,
-  EventTriggerRule,
   FailoverState,
   IsoDateTime,
-  LeaseGeneration,
-  ParentEdgeId,
   ProviderDriverKind,
   RunId,
-  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-
-// Every atom defaults to empty, so each slot renders nothing until its pod feeds it data.
 
 /** The slice of an environment RPC command a slot calls; tests pass plain fakes. */
 export interface Phase2Command<Input, Success> extends AtomCommand<
@@ -51,40 +44,4 @@ export interface Phase2AccountPool {
 export const phase2FailoverPoolsAtom = Atom.make<readonly Phase2AccountPool[]>([]).pipe(
   Atom.keepAlive,
   Atom.withLabel("phase2:failover-pools"),
-);
-
-export type Phase2TaskTrigger =
-  | {
-      readonly kind: "event";
-      readonly environmentId: EnvironmentId;
-      readonly taskTitle: string;
-      readonly rule: EventTriggerRule;
-    }
-  | {
-      readonly kind: "unknown";
-      readonly environmentId: EnvironmentId;
-      readonly taskTitle: string;
-      readonly taskId: ScheduledTaskId;
-    };
-
-export const phase2AutomationEventsAtom = Atom.make<readonly Phase2TaskTrigger[]>([]).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("phase2:automation-events"),
-);
-
-export type Phase2BannerNotice =
-  | { readonly kind: "failover"; readonly runId: RunId; readonly accountLabel: string }
-  | {
-      readonly kind: "reconcile";
-      readonly runId: RunId;
-      readonly edgeId: ParentEdgeId;
-      /** Review stays disabled without the environment that owns the edge. */
-      readonly environmentId?: EnvironmentId;
-      readonly expectedLeaseGeneration?: LeaseGeneration;
-      readonly effectClass?: EffectClass;
-    };
-
-export const phase2BannerNoticesAtom = Atom.make<readonly Phase2BannerNotice[]>([]).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("phase2:banner-notices"),
 );

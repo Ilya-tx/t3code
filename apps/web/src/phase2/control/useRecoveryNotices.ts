@@ -9,6 +9,7 @@ import type {
   EnvironmentId,
   FailoverStatus,
   FailoverStatusInput,
+  LeaseGeneration,
   ListReviewEdgesInput,
   ListReviewEdgesResult,
   ReviewEdgeSummary,
@@ -24,7 +25,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import type { Phase2BannerNotice, Phase2Command } from "../phase2UiState";
+import type { Phase2Command } from "../phase2UiState";
 
 export type ReviewEdge = ReviewEdgeSummary;
 
@@ -38,11 +39,18 @@ const liveCommands: RecoveryNoticeCommands = {
   getStatus: createPhase2FailoverCommands(connectionAtomRuntime).getStatus,
 };
 
-export type RecoveryNotice = Phase2BannerNotice & {
-  readonly childThreadId?: ThreadId;
-  /** The server refuses to settle these; Review opens the child instead. */
-  readonly humanOnly?: boolean;
-};
+export type RecoveryNotice =
+  | { readonly kind: "failover"; readonly runId: RunId; readonly accountLabel: string }
+  | {
+      readonly kind: "reconcile";
+      readonly runId: RunId;
+      readonly edgeId: ParentEdgeId;
+      readonly environmentId: EnvironmentId;
+      readonly expectedLeaseGeneration: LeaseGeneration;
+      readonly childThreadId: ThreadId;
+      /** The server refuses to settle these; Review opens the child instead. */
+      readonly humanOnly: boolean;
+    };
 
 export interface RecoveryNotices {
   readonly notices: readonly RecoveryNotice[];

@@ -5,7 +5,7 @@ import type { EnvironmentId, RunId, ScheduledTask, ThreadId } from "@t3tools/con
 import { lazy, Suspense, type ReactNode } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
+import { ScheduledTaskMemoryBadge } from "./automation/ScheduledTaskMemoryBadge";
 import type { AccountPoolInstance } from "./failover/AccountPoolSlot";
 
 // The palette loads at startup; these slots load with the settings and chat chunks they sit in.
@@ -33,10 +33,6 @@ export interface Phase2ProviderSettingsSlotProps {
   readonly threadId?: ThreadId | undefined;
 }
 
-export interface Phase2ScheduledTasksSlotProps {
-  readonly environmentIds: readonly EnvironmentId[];
-}
-
 export interface Phase2UsageLimitBannerSlotProps {
   readonly runId: RunId;
   readonly errorCode: string | null;
@@ -46,11 +42,6 @@ interface Phase2SlotRenderers {
   readonly providerSettings?: (
     props: Phase2ProviderSettingsSlotProps & {
       readonly commands: typeof phase2Commands.failover;
-    },
-  ) => ReactNode;
-  readonly scheduledTasks?: (
-    props: Phase2ScheduledTasksSlotProps & {
-      readonly commands: typeof phase2Commands.automation;
     },
   ) => ReactNode;
   readonly usageLimitBanner?: (
@@ -74,9 +65,6 @@ const phase2SlotRenderers: Phase2SlotRenderers = {
       />
     </Suspense>
   ),
-  scheduledTasks: ({ environmentIds, commands }) => (
-    <TriggerBadgeSlot environmentIds={environmentIds} commands={commands} />
-  ),
   usageLimitBanner: ({ runId, controlCommands }) => (
     <Suspense fallback={null}>
       <FailoverReconcileBannerSlot runId={runId} controlCommands={controlCommands} />
@@ -89,15 +77,6 @@ export function Phase2ProviderSettingsSlot(props: Phase2ProviderSettingsSlotProp
     phase2SlotRenderers.providerSettings?.({
       ...props,
       commands: phase2Commands.failover,
-    }) ?? null
-  );
-}
-
-export function Phase2ScheduledTasksSlot(props: Phase2ScheduledTasksSlotProps): ReactNode {
-  return (
-    phase2SlotRenderers.scheduledTasks?.({
-      ...props,
-      commands: phase2Commands.automation,
     }) ?? null
   );
 }

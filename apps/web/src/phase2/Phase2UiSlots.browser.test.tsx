@@ -15,29 +15,25 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../test/render";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
-import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
+import { ScheduledTaskMemoryBadge } from "./automation/ScheduledTaskMemoryBadge";
 import { FailoverReconcileBannerSlot } from "./control/FailoverReconcileBannerSlot";
+import { RecoveryNoticesContext, type RecoveryNotice } from "./control/useRecoveryNotices";
 import { AccountPoolSlot, type AccountPoolInstance } from "./failover/AccountPoolSlot";
 import {
   Phase2ProviderSettingsSlot,
-  Phase2ScheduledTasksSlot,
   renderPhase2UsageLimitBannerSlot,
   type Phase2UsageLimitBannerSlotProps,
 } from "./Phase2UiSlots";
 import {
-  phase2AutomationEventsAtom,
-  phase2BannerNoticesAtom,
   phase2FailoverPoolsAtom,
   type Phase2AccountPool,
-  type Phase2BannerNotice,
   type Phase2Command,
-  type Phase2TaskTrigger,
 } from "./phase2UiState";
 
 const environmentId = EnvironmentId.make("environment:phase2-ui");
@@ -45,20 +41,14 @@ const runId = RunId.make("run:phase2-ui");
 
 interface Phase2Seed {
   readonly pools?: readonly Phase2AccountPool[];
-  readonly triggers?: readonly Phase2TaskTrigger[];
-  readonly notices?: readonly Phase2BannerNotice[];
 }
 
 /** Seeds the shared registry for one test and restores the default-off state on dispose. */
 function seedPhase2(seed: Phase2Seed): Disposable {
   appAtomRegistry.set(phase2FailoverPoolsAtom, seed.pools ?? []);
-  appAtomRegistry.set(phase2AutomationEventsAtom, seed.triggers ?? []);
-  appAtomRegistry.set(phase2BannerNoticesAtom, seed.notices ?? []);
   return {
     [Symbol.dispose]() {
       appAtomRegistry.set(phase2FailoverPoolsAtom, []);
-      appAtomRegistry.set(phase2AutomationEventsAtom, []);
-      appAtomRegistry.set(phase2BannerNoticesAtom, []);
     },
   };
 }
@@ -94,6 +84,39 @@ function UsageLimitBannerSlot(props: Phase2UsageLimitBannerSlotProps) {
 // The slots read no route and render no links, so they mount without a router.
 const renderSlot = (ui: ReactNode) =>
   render(<AppAtomRegistryProvider>{ui}</AppAtomRegistryProvider>, { router: false });
+
+function reconcileNotice(forRunId: RunId) {
+  return {
+    kind: "reconcile",
+    runId: forRunId,
+    edgeId: ParentEdgeId.make("edge:phase2-ui"),
+    environmentId,
+    expectedLeaseGeneration: LeaseGeneration.make(3),
+    childThreadId: ThreadId.make("thread:phase2-child"),
+    humanOnly: false,
+  } satisfies RecoveryNotice;
+}
+
+function WithNotices(props: {
+  readonly notices: readonly RecoveryNotice[];
+  readonly children: ReactNode;
+}) {
+  const [notices, setNotices] = useState(props.notices);
+  return (
+    <RecoveryNoticesContext
+      value={{
+        notices,
+        settle: (edgeId) =>
+          setNotices((current) =>
+            current.filter((notice) => notice.kind !== "reconcile" || notice.edgeId !== edgeId),
+          ),
+        openChild: () => {},
+      }}
+    >
+      {props.children}
+    </RecoveryNoticesContext>
+  );
+}
 
 function textOf(screen: { readonly container: HTMLElement }) {
   return screen.container.textContent ?? "";
@@ -132,7 +155,6 @@ describe("phase 2 inline slots", () => {
     await using screen = await renderSlot(
       <>
         <Phase2ProviderSettingsSlot environmentId={environmentId} readOnly={false} />
-        <Phase2ScheduledTasksSlot environmentIds={[environmentId]} />
         <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />
       </>,
     );
@@ -191,61 +213,12 @@ describe("phase 2 inline slots", () => {
     });
   });
 
-  describe("scheduled task trigger badges", () => {
-    const rule = {
-      taskId: ScheduledTaskId.make("task:on-push"),
-      source: "push",
-      coalesceWindowSeconds: 30,
-      dedupeTtlSeconds: 600,
-      missedRunPolicy: { graceMs: 0, spreadMs: 0, coalescePolicy: "latest" as const },
-      enabled: true,
-    };
-
-    it("badges event-triggered and unknown triggers without a second switch", async () => {
-      using _state = seedPhase2({
-        triggers: [
-          { kind: "event", environmentId, taskTitle: "Review pushes", rule },
-          {
-            kind: "unknown",
-            environmentId,
-            taskTitle: "Legacy hook",
-            taskId: ScheduledTaskId.make("task:legacy"),
-          },
-        ],
-      });
-      await using screen = await renderSlot(
-        <Phase2ScheduledTasksSlot environmentIds={[environmentId]} />,
-      );
-
-      await expect.element(screen.getByText("On push", { exact: true })).toBeVisible();
-      await expect.element(screen.getByText("Trigger unavailable")).toBeVisible();
-      // The host row's existing Switch is the one-click disable.
-      expect(screen.getByRole("switch").elements()).toHaveLength(0);
-    });
-  });
-
   describe("usage limit banner notices", () => {
-    it("announces a quiet failover onto another account", async () => {
-      using _state = seedPhase2({
-        notices: [{ kind: "failover", runId, accountLabel: "Backup" }],
-      });
-      await using screen = await renderSlot(
-        <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />,
-      );
-
-      await expect.element(screen.getByText("Switched to another account")).toBeVisible();
-      await expect
-        .element(screen.getByText("Continuing on Backup after a usage limit."))
-        .toBeVisible();
-      expect(screen.getByRole("button", { name: "Review" }).elements()).toHaveLength(0);
-    });
-
     it("asks for a human check when a step may have run before the drop", async () => {
-      using _state = seedPhase2({
-        notices: [{ kind: "reconcile", runId, edgeId: ParentEdgeId.make("edge:phase2-ui") }],
-      });
       await using screen = await renderSlot(
-        <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />,
+        <WithNotices notices={[reconcileNotice(runId)]}>
+          <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />
+        </WithNotices>,
       );
 
       await expect.element(screen.getByText("Needs your check")).toBeVisible();
@@ -261,14 +234,10 @@ describe("phase 2 inline slots", () => {
 
     it("renders nothing when the notices belong to another run", async () => {
       const otherRunId = RunId.make("run:phase2-other");
-      using _state = seedPhase2({
-        notices: [
-          { kind: "failover", runId: otherRunId, accountLabel: "Backup" },
-          { kind: "reconcile", runId: otherRunId, edgeId: ParentEdgeId.make("edge:other") },
-        ],
-      });
       await using screen = await renderSlot(
-        <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />,
+        <WithNotices notices={[reconcileNotice(otherRunId)]}>
+          <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />
+        </WithNotices>,
       );
 
       expect(screen.container.innerHTML).toBe("");
@@ -377,19 +346,7 @@ describe("phase 2 inline slots", () => {
     });
 
     it("reconciles the edge from Review and clears the settled notice", async () => {
-      const edgeId = ParentEdgeId.make("edge:phase2-ui");
-      using _state = seedPhase2({
-        notices: [
-          {
-            kind: "reconcile",
-            runId,
-            edgeId,
-            environmentId,
-            expectedLeaseGeneration: LeaseGeneration.make(3),
-            effectClass: "EXTERNAL_SIDE_EFFECT",
-          },
-        ],
-      });
+      const { edgeId } = reconcileNotice(runId);
       const reconcileEdge = fakeCommand(() =>
         Effect.succeed({
           edgeId,
@@ -399,10 +356,12 @@ describe("phase 2 inline slots", () => {
         }),
       );
       await using screen = await renderSlot(
-        <FailoverReconcileBannerSlot
-          runId={runId}
-          controlCommands={{ reconcileEdge: reconcileEdge.command }}
-        />,
+        <WithNotices notices={[reconcileNotice(runId)]}>
+          <FailoverReconcileBannerSlot
+            runId={runId}
+            controlCommands={{ reconcileEdge: reconcileEdge.command }}
+          />
+        </WithNotices>,
       );
 
       const review = screen.getByRole("button", { name: "Review" });
@@ -420,76 +379,6 @@ describe("phase 2 inline slots", () => {
           },
         },
       ]);
-      expect(appAtomRegistry.get(phase2BannerNoticesAtom)).toEqual([]);
-    });
-
-    it("keeps Review disabled for a notice without the lease generation it fences on", async () => {
-      using _state = seedPhase2({
-        notices: [
-          { kind: "reconcile", runId, edgeId: ParentEdgeId.make("edge:no-lease"), environmentId },
-        ],
-      });
-      const reconcileEdge = fakeCommand(() =>
-        Effect.fail(new FakeRpcError({ reason: "must not be called" })),
-      );
-      await using screen = await renderSlot(
-        <FailoverReconcileBannerSlot
-          runId={runId}
-          controlCommands={{ reconcileEdge: reconcileEdge.command }}
-        />,
-      );
-
-      await expect.element(screen.getByRole("button", { name: "Review" })).toBeDisabled();
-      expect(reconcileEdge.calls).toHaveLength(0);
-    });
-
-    it("shows a live job memory badge for event triggers and nothing when empty", async () => {
-      const taskId = ScheduledTaskId.make("task:on-push");
-      const readJobMemory = fakeCommand(() =>
-        Effect.succeed({
-          taskId,
-          contentMd: "last seen push: main",
-          byteLen: 2_048,
-          maxBytes: 32_768,
-          updatedAt: "2026-12-16T12:00:00.000Z",
-        }),
-      );
-      const commands = { readJobMemory: readJobMemory.command };
-      {
-        using _state = seedPhase2({});
-        await using empty = await renderSlot(
-          <TriggerBadgeSlot environmentIds={[environmentId]} commands={commands} />,
-        );
-        expect(empty.container.innerHTML).toBe("");
-        expect(readJobMemory.calls).toHaveLength(0);
-      }
-
-      using _state = seedPhase2({
-        triggers: [
-          {
-            kind: "event",
-            environmentId,
-            taskTitle: "Review pushes",
-            rule: {
-              taskId,
-              source: "push",
-              coalesceWindowSeconds: 30,
-              dedupeTtlSeconds: 600,
-              missedRunPolicy: { graceMs: 0, spreadMs: 0, coalescePolicy: "latest" },
-              enabled: true,
-            },
-          },
-        ],
-      });
-      await using screen = await renderSlot(
-        <TriggerBadgeSlot environmentIds={[environmentId]} commands={commands} />,
-      );
-
-      await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
-      expect(readJobMemory.calls).toEqual([
-        { environmentId, input: { taskId, metadataOnly: true } },
-      ]);
-      expect(screen.getByRole("switch").elements()).toHaveLength(0);
     });
 
     describe("pools derived from enabled instances and live status", () => {
@@ -1109,8 +998,6 @@ describe("phase 2 inline slots", () => {
       expect(readJobMemory.calls).toEqual([
         { environmentId, input: { taskId: webhookTaskId, metadataOnly: true } },
       ]);
-      expect(appAtomRegistry.get(phase2AutomationEventsAtom)).toEqual([]);
-      expect(screen.getByText(/^On /).elements()).toHaveLength(0);
     });
 
     it("drops a webhook memory badge when its environment or permission changes", async () => {

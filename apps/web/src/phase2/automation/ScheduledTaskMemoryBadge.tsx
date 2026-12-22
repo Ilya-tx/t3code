@@ -8,61 +8,22 @@ import type {
   ScheduledTaskId,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { T, useGT } from "gt-react";
+import { useGT } from "gt-react";
 import { useContext, useEffect, useState } from "react";
 
 import { Badge } from "../../components/ui/badge";
 import { formatBytes } from "../../lib/formatBytes";
-import { phase2AutomationEventsAtom, type Phase2Command } from "../phase2UiState";
+import type { Phase2Command } from "../phase2UiState";
 
-export interface TriggerBadgeCommands {
+export interface JobMemoryCommands {
   readonly readJobMemory: Phase2Command<ReadJobMemoryInput, JobMemorySpec>;
-}
-
-export function TriggerBadgeSlot(props: {
-  readonly environmentIds: readonly EnvironmentId[];
-  readonly commands: TriggerBadgeCommands;
-}) {
-  const gt = useGT();
-  const triggers = useAtomValue(phase2AutomationEventsAtom).filter((trigger) =>
-    props.environmentIds.includes(trigger.environmentId),
-  );
-  if (triggers.length === 0) return null;
-
-  // Badges only: the host task row's Switch stays the one-click disable.
-  return (
-    <ul className="space-y-1 px-3 sm:px-4">
-      {triggers.map((trigger) => (
-        <li
-          key={`${trigger.environmentId}:${trigger.kind === "event" ? trigger.rule.taskId : trigger.taskId}`}
-          className="flex min-w-0 items-center gap-2 text-sm"
-        >
-          <span className="min-w-0 truncate">{trigger.taskTitle}</span>
-          <Badge variant="outline">
-            {trigger.kind === "event" ? (
-              gt`On ${{ event: trigger.rule.source }}`
-            ) : (
-              <T>Trigger unavailable</T>
-            )}
-          </Badge>
-          {trigger.kind === "event" ? (
-            <JobMemoryBadge
-              environmentId={trigger.environmentId}
-              taskId={trigger.rule.taskId}
-              readJobMemory={props.commands.readJobMemory}
-            />
-          ) : null}
-        </li>
-      ))}
-    </ul>
-  );
 }
 
 /** A listed webhook task's memory badge for its own row; other schedules render nothing. */
 export function ScheduledTaskMemoryBadge(props: {
   readonly environmentId: EnvironmentId;
   readonly task: Pick<ScheduledTask, "id" | "schedule">;
-  readonly commands: TriggerBadgeCommands;
+  readonly commands: JobMemoryCommands;
 }) {
   if (props.task.schedule.type !== "webhook") return null;
   return (
@@ -78,7 +39,7 @@ export function ScheduledTaskMemoryBadge(props: {
 function JobMemoryBadge(props: {
   readonly environmentId: EnvironmentId;
   readonly taskId: ScheduledTaskId;
-  readonly readJobMemory: TriggerBadgeCommands["readJobMemory"];
+  readonly readJobMemory: JobMemoryCommands["readJobMemory"];
 }) {
   const allowed = useAtomValue(props.readJobMemory.permissionAtom(props.environmentId));
   // Remount per environment and grant so no read outlives the scope that answered it.
@@ -90,7 +51,7 @@ function JobMemoryBadge(props: {
 function PermittedJobMemoryBadge(props: {
   readonly environmentId: EnvironmentId;
   readonly taskId: ScheduledTaskId;
-  readonly readJobMemory: TriggerBadgeCommands["readJobMemory"];
+  readonly readJobMemory: JobMemoryCommands["readJobMemory"];
 }) {
   const gt = useGT();
   const registry = useContext(RegistryContext);
