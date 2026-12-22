@@ -808,7 +808,12 @@ it.each(["toolbar", "message"])(
         {surface === "toolbar" ? (
           <ReadAloudBar />
         ) : (
-          <ReadAloudButton id={messageReading(thread, "first")} text="First." />
+          <ReadAloudButton
+            id={messageReading(thread, "first")}
+            text="First."
+            environmentId={ENVIRONMENT}
+            windowsDrivePaths={false}
+          />
         )}
       </>
     );
@@ -840,7 +845,14 @@ it("P1-3 send or interrupt cancels pending manual formula preparation", async ()
   reset();
   const words = gate<undefined>();
   fake.mathGate = words;
-  await using screen = await render(<ReadAloudButton id="manual-formula" text="Area is $x^2$." />);
+  await using screen = await render(
+    <ReadAloudButton
+      id="manual-formula"
+      text="Area is $x^2$."
+      environmentId={ENVIRONMENT}
+      windowsDrivePaths={false}
+    />,
+  );
   await screen.getByRole("button", { name: "Read aloud" }).click();
   expect(fake.preparing).toHaveBeenCalledWith("Area is $x^2$.");
   expect(spoken()).toEqual([]);

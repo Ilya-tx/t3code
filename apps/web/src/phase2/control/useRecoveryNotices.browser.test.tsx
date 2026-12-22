@@ -112,6 +112,7 @@ function Banner(props: { readonly commands: RecoveryNoticeCommands } & BannerOpt
       providerDriver,
       errorCode: null,
       resetAt: null,
+      isRetry: false,
       stoppedAt: "2026-12-17T09:00:00.000Z",
       settled: false,
       requestPending: false,

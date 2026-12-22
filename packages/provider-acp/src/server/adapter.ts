@@ -8997,7 +8997,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             const approved = answer === "accept" || answer === "acceptForSession";
             const outcome = yield* guarded.answered(approved);
-            yield* acknowledgeNativeResponse(generation, transportRequestId);
+            yield* acknowledgeNativeResponse(generation);
             if (outcome.verdict === "deny") return yield* refuse(outcome);
           },
           (effect, _kind, _request, generation) => holdingAgentRequest(generation)(effect),

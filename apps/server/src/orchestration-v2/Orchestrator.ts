@@ -3845,7 +3845,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerThreadPredatesBoundary(storedProviderThread, contextBoundary) ||
           retiredByCompaction.has(storedProviderThread.id) ||
           // A scheduled run took the row this message was bound to, and the conversation is elsewhere.
-          (queuedMessage.notification === undefined &&
+          (initialQueuedMessage.notification === undefined &&
             activeProviderThread !== undefined &&
             activeProviderThread.id !== storedProviderThread.id &&
             startedByScheduledFreshRun(projection, storedProviderThread) &&
