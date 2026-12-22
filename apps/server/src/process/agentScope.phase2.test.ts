@@ -84,7 +84,8 @@ const assertBwrapInsideSystemdScope = (input: {
     expect(bwrapFlags).not.toContain("--unshare-net");
   }
 
-  expect(insideScope.slice(bwrapSeparator + 1)).toEqual([expectedCommand, ...expectedArgs]);
+  // A launch may start through the script that keeps its scope loaded.
+  expect(insideScope.slice(-1 - expectedArgs.length)).toEqual([expectedCommand, ...expectedArgs]);
 };
 
 const withHostScope = <A, E>(
@@ -241,7 +242,7 @@ describe("Linux bwrap sandbox composition in AgentScope (Phase 2 RED iron-cage)"
         });
         const separator = unsandboxed.args.indexOf("--");
         expect(separator).toBeGreaterThan(0);
-        expect(unsandboxed.args.slice(separator + 1)).toEqual([expectedAgent, "--task", "run"]);
+        expect(unsandboxed.args.slice(-3)).toEqual([expectedAgent, "--task", "run"]);
         expect(unsandboxed.args.some((arg) => arg.includes("bwrap"))).toBe(false);
         expect(unsandboxed.args).not.toContain("--ro-bind");
         expect(unsandboxed.args).not.toContain("--unshare-net");
