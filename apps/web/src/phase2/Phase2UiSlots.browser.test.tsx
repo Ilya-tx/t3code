@@ -962,9 +962,9 @@ describe("phase 2 inline slots", () => {
       });
     });
 
-    it("badges a listed webhook task's own memory and nothing for other schedules", async () => {
+    it("badges each listed task's own memory, whatever its schedule", async () => {
       using _state = seedPhase2({});
-      const webhookTaskId = ScheduledTaskId.make("task:webhook");
+      const taskIds = ["task:webhook", "task:interval"].map((id) => ScheduledTaskId.make(id));
       const readJobMemory = fakeCommand((input: { readonly taskId: ScheduledTaskId }) =>
         Effect.succeed({
           taskId: input.taskId,
@@ -977,30 +977,24 @@ describe("phase 2 inline slots", () => {
       const commands = { readJobMemory: readJobMemory.command };
       await using screen = await renderSlot(
         <>
-          <ScheduledTaskMemoryBadge
-            environmentId={environmentId}
-            task={{ id: webhookTaskId, schedule: { type: "webhook", signature: null } }}
-            commands={commands}
-          />
-          <ScheduledTaskMemoryBadge
-            environmentId={environmentId}
-            task={{
-              id: ScheduledTaskId.make("task:interval"),
-              schedule: { type: "interval", everyMs: 60_000 },
-            }}
-            commands={commands}
-          />
+          {taskIds.map((id) => (
+            <ScheduledTaskMemoryBadge
+              key={id}
+              environmentId={environmentId}
+              task={{ id }}
+              commands={commands}
+            />
+          ))}
         </>,
       );
 
-      await expect.element(screen.getByText(/^Memory .+ of .+/)).toBeVisible();
-      expect(screen.getByText(/^Memory /).elements()).toHaveLength(1);
-      expect(readJobMemory.calls).toEqual([
-        { environmentId, input: { taskId: webhookTaskId, metadataOnly: true } },
-      ]);
+      await expect.poll(() => screen.getByText(/^Memory .+ of .+/).elements()).toHaveLength(2);
+      expect(readJobMemory.calls).toEqual(
+        taskIds.map((taskId) => ({ environmentId, input: { taskId, metadataOnly: true } })),
+      );
     });
 
-    it("drops a webhook memory badge when its environment or permission changes", async () => {
+    it("drops a memory badge when its environment or permission changes", async () => {
       using _state = seedPhase2({});
       const taskId = ScheduledTaskId.make("task:webhook");
       const otherEnvironmentId = EnvironmentId.make("environment:phase2-other");
@@ -1022,7 +1016,7 @@ describe("phase 2 inline slots", () => {
       const badge = (target: EnvironmentId) => (
         <ScheduledTaskMemoryBadge
           environmentId={target}
-          task={{ id: taskId, schedule: { type: "webhook", signature: null } }}
+          task={{ id: taskId }}
           commands={{ readJobMemory: readJobMemory.command }}
         />
       );
@@ -1047,7 +1041,7 @@ describe("phase 2 inline slots", () => {
       expect(screen.container.textContent).toBe("");
     });
 
-    it("hides a webhook task's memory badge without read permission", async () => {
+    it("hides a task's memory badge without read permission", async () => {
       using _state = seedPhase2({});
       const readJobMemory = fakeCommand(
         () => Effect.fail(new FakeRpcError({ reason: "must not be called" })),
@@ -1056,10 +1050,7 @@ describe("phase 2 inline slots", () => {
       await using screen = await renderSlot(
         <ScheduledTaskMemoryBadge
           environmentId={environmentId}
-          task={{
-            id: ScheduledTaskId.make("task:webhook"),
-            schedule: { type: "webhook", signature: null },
-          }}
+          task={{ id: ScheduledTaskId.make("task:webhook") }}
           commands={{ readJobMemory: readJobMemory.command }}
         />,
       );

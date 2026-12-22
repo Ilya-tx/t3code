@@ -19,13 +19,12 @@ export interface JobMemoryCommands {
   readonly readJobMemory: Phase2Command<ReadJobMemoryInput, JobMemorySpec>;
 }
 
-/** A listed webhook task's memory badge for its own row; other schedules render nothing. */
+/** A listed task's memory badge for its own row. */
 export function ScheduledTaskMemoryBadge(props: {
   readonly environmentId: EnvironmentId;
-  readonly task: Pick<ScheduledTask, "id" | "schedule">;
+  readonly task: Pick<ScheduledTask, "id">;
   readonly commands: JobMemoryCommands;
 }) {
-  if (props.task.schedule.type !== "webhook") return null;
   return (
     <JobMemoryBadge
       environmentId={props.environmentId}

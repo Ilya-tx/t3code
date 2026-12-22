@@ -96,7 +96,7 @@ export function renderPhase2UsageLimitBannerSlot(
 /** A listed scheduled task's own job memory badge; only webhook tasks render one. */
 export function Phase2ScheduledTaskMemoryBadge(props: {
   readonly environmentId: EnvironmentId;
-  readonly task: Pick<ScheduledTask, "id" | "schedule">;
+  readonly task: Pick<ScheduledTask, "id">;
 }): ReactNode {
   return <ScheduledTaskMemoryBadge {...props} commands={phase2Commands.automation} />;
 }
