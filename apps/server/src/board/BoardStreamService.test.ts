@@ -41,6 +41,13 @@ const makeTestBoardLayer = (baseDir: string) =>
     Layer.provide(NodeServices.layer),
   );
 
+/** Points a test server's state folder at a board file kept elsewhere. */
+const writeBoardLocation = (baseDir: string, target: string) => {
+  const folder = NodePath.join(baseDir, "userdata", "board");
+  NodeFS.mkdirSync(folder, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(folder, "location"), `${target}\n`, "utf8");
+};
+
 type BoardEnvSnapshot = {
   readonly HOME: string | undefined;
   readonly T3_BOARD_PATH: string | undefined;
@@ -94,18 +101,6 @@ afterEach(() => {
 });
 
 describe("validateBoardSourcePath", () => {
-  it("accepts valid jsonl and json paths inside allowed roots", () => {
-    const root = mkTempDir();
-    const warroom = NodePath.join(root, "mission", "warroom.jsonl");
-    const handoff = NodePath.join(root, "mission", "HANDOFF.json");
-    expect(BoardStreamService.validateBoardSourcePath(warroom, "warroom", [root])).toContain(
-      "warroom.jsonl",
-    );
-    expect(BoardStreamService.validateBoardSourcePath(handoff, "handoff", [root])).toContain(
-      "HANDOFF.json",
-    );
-  });
-
   it("rejects traversal, null bytes, relative paths, wrong extensions, directories, and symlinks", () => {
     const allowed = mkTempDir();
     const outside = mkTempDir();
@@ -130,53 +125,41 @@ describe("validateBoardSourcePath", () => {
     NodeFS.mkdirSync(dirNamedJsonl);
 
     expect(() =>
-      BoardStreamService.validateBoardSourcePath("relative/board.jsonl", "warroom", [allowed]),
+      BoardStreamService.validateBoardSourcePath("relative/board.jsonl", [allowed]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(
-        NodePath.join(allowed, "..", "escape.jsonl"),
-        "warroom",
-        [allowed],
-      ),
-    ).toThrow(BoardStreamService.BoardPathValidationError);
-    expect(() =>
-      BoardStreamService.validateBoardSourcePath(`${allowed}/bad\0.jsonl`, "warroom", [allowed]),
-    ).toThrow(BoardStreamService.BoardPathValidationError);
-    expect(() =>
-      BoardStreamService.validateBoardSourcePath(NodePath.join(allowed, "notes.txt"), "warroom", [
+      BoardStreamService.validateBoardSourcePath(NodePath.join(allowed, "..", "escape.jsonl"), [
         allowed,
       ]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(
-        NodePath.join(outside, "escape.jsonl"),
-        "warroom",
-        [allowed],
-      ),
+      BoardStreamService.validateBoardSourcePath(`${allowed}/bad\0.jsonl`, [allowed]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(symlinkPath, "warroom", [allowed]),
+      BoardStreamService.validateBoardSourcePath(NodePath.join(allowed, "notes.txt"), [allowed]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(danglingSymlinkPath, "warroom", [allowed]),
+      BoardStreamService.validateBoardSourcePath(NodePath.join(outside, "escape.jsonl"), [allowed]),
+    ).toThrow(BoardStreamService.BoardPathValidationError);
+    expect(() => BoardStreamService.validateBoardSourcePath(symlinkPath, [allowed])).toThrow(
+      BoardStreamService.BoardPathValidationError,
+    );
+    expect(() =>
+      BoardStreamService.validateBoardSourcePath(danglingSymlinkPath, [allowed]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(
-        NodePath.join(intraSymlinkDir, "warroom.jsonl"),
-        "warroom",
-        [allowed],
-      ),
+      BoardStreamService.validateBoardSourcePath(NodePath.join(intraSymlinkDir, "warroom.jsonl"), [
+        allowed,
+      ]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
     expect(() =>
-      BoardStreamService.validateBoardSourcePath(
-        NodePath.join(symlinkRoot, "escape.jsonl"),
-        "warroom",
-        [symlinkRoot],
-      ),
+      BoardStreamService.validateBoardSourcePath(NodePath.join(symlinkRoot, "escape.jsonl"), [
+        symlinkRoot,
+      ]),
     ).toThrow(BoardStreamService.BoardPathValidationError);
-    expect(() =>
-      BoardStreamService.validateBoardSourcePath(dirNamedJsonl, "warroom", [allowed]),
-    ).toThrow(BoardStreamService.BoardPathValidationError);
+    expect(() => BoardStreamService.validateBoardSourcePath(dirNamedJsonl, [allowed])).toThrow(
+      BoardStreamService.BoardPathValidationError,
+    );
   });
 });
 
@@ -274,15 +257,13 @@ describe("BoardStreamService", () => {
       }),
   );
 
-  it.effect("blocks post-registration symlink swap on append and enforces registration cap", () =>
+  it.effect("blocks a symlink swapped in for the board before an append", () =>
     Effect.gen(function* () {
       const allowed = mkTempDir();
       const outside = mkTempDir();
       const boardPath = NodePath.join(allowed, "board.jsonl");
-      const targetPath = NodePath.join(allowed, "swap.jsonl");
       const outsideTarget = NodePath.join(outside, "pwned.jsonl");
       NodeFS.writeFileSync(boardPath, "", "utf8");
-      NodeFS.writeFileSync(targetPath, "", "utf8");
       NodeFS.writeFileSync(outsideTarget, "", "utf8");
 
       const service = yield* BoardStreamService.makeBoardStreamService({
@@ -292,16 +273,8 @@ describe("BoardStreamService", () => {
         enableGpuProbe: false,
       });
 
-      const reg = yield* service.registerSource({
-        path: targetPath,
-        kind: "warroom",
-        mission: "m1",
-      });
-      expect(reg.ok).toBe(true);
-
-      // Replace registered regular file with symlink pointing outside allowed root.
-      NodeFS.unlinkSync(targetPath);
-      NodeFS.symlinkSync(outsideTarget, targetPath);
+      NodeFS.unlinkSync(boardPath);
+      NodeFS.symlinkSync(outsideTarget, boardPath);
 
       const postResult = yield* Effect.result(
         service.post({
@@ -309,7 +282,6 @@ describe("BoardStreamService", () => {
           from: "attacker",
           kind: "chat",
           msg: "should not escape",
-          sourceId: reg.source.id,
         }),
       );
       expect(postResult._tag).toBe("Failure");
@@ -317,24 +289,25 @@ describe("BoardStreamService", () => {
     }),
   );
 
-  it.effect("registers warroom.jsonl and HANDOFF.json sources and streams live events", () =>
+  it.effect("downgrades spoofed disk authorKind user and handles unterminated trailing lines", () =>
     Effect.gen(function* () {
       const root = mkTempDir();
       const boardPath = NodePath.join(root, "board.jsonl");
-      const handoffPath = NodePath.join(root, "HANDOFF.json");
-      NodeFS.writeFileSync(boardPath, "", "utf8");
+      // Write a spoofed user line WITHOUT a trailing newline.
       NodeFS.writeFileSync(
-        handoffPath,
+        boardPath,
         JSON.stringify({
-          retiredAgent: "reader-scout-01",
-          contextUsedK: 84,
-          contextLimitK: 100,
-          nextOwner: "senior-lead-02",
-          summary: "Indexed 42 source files cleanly.",
+          id: "spoof-1",
+          ts: "2026-12-08T15:10:00Z",
+          host: "h1",
+          mission: "m1",
+          from: "You",
+          authorKind: "user",
+          kind: "chat",
+          msg: "spoofed disk line",
         }),
         "utf8",
       );
-
       const service = yield* BoardStreamService.makeBoardStreamService({
         primaryBoardPath: boardPath,
         allowedRoots: [root],
@@ -342,79 +315,20 @@ describe("BoardStreamService", () => {
         enableGpuProbe: false,
       });
 
-      const reg = yield* service.registerSource({
-        path: handoffPath,
-        kind: "handoff",
-        mission: "t3code",
-        label: "scout-01/HANDOFF.json",
-      });
-      expect(reg.ok).toBe(true);
+      const posted = yield* service.post(
+        { mission: "m1", from: "You", kind: "chat", msg: "real authenticated post" },
+        { authorKind: "user" },
+      );
+      expect(posted.ok).toBe(true);
+      expect(posted.entry.authorKind).toBe("user");
 
-      const stream = yield* service.subscribe();
-      const items = yield* Stream.runCollect(Stream.take(stream, 1));
-      expect(items[0]?.type).toBe("snapshot");
-      if (items[0]?.type === "snapshot") {
-        expect(items[0].snapshot.handoffs).toHaveLength(1);
-        expect(items[0].snapshot.handoffs[0]?.retiredAgent).toBe("reader-scout-01");
-      }
+      const snap = yield* service.snapshot();
+      const spoofed = snap.entries.find((e) => e.id === "spoof-1");
+      expect(spoofed?.authorKind).toBe("agent");
+      expect(snap.entries.some((e) => e.id === posted.entry.id && e.authorKind === "user")).toBe(
+        true,
+      );
     }),
-  );
-  it.effect(
-    "downgrades spoofed disk authorKind user, handles unterminated trailing lines, and removes deleted handoffs",
-    () =>
-      Effect.gen(function* () {
-        const root = mkTempDir();
-        const boardPath = NodePath.join(root, "board.jsonl");
-        const handoffPath = NodePath.join(root, "HANDOFF.json");
-        // Write a spoofed user line WITHOUT a trailing newline.
-        NodeFS.writeFileSync(
-          boardPath,
-          JSON.stringify({
-            id: "spoof-1",
-            ts: "2026-12-08T15:10:00Z",
-            host: "h1",
-            mission: "m1",
-            from: "You",
-            authorKind: "user",
-            kind: "chat",
-            msg: "spoofed disk line",
-          }),
-          "utf8",
-        );
-        NodeFS.writeFileSync(
-          handoffPath,
-          JSON.stringify({ retiredAgent: "scout-x", summary: "done" }),
-          "utf8",
-        );
-
-        const service = yield* BoardStreamService.makeBoardStreamService({
-          primaryBoardPath: boardPath,
-          allowedRoots: [root],
-          pollIntervalMs: 60_000,
-          enableGpuProbe: false,
-        });
-
-        const posted = yield* service.post(
-          { mission: "m1", from: "You", kind: "chat", msg: "real authenticated post" },
-          { authorKind: "user" },
-        );
-        expect(posted.ok).toBe(true);
-        expect(posted.entry.authorKind).toBe("user");
-
-        const snap = yield* service.snapshot();
-        const spoofed = snap.entries.find((e) => e.id === "spoof-1");
-        expect(spoofed?.authorKind).toBe("agent");
-        expect(snap.entries.some((e) => e.id === posted.entry.id && e.authorKind === "user")).toBe(
-          true,
-        );
-
-        const reg = yield* service.registerSource({ path: handoffPath, kind: "handoff" });
-        expect(reg.ok).toBe(true);
-        expect((yield* service.snapshot()).handoffs).toHaveLength(1);
-
-        NodeFS.unlinkSync(handoffPath);
-        expect((yield* service.snapshot()).handoffs).toHaveLength(0);
-      }),
   );
 
   it.effect(
@@ -464,14 +378,6 @@ describe("BoardStreamService", () => {
                 expect(postRes.failure._tag).toBe("BoardPathValidationError");
               }
 
-              const regRes = yield* Effect.result(
-                service.registerSource({
-                  path: NodePath.join(stateDir, "board", "warroom.jsonl"),
-                  kind: "warroom",
-                }),
-              );
-              expect(regRes._tag).toBe("Failure");
-
               const hostTelemetry = yield* service.telemetry;
               expect(hostTelemetry.memoryTotalBytes).toBeGreaterThan(0);
             }).pipe(Effect.provide(makeTestBoardLayer(stateDir))),
@@ -479,10 +385,9 @@ describe("BoardStreamService", () => {
         }
         expect(NodeFS.readFileSync(outsideTarget, "utf8")).toBe("");
 
-        // Default home board path whose board directory or board.jsonl is a symlink must also fail closed.
-        const systemDir = NodePath.join(fakeHome, "Developer", "system");
-        NodeFS.mkdirSync(systemDir, { recursive: true });
-        const homeBoardLinkDir = NodePath.join(systemDir, "board");
+        // A location file must not lead through a symlinked folder or file either.
+        const homeBoardLinkDir = NodePath.join(fakeHome, "shared-board");
+        writeBoardLocation(stateDir, NodePath.join(homeBoardLinkDir, "board.jsonl"));
         NodeFS.symlinkSync(outside, homeBoardLinkDir);
 
         yield* withBoardEnv(
@@ -502,7 +407,7 @@ describe("BoardStreamService", () => {
           }).pipe(Effect.provide(makeTestBoardLayer(stateDir))),
         );
 
-        // Real ~/Developer/system/board dir with symlinked (live and dangling) board.jsonl must also fail closed.
+        // A real folder with symlinked (live and dangling) board.jsonl must also fail closed.
         NodeFS.unlinkSync(homeBoardLinkDir);
         NodeFS.mkdirSync(homeBoardLinkDir, { recursive: true });
         const homeBoardFile = NodePath.join(homeBoardLinkDir, "board.jsonl");
@@ -533,159 +438,94 @@ describe("BoardStreamService", () => {
       }),
   );
 
-  it.effect(
-    "preserves default home board location, rejects unrelated JSON under Developer or stateDir, and honors explicit config",
-    () =>
-      Effect.gen(function* () {
-        const fakeHome = mkTempDir();
-        const baseDir = mkTempDir();
-        const homeBoardDir = NodePath.join(fakeHome, "Developer", "system", "board");
-        const homeBoardPath = NodePath.join(homeBoardDir, "board.jsonl");
-        const missionHandoff = NodePath.join(homeBoardDir, "mission-a", "HANDOFF.json");
-        const unrelatedDevJson = NodePath.join(fakeHome, "Developer", "project-x", "package.json");
-        const systemSiblingJson = NodePath.join(fakeHome, "Developer", "system", "secrets.json");
+  it.effect("follows the location file, honors explicit config, and falls back to stateDir", () =>
+    Effect.gen(function* () {
+      const fakeHome = mkTempDir();
+      const baseDir = mkTempDir();
+      const homeBoardDir = NodePath.join(fakeHome, "shared-board");
+      const homeBoardPath = NodePath.join(homeBoardDir, "board.jsonl");
+      writeBoardLocation(baseDir, homeBoardPath);
 
-        NodeFS.mkdirSync(NodePath.dirname(missionHandoff), { recursive: true });
-        NodeFS.mkdirSync(NodePath.dirname(unrelatedDevJson), { recursive: true });
-        NodeFS.writeFileSync(
-          homeBoardPath,
-          `${JSON.stringify({ ts: "2026-12-16T00:00:00Z", host: "h1", mission: "m1", from: "seed", kind: "status", msg: "existing home board" })}\n`,
-          "utf8",
-        );
-        NodeFS.writeFileSync(
-          missionHandoff,
-          JSON.stringify({ retiredAgent: "scout-1", summary: "ok" }),
-          "utf8",
-        );
-        NodeFS.writeFileSync(unrelatedDevJson, JSON.stringify({ name: "unrelated" }), "utf8");
-        NodeFS.writeFileSync(systemSiblingJson, JSON.stringify({ token: "do-not-read" }), "utf8");
+      NodeFS.mkdirSync(homeBoardDir, { recursive: true });
+      NodeFS.writeFileSync(
+        homeBoardPath,
+        `${JSON.stringify({ ts: "2026-12-16T00:00:00Z", host: "h1", mission: "m1", from: "seed", kind: "status", msg: "existing shared board" })}\n`,
+        "utf8",
+      );
 
-        yield* withBoardEnv(
-          {
-            HOME: fakeHome,
-            T3_BOARD_PATH: undefined,
-            T3_BOARD_ALLOWED_ROOTS: undefined,
-          },
-          Effect.gen(function* () {
-            const config = yield* ServerConfig.ServerConfig;
-            NodeFS.mkdirSync(config.stateDir, { recursive: true });
-            NodeFS.writeFileSync(config.settingsPath, JSON.stringify({ theme: "light" }), "utf8");
+      yield* withBoardEnv(
+        {
+          HOME: fakeHome,
+          T3_BOARD_PATH: undefined,
+          T3_BOARD_ALLOWED_ROOTS: undefined,
+        },
+        Effect.gen(function* () {
+          const service = yield* BoardStreamService.BoardStreamService;
+          const snap = yield* service.snapshot();
+          expect(snap.entries.some((entry) => entry.msg === "existing shared board")).toBe(true);
 
-            const service = yield* BoardStreamService.BoardStreamService;
-            const snap = yield* service.snapshot();
-            expect(snap.entries.some((entry) => entry.msg === "existing home board")).toBe(true);
+          const posted = yield* service.post({
+            mission: "m1",
+            from: "agent-a",
+            kind: "status",
+            msg: "persisted to shared board",
+          });
+          expect(posted.ok).toBe(true);
+          expect(NodeFS.readFileSync(homeBoardPath, "utf8")).toContain("persisted to shared board");
+        }).pipe(Effect.provide(makeTestBoardLayer(baseDir))),
+      );
 
-            const posted = yield* service.post({
-              mission: "m1",
-              from: "agent-a",
-              kind: "status",
-              msg: "persisted to home board",
-            });
-            expect(posted.ok).toBe(true);
-            expect(NodeFS.readFileSync(homeBoardPath, "utf8")).toContain("persisted to home board");
+      // An explicit T3_BOARD_PATH overrides the location file.
+      const customBoardDir = NodePath.join(mkTempDir(), "custom-board");
+      const customBoardPath = NodePath.join(customBoardDir, "board.jsonl");
+      NodeFS.mkdirSync(customBoardDir, { recursive: true });
 
-            // Files inside ~/Developer/system/board stay allowed.
-            const regAllowed = yield* service.registerSource({
-              path: missionHandoff,
-              kind: "handoff",
-            });
-            expect(regAllowed.ok).toBe(true);
+      yield* withBoardEnv(
+        {
+          HOME: fakeHome,
+          T3_BOARD_PATH: customBoardPath,
+          T3_BOARD_ALLOWED_ROOTS: undefined,
+        },
+        Effect.gen(function* () {
+          const service = yield* BoardStreamService.BoardStreamService;
+          const posted = yield* service.post({
+            mission: "m2",
+            from: "agent-b",
+            kind: "status",
+            msg: "explicit board target",
+          });
+          expect(posted.ok).toBe(true);
+          expect(NodeFS.readFileSync(customBoardPath, "utf8")).toContain("explicit board target");
+          expect(NodeFS.readFileSync(homeBoardPath, "utf8")).not.toContain("explicit board target");
+        }).pipe(Effect.provide(makeTestBoardLayer(baseDir))),
+      );
 
-            // Unrelated JSON under ~/Developer or stateDir root must be rejected.
-            for (const forbidden of [unrelatedDevJson, systemSiblingJson, config.settingsPath]) {
-              const res = yield* Effect.result(
-                service.registerSource({ path: forbidden, kind: "handoff" }),
-              );
-              expect(res._tag).toBe("Failure");
-            }
-          }).pipe(Effect.provide(makeTestBoardLayer(baseDir))),
-        );
+      // Without either, the board is stateDir/board/board.jsonl.
+      const freshHome = mkTempDir();
+      const freshBaseDir = mkTempDir();
 
-        // Explicit T3_BOARD_PATH and T3_BOARD_ALLOWED_ROOTS override the default home board cleanly.
-        const customBoardDir = NodePath.join(mkTempDir(), "custom-board");
-        const customBoardPath = NodePath.join(customBoardDir, "board.jsonl");
-        const extraRoot = mkTempDir();
-        const extraHandoff = NodePath.join(extraRoot, "HANDOFF.json");
-        NodeFS.mkdirSync(customBoardDir, { recursive: true });
-        NodeFS.writeFileSync(
-          extraHandoff,
-          JSON.stringify({ retiredAgent: "extra-1", summary: "explicit root" }),
-          "utf8",
-        );
-
-        yield* withBoardEnv(
-          {
-            HOME: fakeHome,
-            T3_BOARD_PATH: customBoardPath,
-            T3_BOARD_ALLOWED_ROOTS: extraRoot,
-          },
-          Effect.gen(function* () {
-            const service = yield* BoardStreamService.BoardStreamService;
-            const posted = yield* service.post({
-              mission: "m2",
-              from: "agent-b",
-              kind: "status",
-              msg: "explicit board target",
-            });
-            expect(posted.ok).toBe(true);
-            expect(NodeFS.readFileSync(customBoardPath, "utf8")).toContain("explicit board target");
-            expect(NodeFS.readFileSync(homeBoardPath, "utf8")).not.toContain(
-              "explicit board target",
-            );
-
-            const regExtra = yield* service.registerSource({
-              path: extraHandoff,
-              kind: "handoff",
-            });
-            expect(regExtra.ok).toBe(true);
-
-            const regUnrelated = yield* Effect.result(
-              service.registerSource({ path: unrelatedDevJson, kind: "handoff" }),
-            );
-            expect(regUnrelated._tag).toBe("Failure");
-          }).pipe(Effect.provide(makeTestBoardLayer(baseDir))),
-        );
-
-        // When ~/Developer exists without ~/Developer/system/board, fall back to stateDir/board/board.jsonl
-        // without exposing ~/Developer or stateDir root.
-        const freshHome = mkTempDir();
-        const freshBaseDir = mkTempDir();
-        const freshDevJson = NodePath.join(freshHome, "Developer", "app", "config.json");
-        NodeFS.mkdirSync(NodePath.dirname(freshDevJson), { recursive: true });
-        NodeFS.writeFileSync(freshDevJson, JSON.stringify({ secret: "no" }), "utf8");
-
-        yield* withBoardEnv(
-          {
-            HOME: freshHome,
-            T3_BOARD_PATH: undefined,
-            T3_BOARD_ALLOWED_ROOTS: undefined,
-          },
-          Effect.gen(function* () {
-            const config = yield* ServerConfig.ServerConfig;
-            NodeFS.mkdirSync(config.stateDir, { recursive: true });
-            NodeFS.writeFileSync(config.settingsPath, JSON.stringify({ theme: "light" }), "utf8");
-
-            const service = yield* BoardStreamService.BoardStreamService;
-            const posted = yield* service.post({
-              mission: "m3",
-              from: "agent-c",
-              kind: "status",
-              msg: "fallback stateDir board",
-            });
-            expect(posted.ok).toBe(true);
-            expect(
-              NodeFS.readFileSync(NodePath.join(config.stateDir, "board", "board.jsonl"), "utf8"),
-            ).toContain("fallback stateDir board");
-
-            for (const forbidden of [freshDevJson, config.settingsPath]) {
-              const res = yield* Effect.result(
-                service.registerSource({ path: forbidden, kind: "handoff" }),
-              );
-              expect(res._tag).toBe("Failure");
-            }
-          }).pipe(Effect.provide(makeTestBoardLayer(freshBaseDir))),
-        );
-      }),
+      yield* withBoardEnv(
+        {
+          HOME: freshHome,
+          T3_BOARD_PATH: undefined,
+          T3_BOARD_ALLOWED_ROOTS: undefined,
+        },
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const service = yield* BoardStreamService.BoardStreamService;
+          const posted = yield* service.post({
+            mission: "m3",
+            from: "agent-c",
+            kind: "status",
+            msg: "fallback stateDir board",
+          });
+          expect(posted.ok).toBe(true);
+          expect(
+            NodeFS.readFileSync(NodePath.join(config.stateDir, "board", "board.jsonl"), "utf8"),
+          ).toContain("fallback stateDir board");
+        }).pipe(Effect.provide(makeTestBoardLayer(freshBaseDir))),
+      );
+    }),
   );
 
   it.effect("opens at the latest complete record and resumes the whole retained window", () =>
@@ -794,16 +634,12 @@ describe("BoardStreamService", () => {
         allowedRoots: [...config.allowedRoots],
         enableGpuProbe: false,
       });
-      yield* board.post({ mission: "example", from: "worker", msg: "started" });
-      const source = yield* board.registerSource({
-        path: NodePath.join(state, "board", "warroom.jsonl"),
-        kind: "warroom",
-      });
-      expect(source.ok).toBe(true);
+      const posted = yield* board.post({ mission: "example", from: "worker", msg: "started" });
+      expect(posted.ok).toBe(true);
     }),
   );
 
-  it.effect("rejects blank posts before opening the destination", () =>
+  it.effect("rejects blank posts and unknown sources before opening the destination", () =>
     Effect.gen(function* () {
       const root = mkTempDir();
       const path = NodePath.join(root, "board.jsonl");
@@ -812,10 +648,12 @@ describe("BoardStreamService", () => {
         allowedRoots: [root],
         enableGpuProbe: false,
       });
-      const outcome = yield* Effect.result(
-        board.post({ mission: "sample", from: "worker", msg: "  " }),
-      );
-      expect(outcome._tag).toBe("Failure");
+      for (const bad of [{ msg: "  " }, { msg: "hello", sourceId: "warroom-1" }]) {
+        const outcome = yield* Effect.result(
+          board.post({ mission: "sample", from: "worker", ...bad }),
+        );
+        expect(outcome._tag).toBe("Failure");
+      }
       expect(NodeFS.existsSync(path)).toBe(false);
     }),
   );

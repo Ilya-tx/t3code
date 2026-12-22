@@ -209,7 +209,7 @@ describe("evaluateGuard", () => {
     ["an MCP call", mcp("t3-code", "delegate_task"), 9, "allow"],
     ["a write", write("/home/u/a"), 0, "deny seat:front-door:write"],
     ["a write nowhere known", write(), 0, "deny seat:front-door:write"],
-    ["an allowed write", write("~/Developer/system/brain/DECISIONS.md"), 0, "allow"],
+    ["an allowed write", write("~/system/brain/DECISIONS.md"), 0, "allow"],
     ["allowed writes", write("~/system/brain/a", "/home/u/system/brain/b"), 0, "allow"],
     [
       "one write outside",

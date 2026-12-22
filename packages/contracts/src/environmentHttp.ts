@@ -1,11 +1,8 @@
 import {
   BOARD_POST_PATH,
-  BOARD_REGISTER_PATH,
   BOARD_SNAPSHOT_PATH,
   BoardPostRequest,
   BoardPostResponse,
-  BoardRegisterSourceRequest,
-  BoardRegisterSourceResponse,
   BoardSnapshotQuery,
   BoardSnapshotResponse,
 } from "./agentChat.ts";
@@ -1242,14 +1239,6 @@ class EnvironmentBoardHttpApi extends HttpApiGroup.make("board")
       headers: OptionalBearerHeaders,
       payload: BoardPostRequest,
       success: BoardPostResponse,
-      error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
-    }).middleware(EnvironmentAuthenticatedAuth),
-  )
-  .add(
-    HttpApiEndpoint.post("register", BOARD_REGISTER_PATH, {
-      headers: OptionalBearerHeaders,
-      payload: BoardRegisterSourceRequest,
-      success: BoardRegisterSourceResponse,
       error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
