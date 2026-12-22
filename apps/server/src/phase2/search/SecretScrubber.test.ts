@@ -11,6 +11,8 @@ describe("scrubSecrets", () => {
       '{"password": "hunter2"}',
       '{\\"clientSecret\\":\\"hunter2\\"}',
       "access_token: 'hunter2'",
+      String.raw`{"token":"a\"b hunter2"}`,
+      String.raw`TOKEN="a\"b hunter2"`,
     ]) {
       assert.notInclude(scrubSecrets(text), "hunter2", text);
       assert.include(scrubSecrets(text), "[redacted]", text);

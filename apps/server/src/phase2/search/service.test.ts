@@ -258,6 +258,30 @@ describe("SessionSearch", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("starts over when rows are renumbered after the newest chat was deleted", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sessions = yield* SessionSearch.SessionSearch;
+      yield* seedThread("a");
+      yield* seedThread("b");
+      yield* seedThread("newest");
+      yield* seedEvent("message.updated", "before", 1);
+      yield* seedMessage("m1", "a", "apple");
+      yield* seedMessage("m2", "b", "banana");
+      yield* seedMessage("m3", "newest", "gone");
+      yield* sessions.sync;
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm3'`;
+      yield* sessions.sync;
+
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm1'`;
+      yield* sql`VACUUM`;
+      yield* sql`UPDATE orchestration_v2_projection_messages SET rowid = rowid - 1`;
+      yield* sessions.sync;
+      assert.deepStrictEqual(yield* threadsFor("apple"), []);
+      assert.deepStrictEqual(yield* threadsFor("banana"), ["b:message"]);
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect("resumes an interrupted build where it stopped", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

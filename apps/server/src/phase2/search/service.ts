@@ -298,11 +298,15 @@ const make = Effect.gen(function* () {
       let position = yield* readPosition(index);
       const rows = yield* rowsAt(position);
       const moved = rows.messageId !== position.messageId || rows.itemId !== position.itemId;
+      // The newest row was deleted earlier, so nothing is left to tell whether rows were renumbered.
+      const unknown =
+        (position.messageRow > 0 && position.messageId === null) ||
+        (position.itemRow > 0 && position.itemId === null);
       if (
         position.event === 0 ||
         // An older copy of the database was put back.
         position.event > heads.event ||
-        (moved && position.schema !== heads.schema)
+        ((moved || unknown) && position.schema !== heads.schema)
       ) {
         yield* index.withTransaction(
           Effect.gen(function* () {
