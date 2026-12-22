@@ -58,7 +58,7 @@ def last_switch():
     for folder in sorted(path("backups").glob("tx-switch-*"), reverse=True):
         with contextlib.suppress(OSError, ValueError):
             was = json.loads((folder / "before.json").read_text())
-            if was.get("changed") and was["version"] != NEW:
+            if was.get("changed") and not was.get("undone") and was["version"] != NEW:
                 return folder
     raise Stop("there is no switch to undo here")
 
@@ -440,6 +440,8 @@ def put_back(backup):
     lost = fewer(was["counts"], counts())
     if got[1] != was["step"] or lost:
         say(f"WARNING: the old app runs at database step {got[1]}, but something is missing: {lost}")
+    # Chats made from here on belong to the old app, so this backup is never "last" again.
+    (backup / "before.json").write_text(json.dumps({**was, "undone": True}, indent=2))
     say(f"the old app {got[0]} is running again, with the chats and settings from before the switch")
     if (aside / DB.name).exists():
         say(f"what was done in TX is kept in {aside}")
@@ -584,6 +586,6 @@ if __name__ == "__main__":
         else:
             print(__doc__)
             raise SystemExit(2)
-    except Stop as error:
-        say(f"STOPPED: {error}")
+    except (Stop, KeyboardInterrupt) as error:
+        say(f"STOPPED: {error or 'Ctrl-C; nothing was changed'}")
         raise SystemExit(1)
