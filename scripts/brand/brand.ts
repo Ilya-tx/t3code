@@ -200,6 +200,7 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     file: "/packages/shared/src/connectAuth.ts",
     from: 'DEFAULT_HOSTED_APP_URL = "https://app.t3.codes"',
     to: 'DEFAULT_HOSTED_APP_URL = "https://hosted-app.invalid"',
+    buildOnly: true,
   },
   {
     file: "/packages/shared/src/providerAuthReturnUrl.ts",

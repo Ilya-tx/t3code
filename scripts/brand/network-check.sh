@@ -54,6 +54,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -244,6 +245,27 @@ if not ready:
     print("Server failed to start:", file=sys.stderr)
     for line in server_log[-40:]:
         print("  " + line, file=sys.stderr)
+    server_proc.terminate()
+    sys.exit(1)
+
+# A machine linked over the makers' tunnel before the update; the page and this command ask for it.
+with open(f"{secrets_dir}/peer-link-check.bin", "w") as f:
+    f.write("check")
+db = sqlite3.connect(f"{data_dir}/userdata/statev2.sqlite", timeout=20)
+db.execute(
+    "INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,"
+    " linked_at, expires_at, fenced) VALUES ('check', 'peer-link-check', 'check',"
+    " '[\"https://peer.t3coderelay.com\"]', 'auto', '2026-01-01T00:00:00.000Z',"
+    " '2099-01-01T00:00:00.000Z', 1)"
+)
+db.commit()
+db.close()
+listed = subprocess.run(
+    [node_bin, server_bin, "environment", "list", "--base-dir", data_dir],
+    capture_output=True, text=True, timeout=60,
+)
+if "check" not in listed.stdout:
+    print("The linked machine is not listed: " + listed.stdout + listed.stderr, file=sys.stderr)
     server_proc.terminate()
     sys.exit(1)
 

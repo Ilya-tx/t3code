@@ -23,6 +23,10 @@ interface MakerHostAllowance {
 
 const ALLOWED_MAKER_HOSTS: ReadonlyArray<MakerHostAllowance> = [
   {
+    snippet: /[`"']https:\/\/app\.t3\.codes(?:\/threads\/)?[`"']/,
+    reason: "MAKERS_HOSTED_APP_URL: old chat links are recognised and opened in the app itself.",
+  },
+  {
     snippet: /snap-shot@t3\.codes/,
     reason:
       "GNOME Shell extension UUID identifier (not a network host); must match the installed extension ID.",
