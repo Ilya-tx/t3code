@@ -708,7 +708,7 @@ const make = Effect.gen(function* () {
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
     function* (environmentId: EnvironmentId, urlsJson: string, token: string) {
-      const urls = yield* decodeUrls(urlsJson);
+      const urls = withoutMakersAddresses(yield* decodeUrls(urlsJson));
       // A race over no addresses never settles.
       if (urls.length === 0) return false;
       yield* Effect.raceAll(

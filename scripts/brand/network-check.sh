@@ -248,22 +248,31 @@ if not ready:
     server_proc.terminate()
     sys.exit(1)
 
-# A machine linked over the makers' tunnel before the update; the page and this command ask for it.
-with open(f"{secrets_dir}/peer-link-check.bin", "w") as f:
-    f.write("check")
+# Machines linked over the makers' tunnel before the update: one is listed and shown, one unlinked.
 db = sqlite3.connect(f"{data_dir}/userdata/statev2.sqlite", timeout=20)
-db.execute(
-    "INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,"
-    " linked_at, expires_at, fenced) VALUES ('check', 'peer-link-check', 'check',"
-    " '[\"https://peer.t3coderelay.com\"]', 'auto', '2026-01-01T00:00:00.000Z',"
-    " '2099-01-01T00:00:00.000Z', 1)"
-)
+for name in ("check", "unlinked"):
+    with open(f"{secrets_dir}/peer-link-{name}.bin", "w") as f:
+        f.write("check")
+    db.execute(
+        "INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,"
+        " linked_at, expires_at, fenced) VALUES (?, ?, ?, ?, 'auto', '2026-01-01T00:00:00.000Z',"
+        " '2099-01-01T00:00:00.000Z', 1)",
+        (name, f"peer-link-{name}", name, f'["https://{name}.t3coderelay.com"]'),
+    )
 db.commit()
 db.close()
 listed = subprocess.run(
     [node_bin, server_bin, "environment", "list", "--base-dir", data_dir],
     capture_output=True, text=True, timeout=60,
 )
+unlinked = subprocess.run(
+    [node_bin, server_bin, "environment", "unlink", "unlinked", "--base-dir", data_dir],
+    capture_output=True, text=True, timeout=60,
+)
+if unlinked.returncode != 0:
+    print("Unlinking failed: " + unlinked.stdout + unlinked.stderr, file=sys.stderr)
+    server_proc.terminate()
+    sys.exit(1)
 if "check" not in listed.stdout:
     print("The linked machine is not listed: " + listed.stdout + listed.stderr, file=sys.stderr)
     server_proc.terminate()
