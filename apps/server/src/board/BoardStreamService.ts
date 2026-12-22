@@ -1092,10 +1092,17 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const pollMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
   yield* Effect.gen(function* () {
     for (const source of sources.values()) {
-      if (!source.watcher) attachWatcher(source);
+      if (source.watcher) continue;
+      attachWatcher(source);
+      yield* refreshSource(source, true);
     }
-    yield* refreshAll(true);
   }).pipe(Effect.repeat(Schedule.spaced(Duration.millis(pollMs))), Effect.forkScoped);
+  // Watched files report their own changes; this catches one a watcher missed.
+  yield* refreshAll(true).pipe(
+    Effect.delay(Duration.minutes(1)),
+    Effect.forever,
+    Effect.forkScoped,
+  );
 
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
