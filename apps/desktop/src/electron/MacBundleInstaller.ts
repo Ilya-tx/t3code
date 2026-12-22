@@ -25,7 +25,7 @@ while kill -0 "$pid" 2>/dev/null; do
   sleep 0.2
 done
 rm -rf "$previous"
-if ! mv "$app" "$previous"; then echo "Could not move the old app."; open "$app"; exit 1; fi
+if ! mv "$app" "$previous"; then echo "Could not move the old app."; rm -rf "$work"; open "$app"; exit 1; fi
 if ! mv "$staged" "$app"; then echo "Could not place the new app; restoring."; mv "$previous" "$app"; fi
 rm -rf "$work"
 open "$app"
