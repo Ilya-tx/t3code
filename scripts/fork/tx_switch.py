@@ -362,12 +362,20 @@ def put_back(backup):
         return
     aside = backup / f"from-tx-{time.strftime('%H%M%S')}"
     move_database(DB, aside / DB.name)
+    # The search list belongs to the database it was read from; the next TX builds its own.
+    move_database(DB.with_name("search-v3.sqlite"), aside / "search-v3.sqlite")
     for name in SMALL:
         saved = backup / "settings" / name
         if saved.is_file():
             if (DATA / name).exists():
                 clone(DATA / name, aside / "settings" / name)
             shutil.copy2(saved, DATA / name)
+        elif saved.is_dir():
+            # TX forgets the sign-in to the makers' servers, which the old app still needs.
+            if (DATA / name).exists():
+                (aside / "settings").mkdir(parents=True, exist_ok=True)
+                os.rename(DATA / name, aside / "settings" / name)
+            clone(saved, DATA / name)
     copy_database(backup / DB.name, DB)
     BOX.unplace(backup)
     BOX.start()
