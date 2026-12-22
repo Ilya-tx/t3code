@@ -12807,8 +12807,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "one": ["Tentative de réponse à ", ["count"], " approbation enfant"], "other": ["Tentative de réponse à ", ["count"], " approbations enfants"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "one": [["count"], " lien de tâche réconcilié"], "other": [["count"], " liens de tâche réconciliés"] }]],
   "dd0498072910917f": [["count", "plural", { "one": ["Tentative de réconciliation de ", ["count"], " lien de tâche"], "other": ["Tentative de réconciliation de ", ["count"], " liens de tâche"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "one": [["count"], " outil MCP à secrets exécuté"], "other": [["count"], " outils MCP à secrets exécutés"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "one": ["Tentative d’exécution de ", ["count"], " outil MCP à secrets"], "other": ["Tentative d’exécution de ", ["count"], " outils MCP à secrets"] }]],
   "6f3487f751641bb2": [["count", "plural", { "one": ["Historique des sessions recherché ", ["count"], " fois"], "other": ["Historique des sessions recherché ", ["count"], " fois"] }]],
   "e21151f3a60c2734": [["count", "plural", { "one": ["Tentative de recherche dans l’historique des sessions ", ["count"], " fois"], "other": ["Tentative de recherche dans l’historique des sessions ", ["count"], " fois"] }]],
   "dbeaed392d764a29": [["count", "plural", { "one": ["État du basculement de compte vérifié ", ["count"], " fois"], "other": ["État du basculement de compte vérifié ", ["count"], " fois"] }]],

@@ -4,7 +4,6 @@ import {
   IsoDateTime,
   NonNegativeInt,
   RuntimeRequestId,
-  SecretRef,
   ThreadId,
   TrimmedNonEmptyString,
 } from "../baseSchemas.ts";
@@ -175,22 +174,6 @@ export const ApprovalResponseResult = Schema.Struct({
   effectiveAuthority: EffectiveAuthority,
 });
 export type ApprovalResponseResult = typeof ApprovalResponseResult.Type;
-
-export const ExecSecretMcpInput = Schema.Struct({
-  threadId: ThreadId,
-  serverName: TrimmedNonEmptyString,
-  toolName: TrimmedNonEmptyString,
-  secretRefs: Schema.Array(SecretRef),
-  operationId: OperationId,
-  effectClass: EffectClass,
-});
-export type ExecSecretMcpInput = typeof ExecSecretMcpInput.Type;
-
-export const ExecSecretMcpResult = Schema.Struct({
-  operationId: OperationId,
-  receipt: OperationReceipt,
-});
-export type ExecSecretMcpResult = typeof ExecSecretMcpResult.Type;
 
 export class AuthorityDeniedError extends Schema.TaggedError<AuthorityDeniedError>()(
   "AuthorityDeniedError",

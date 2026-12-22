@@ -7594,8 +7594,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "other": ["子スレッドの承認 ", ["count"], " 件に応答しようとしました"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "other": ["タスクエッジ ", ["count"], " 件を照合しました"] }]],
   "dd0498072910917f": [["count", "plural", { "other": ["タスクエッジ ", ["count"], " 件を照合しようとしました"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "other": ["シークレット限定 MCP ツールを ", ["count"], " 件実行しました"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "other": ["シークレット限定 MCP ツールを ", ["count"], " 件実行しようとしました"] }]],
   "6f3487f751641bb2": [["count", "plural", { "other": ["セッション履歴を ", ["count"], " 回検索しました"] }]],
   "e21151f3a60c2734": [["count", "plural", { "other": ["セッション履歴を ", ["count"], " 回検索しようとしました"] }]],
   "dbeaed392d764a29": [["count", "plural", { "other": ["アカウントのフェイルオーバー状態を ", ["count"], " 回確認しました"] }]],

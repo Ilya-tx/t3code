@@ -7738,8 +7738,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "one": ["Versucht, ", ["count"], " untergeordnete Genehmigung zu beantworten"], "other": ["Versucht, ", ["count"], " untergeordnete Genehmigungen zu beantworten"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "one": [["count"], " Aufgabenkante abgeglichen"], "other": [["count"], " Aufgabenkanten abgeglichen"] }]],
   "dd0498072910917f": [["count", "plural", { "one": ["Versucht, ", ["count"], " Aufgabenkante abzugleichen"], "other": ["Versucht, ", ["count"], " Aufgabenkanten abzugleichen"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "one": [["count"], " geheimnisgebundenes MCP-Tool ausgeführt"], "other": [["count"], " geheimnisgebundene MCP-Tools ausgeführt"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "one": ["Versucht, ", ["count"], " geheimnisgebundenes MCP-Tool auszuführen"], "other": ["Versucht, ", ["count"], " geheimnisgebundene MCP-Tools auszuführen"] }]],
   "6f3487f751641bb2": [["count", "plural", { "one": ["Sitzungsverlauf ", ["count"], "-mal durchsucht"], "other": ["Sitzungsverlauf ", ["count"], "-mal durchsucht"] }]],
   "e21151f3a60c2734": [["count", "plural", { "one": ["Versucht, Sitzungsverlauf ", ["count"], "-mal zu durchsuchen"], "other": ["Versucht, Sitzungsverlauf ", ["count"], "-mal zu durchsuchen"] }]],
   "dbeaed392d764a29": [["count", "plural", { "one": ["Konto-Failover-Status ", ["count"], "-mal geprüft"], "other": ["Konto-Failover-Status ", ["count"], "-mal geprüft"] }]],

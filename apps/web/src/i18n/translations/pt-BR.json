@@ -12698,8 +12698,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "one": ["Tentou responder a ", ["count"], " aprovação secundária"], "other": ["Tentou responder a ", ["count"], " aprovações secundárias"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "one": ["Reconciliou ", ["count"], " aresta de tarefa"], "other": ["Reconciliou ", ["count"], " arestas de tarefa"] }]],
   "dd0498072910917f": [["count", "plural", { "one": ["Tentou reconciliar ", ["count"], " aresta de tarefa"], "other": ["Tentou reconciliar ", ["count"], " arestas de tarefa"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "one": ["Executou ", ["count"], " ferramenta MCP com segredos"], "other": ["Executou ", ["count"], " ferramentas MCP com segredos"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "one": ["Tentou executar ", ["count"], " ferramenta MCP com segredos"], "other": ["Tentou executar ", ["count"], " ferramentas MCP com segredos"] }]],
   "6f3487f751641bb2": [["count", "plural", { "one": ["Pesquisou no histórico de sessões ", ["count"], " vez"], "other": ["Pesquisou no histórico de sessões ", ["count"], " vezes"] }]],
   "e21151f3a60c2734": [["count", "plural", { "one": ["Tentou pesquisar no histórico de sessões ", ["count"], " vez"], "other": ["Tentou pesquisar no histórico de sessões ", ["count"], " vezes"] }]],
   "dbeaed392d764a29": [["count", "plural", { "one": ["Verificou o status de failover de conta ", ["count"], " vez"], "other": ["Verificou o status de failover de conta ", ["count"], " vezes"] }]],

@@ -100,7 +100,6 @@ export type T3McpToolSummaryAction =
   | "tool-search"
   | "approval-respond"
   | "edge-reconcile"
-  | "mcp-exec"
   | "session-search"
   | "account-failover-status"
   | "automation-trigger"
@@ -505,7 +504,6 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Reconcile", "Reconciling", "Reconciled", "a task edge"],
     "edge-reconcile",
   ),
-  t3_mcp_exec: tool(["Run", "Running", "Ran", "a secret-scoped MCP tool"], "mcp-exec"),
   t3_session_search: tool(["Search", "Searching", "Searched", "session history"], "session-search"),
   t3_account_failover_status: tool(
     ["Check", "Checking", "Checked", "account failover status"],

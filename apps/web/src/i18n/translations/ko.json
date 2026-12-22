@@ -11985,8 +11985,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "other": ["하위 승인 ", ["count"], "건 응답 시도함"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "other": ["작업 엣지 ", ["count"], "건을 조정함"] }]],
   "dd0498072910917f": [["count", "plural", { "other": ["작업 엣지 ", ["count"], "건 조정 시도함"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "other": ["시크릿 범위 MCP 도구 ", ["count"], "개 실행함"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "other": ["시크릿 범위 MCP 도구 ", ["count"], "개 실행 시도함"] }]],
   "6f3487f751641bb2": [["count", "plural", { "other": ["세션 기록 ", ["count"], "회 검색함"] }]],
   "e21151f3a60c2734": [["count", "plural", { "other": ["세션 기록 검색 ", ["count"], "회 시도함"] }]],
   "dbeaed392d764a29": [["count", "plural", { "other": ["계정 장애 조치 상태 ", ["count"], "회 확인함"] }]],

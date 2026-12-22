@@ -8203,25 +8203,6 @@
   ],
   "dc78de041c12a7d0": [["count", "plural", { "few": ["Uzgodniono ", ["count"], " krawędzie zadań"], "many": ["Uzgodniono ", ["count"], " krawędzi zadań"], "one": ["Uzgodniono ", ["count"], " krawędź zadania"], "other": ["Uzgodniono ", ["count"], " krawędzi zadań"] }]],
   "dd0498072910917f": [["count", "plural", { "few": ["Próbowano uzgodnić ", ["count"], " krawędzie zadań"], "many": ["Próbowano uzgodnić ", ["count"], " krawędzi zadań"], "one": ["Próbowano uzgodnić ", ["count"], " krawędź zadania"], "other": ["Próbowano uzgodnić ", ["count"], " krawędzi zadań"] }]],
-  "eeb1e2222dbdd235": [
-    [
-      "count",
-      "plural",
-      { "few": ["Uruchomiono ", ["count"], " narzędzia MCP z zakresem sekretów"], "many": ["Uruchomiono ", ["count"], " narzędzi MCP z zakresem sekretów"], "one": ["Uruchomiono ", ["count"], " narzędzie MCP z zakresem sekretów"], "other": ["Uruchomiono ", ["count"], " narzędzi MCP z zakresem sekretów"] }
-    ]
-  ],
-  "0d108c2099e84e7b": [
-    [
-      "count",
-      "plural",
-      {
-        "few": ["Próbowano uruchomić ", ["count"], " narzędzia MCP z zakresem sekretów"],
-        "many": ["Próbowano uruchomić ", ["count"], " narzędzi MCP z zakresem sekretów"],
-        "one": ["Próbowano uruchomić ", ["count"], " narzędzie MCP z zakresem sekretów"],
-        "other": ["Próbowano uruchomić ", ["count"], " narzędzi MCP z zakresem sekretów"]
-      }
-    ]
-  ],
   "6f3487f751641bb2": [["count", "plural", { "few": ["Przeszukano historię sesji ", ["count"], " razy"], "many": ["Przeszukano historię sesji ", ["count"], " razy"], "one": ["Przeszukano historię sesji ", ["count"], " raz"], "other": ["Przeszukano historię sesji ", ["count"], " razy"] }]],
   "e21151f3a60c2734": [
     ["count", "plural", { "few": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "many": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "one": ["Próbowano przeszukać historię sesji ", ["count"], " raz"], "other": ["Próbowano przeszukać historię sesji ", ["count"], " razy"] }]

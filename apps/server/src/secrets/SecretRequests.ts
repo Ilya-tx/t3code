@@ -83,10 +83,6 @@ export class SecretRequests extends Context.Service<
       readonly ref: SecretRef;
       readonly projectId: ProjectId;
     }) => Effect.Effect<string, SecretRequestError>;
-    readonly consumeMany?: (input: {
-      readonly refs: ReadonlyArray<SecretRef>;
-      readonly projectId: ProjectId;
-    }) => Effect.Effect<ReadonlyMap<SecretRef, string>, SecretRequestError>;
     /** Moves a saved `file` request's values to owner-only files, one per field. */
     readonly saveToFile: (input: {
       readonly threadId: ThreadId;
@@ -139,7 +135,7 @@ const make = Effect.gen(function* () {
         Effect.map((tag) => SecretRef.make(`${SECRET_REF_PREFIX}${Hex.encode(tag).slice(0, 32)}`)),
       );
   // Serialize store mutations on secret-request entries so concurrent consumers, answer
-  // cleanups, and expiry sweeps cannot interleave reads, removals, and batch rollbacks.
+  // cleanups, and expiry sweeps cannot interleave reads and removals.
   const consumeLock = yield* Semaphore.make(1);
   const removeLogged = (name: string) =>
     store.remove(name).pipe(
@@ -299,16 +295,8 @@ const make = Effect.gen(function* () {
       Effect.withSpan("SecretRequests.consume"),
     );
 
-  type ValidatedRef = {
-    readonly ref: SecretRef;
-    readonly name: string;
-    readonly rawBytes: Uint8Array;
-    readonly value: string;
-    readonly savedAt: number;
-  };
-
-  /** A live ref's validated entry, left in the store. */
-  const readStoredRef = Effect.fn("SecretRequests.readRef")(function* (input: {
+  /** A live ref's value, left in the store. */
+  const readRef = Effect.fn("SecretRequests.readRef")(function* (input: {
     readonly ref: SecretRef;
     readonly projectId: ProjectId;
   }) {
@@ -329,17 +317,8 @@ const make = Effect.gen(function* () {
       yield* removeLogged(name);
       return yield* new SecretRequestError({ reason: "ref_expired" });
     }
-    return {
-      ref: input.ref,
-      name,
-      rawBytes: stored.value,
-      value: decoded.value.value,
-      savedAt: decoded.value.savedAt,
-    } satisfies ValidatedRef;
+    return decoded.value.value;
   });
-
-  const readRef = (input: { readonly ref: SecretRef; readonly projectId: ProjectId }) =>
-    readStoredRef(input).pipe(Effect.map((entry) => entry.value));
 
   const consumeRef = Effect.fn("SecretRequests.consumeRef")(function* (input: {
     readonly ref: SecretRef;
@@ -353,83 +332,6 @@ const make = Effect.gen(function* () {
     }
     return value;
   });
-
-  // Single-pass rollback for an undelivered batch while `consumeLock` is held: skips expired or
-  // present entries and uses exclusive `create` so superseded secrets are never overwritten.
-  // ServerSecretStore lacks multi-key transactions and existence-reporting remove, so out-of-band
-  // external deletions bypassing SecretRequests cannot be distinguished.
-  const restoreRemoved = Effect.fn("SecretRequests.restoreRemoved")(function* (
-    entries: ReadonlyArray<ValidatedRef>,
-  ) {
-    if (entries.length === 0) return;
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i];
-      if (entry === undefined) continue;
-      if ((yield* Clock.currentTimeMillis) - entry.savedAt > SECRET_REF_TTL_MS) continue;
-      const absent = yield* store.get(entry.name).pipe(
-        Effect.map(Option.isNone),
-        Effect.catch((error) =>
-          Effect.logWarning("Could not inspect a secret request value before batch rollback", {
-            errorTag: error._tag,
-          }).pipe(Effect.as(false)),
-        ),
-      );
-      if (!absent) continue;
-      yield* store.create(entry.name, entry.rawBytes).pipe(
-        Effect.catchIf(ServerSecretStore.isSecretAlreadyExistsError, () => Effect.void),
-        Effect.catch((error) =>
-          Effect.logWarning("Could not restore a secret request value after batch failure", {
-            errorTag: error._tag,
-          }),
-        ),
-      );
-    }
-  });
-
-  const consumeMany: NonNullable<SecretRequests["Service"]["consumeMany"]> = Effect.fn(
-    "SecretRequests.consumeMany",
-  )(
-    function* (input) {
-      const uniqueRefs = Array.from(new Set(input.refs));
-      if (uniqueRefs.length === 0) {
-        return yield* new SecretRequestError({ reason: "invalid_ref" });
-      }
-      // Validate and read every project-bound ref before deleting any so a missing,
-      // wrong-project, or expired ref never partially burns earlier one-use refs.
-      const entries: Array<ValidatedRef> = [];
-      const resolved = new Map<SecretRef, string>();
-      for (const ref of uniqueRefs) {
-        const entry = yield* readStoredRef({ ref, projectId: input.projectId });
-        if (entry.value.length === 0) {
-          return yield* new SecretRequestError({ reason: "ref_unavailable" });
-        }
-        entries.push(entry);
-        resolved.set(ref, entry.value);
-      }
-      // Run each removal uninterruptibly while holding `consumeLock` so non-abortable fs removals
-      // settle before rollback or lock release; check cancellation between removals and right
-      // after the last settles, before delivering any values.
-      return yield* Effect.uninterruptibleMask((restore) => {
-        const removed: Array<ValidatedRef> = [];
-        return Effect.gen(function* () {
-          for (const entry of entries) {
-            yield* restore(Effect.void);
-            removed.push(entry);
-            if (!(yield* removeLogged(entry.name))) {
-              return yield* new SecretRequestError({ reason: "consume_failed" });
-            }
-          }
-          yield* restore(Effect.void);
-          return resolved as ReadonlyMap<SecretRef, string>;
-        }).pipe(Effect.onError(() => restoreRemoved(removed)));
-      });
-    },
-    consumeLock.withPermits(1),
-    Effect.tap(() => Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "used" })),
-    Effect.tapError(() =>
-      Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "rejected" }),
-    ),
-  );
 
   const writeSecretFile = (dir: string, file: string, value: string) => {
     const partial = `${file}.partial`;
@@ -574,7 +476,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, consumeMany, saveToFile, savePasted });
+  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
 });
 
 export const layer = Layer.effect(SecretRequests, make);

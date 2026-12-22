@@ -6637,8 +6637,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "other": ["尝试响应 ", ["count"], " 项子级审批"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "other": ["已协调 ", ["count"], " 条任务边"] }]],
   "dd0498072910917f": [["count", "plural", { "other": ["尝试协调 ", ["count"], " 条任务边"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "other": ["已运行 ", ["count"], " 个密钥作用域 MCP 工具"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "other": ["尝试运行 ", ["count"], " 个密钥作用域 MCP 工具"] }]],
   "6f3487f751641bb2": [["count", "plural", { "other": ["已搜索会话历史 ", ["count"], " 次"] }]],
   "e21151f3a60c2734": [["count", "plural", { "other": ["尝试搜索会话历史 ", ["count"], " 次"] }]],
   "dbeaed392d764a29": [["count", "plural", { "other": ["已检查账号故障转移状态 ", ["count"], " 次"] }]],

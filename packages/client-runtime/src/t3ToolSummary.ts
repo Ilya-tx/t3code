@@ -2762,29 +2762,6 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
-    case "mcp-exec": {
-      const count = countEntities(entityIds("operationId"));
-      label = done
-        ? resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Ran ${{ count }} secret-scoped MCP tool`,
-                other: part`Ran ${{ count }} secret-scoped MCP tools`,
-              },
-            )}`,
-          )
-        : resolve(
-            msg`${plural(
-              { count },
-              {
-                one: part`Tried to run ${{ count }} secret-scoped MCP tool`,
-                other: part`Tried to run ${{ count }} secret-scoped MCP tools`,
-              },
-            )}`,
-          );
-      break;
-    }
     case "session-search": {
       const count = selected.length;
       label = done

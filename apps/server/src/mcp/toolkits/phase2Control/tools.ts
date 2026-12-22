@@ -2,14 +2,12 @@ import {
   ApprovalDecisionAction,
   ApprovalResponseResult,
   EffectClass,
-  ExecSecretMcpResult,
   LeaseGeneration,
   OperationId,
   OrchestratorMcpFailure,
   ParentEdgeId,
   ReconcileEdgeResult,
   RuntimeRequestId,
-  SecretRef,
   TaskControlError,
   ThreadId,
   TrimmedNonEmptyString,
@@ -85,34 +83,4 @@ const EdgeReconcileTool = Tool.make("t3_edge_reconcile", {
   .annotate(Tool.Idempotent, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-const McpExecTool = Tool.make("t3_mcp_exec", {
-  description:
-    "Execute an upstream stdio MCP tool with host-resolved secretRefs from request_secret so raw credentials never enter agent context or env. Requires deterministic operationId and effectClass; records an idempotent operation receipt.",
-  parameters: Schema.Struct({
-    threadId: Schema.optionalKey(describedString(ThreadId, "Omit for this thread.")),
-    serverName: describedString(TrimmedNonEmptyString, "Configured stdio MCP server."),
-    toolName: describedString(TrimmedNonEmptyString, "Upstream tool name."),
-    secretRefs: Schema.Array(SecretRef).annotate({
-      description: "One-use refs from request_secret; resolved host-side only.",
-    }),
-    operationId: describedString(OperationId, "Deterministic idempotency key."),
-    effectClass: EffectClass.annotate({
-      description: "Side-effect class for receipt and reconcile fencing.",
-    }),
-  }),
-  success: ExecSecretMcpResult,
-  failure: Phase2ControlToolFailure,
-  failureMode: "return" as const,
-  dependencies,
-})
-  .annotate(Tool.Title, "Run secret-scoped MCP tool")
-  .annotate(Tool.Readonly, false)
-  .annotate(Tool.Destructive, true)
-  .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
-export const Phase2ControlToolkit = Toolkit.make(
-  ApprovalRespondTool,
-  EdgeReconcileTool,
-  McpExecTool,
-);
+export const Phase2ControlToolkit = Toolkit.make(ApprovalRespondTool, EdgeReconcileTool);

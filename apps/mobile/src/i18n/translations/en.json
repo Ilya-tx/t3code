@@ -7086,8 +7086,6 @@
   "740aef2bb0e5e885": [["count", "plural", { "one": ["Tried to respond to ", ["count"], " child approval"], "other": ["Tried to respond to ", ["count"], " child approvals"] }]],
   "dc78de041c12a7d0": [["count", "plural", { "one": ["Reconciled ", ["count"], " task edge"], "other": ["Reconciled ", ["count"], " task edges"] }]],
   "dd0498072910917f": [["count", "plural", { "one": ["Tried to reconcile ", ["count"], " task edge"], "other": ["Tried to reconcile ", ["count"], " task edges"] }]],
-  "eeb1e2222dbdd235": [["count", "plural", { "one": ["Ran ", ["count"], " secret-scoped MCP tool"], "other": ["Ran ", ["count"], " secret-scoped MCP tools"] }]],
-  "0d108c2099e84e7b": [["count", "plural", { "one": ["Tried to run ", ["count"], " secret-scoped MCP tool"], "other": ["Tried to run ", ["count"], " secret-scoped MCP tools"] }]],
   "6f3487f751641bb2": [["count", "plural", { "one": ["Searched session history ", ["count"], " time"], "other": ["Searched session history ", ["count"], " times"] }]],
   "e21151f3a60c2734": [["count", "plural", { "one": ["Tried to search session history ", ["count"], " time"], "other": ["Tried to search session history ", ["count"], " times"] }]],
   "dbeaed392d764a29": [["count", "plural", { "one": ["Checked account failover status ", ["count"], " time"], "other": ["Checked account failover status ", ["count"], " times"] }]],
