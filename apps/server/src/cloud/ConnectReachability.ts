@@ -6,6 +6,7 @@ import {
   formatConnectReachable,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { readTailscaleExitNode, type TailscaleExitNode } from "@t3tools/tailscale";
 import * as Clock from "effect/Clock";
@@ -302,6 +303,26 @@ export class ConnectReachability extends Context.Service<
 >()("t3/cloud/ConnectReachability") {}
 
 const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    const disabledCheck = Effect.gen(function* () {
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      return classifyReachability(
+        {
+          managedTunnelConfigured: false,
+          connector: null,
+          endpoint: null,
+          edgeReachable: null,
+          exitNode: null,
+        },
+        checkedAt,
+      );
+    }).pipe(Effect.withSpan("ConnectReachability.check"));
+    return ConnectReachability.of({
+      check: disabledCheck,
+      tunnelChanges: Stream.empty,
+      latest: Effect.fn("ConnectReachability.latest")(() => Effect.succeedNone),
+    });
+  }
   const runtime = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const httpClient = yield* HttpClient.HttpClient;

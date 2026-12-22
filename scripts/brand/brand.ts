@@ -20,6 +20,8 @@ export interface FilePatch {
   readonly file: string;
   readonly from: string;
   readonly to: string;
+  /** Left out in tests, which cover the upstream behaviour. */
+  readonly buildOnly?: boolean;
 }
 
 /**
@@ -115,12 +117,6 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     to: `DEFAULT_DESKTOP_RELEASE_REPOSITORY = "${CLI_RELEASE_REPOSITORY}"`,
   },
   {
-    // It asks for a star on the official repository.
-    file: "/packages/client-runtime/src/githubStarPrompt.ts",
-    from: "sent > PROMPTS_BEFORE_ASKING",
-    to: "sent > Infinity",
-  },
-  {
     // Usage reports go to the makers of the official app.
     file: "/packages/contracts/src/settings.ts",
     from: 'DEFAULT_TELEMETRY_TIER: TelemetryTier = "minimal"',
@@ -140,7 +136,174 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
   {
     file: "/apps/web/src/components/settings/SettingsPanels.tsx",
     from: "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
-    to: "The official T3 Code policy, for the services TX still uses. TX sends no usage data unless you turn it on.",
+    to: "TX sends no usage data and does not contact T3 Tools.",
+  },
+  {
+    // Nothing in TX talks to the makers of T3 Code.
+    file: "/packages/shared/src/makersServices.ts",
+    from: "MAKERS_SERVICES: boolean = true",
+    to: "MAKERS_SERVICES: boolean = false",
+    buildOnly: true,
+  },
+  // The addresses that are left, in case something still reads them.
+  {
+    file: "/apps/web/src/branding.ts",
+    from: 'MOBILE_APP_URL = "https://t3.codes/mobile"',
+    to: `MOBILE_APP_URL = "${RELEASES}"`,
+  },
+  {
+    file: "/apps/web/src/legalLinks.ts",
+    from: 'PRIVACY_POLICY_URL = "https://t3.codes/privacy-policy"',
+    to: `PRIVACY_POLICY_URL = "${RELEASES}"`,
+  },
+  {
+    file: "/apps/web/src/components/settings/MultipleAccountsNote.tsx",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider`,
+  },
+  {
+    file: "/apps/web/src/components/workflows/WorkflowInbox.tsx",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/workflows.md`,
+  },
+  {
+    file: "/apps/web/src/components/cloud/TunnelUsage.tsx",
+    from: 'T3CHAT_SUBSCRIPTION_URL = "https://t3.chat/settings/subscription"',
+    to: 'T3CHAT_SUBSCRIPTION_URL = "https://t3chat.invalid/settings/subscription"',
+  },
+  {
+    file: "/apps/desktop/src/window/DesktopFrontendPages.ts",
+    from: 'GUIDE = "https://t3.codes/docs/custom-frontends"',
+    to: `GUIDE = "https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/custom-frontends.md"`,
+  },
+  {
+    file: "/apps/desktop/src/window/DesktopFrontendPages.ts",
+    from: 'TERMS = "https://t3.codes/terms-of-service#liability"',
+    to: `TERMS = "https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/LICENSE"`,
+  },
+  {
+    file: "/packages/contracts/src/t3ProjectFile.ts",
+    from: 'T3_PROJECT_FILE_SCHEMA_URL = "https://t3.codes/schema/t3.json"',
+    to: 'T3_PROJECT_FILE_SCHEMA_URL = "urn:tx:schema:t3.json"',
+  },
+  {
+    file: "/packages/contracts/src/t3ProjectFile.ts",
+    from: "Checked-in project configuration for T3 Code (t3.json at the repository root). See https://t3.codes for documentation.",
+    to: "Checked-in project configuration for TX (t3.json at the repository root).",
+  },
+  {
+    file: "/packages/contracts/src/environmentHttp.ts",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/t3-connect-troubleshooting.md#\${section}`,
+  },
+  {
+    file: "/packages/shared/src/connectAuth.ts",
+    from: 'DEFAULT_HOSTED_APP_URL = "https://app.t3.codes"',
+    to: 'DEFAULT_HOSTED_APP_URL = "https://hosted-app.invalid"',
+  },
+  {
+    file: "/packages/shared/src/providerAuthReturnUrl.ts",
+    from: 'url.origin === "https://app.t3.codes"',
+    to: 'url.origin === "https://hosted-app.invalid"',
+  },
+  {
+    file: "/packages/source-control-github/src/server/githubStackRebase.ts",
+    from: 'GIT_CONFIG_VALUE_2: "noreply@t3.codes"',
+    to: 'GIT_CONFIG_VALUE_2: "noreply@users.noreply.github.com"',
+  },
+  {
+    file: "/packages/client-runtime/src/githubStarPrompt.ts",
+    from: 'GITHUB_STAR_PROMPT_REPOSITORY = "pingdotgg/t3code"',
+    to: `GITHUB_STAR_PROMPT_REPOSITORY = "${CLI_RELEASE_REPOSITORY}"`,
+  },
+  {
+    file: "/packages/client-runtime/src/threadRowPreviewThreads.ts",
+    from: 'repository: "pingdotgg/t3code"',
+    to: `repository: "${CLI_RELEASE_REPOSITORY}"`,
+  },
+  {
+    file: "/packages/client-runtime/src/threadRowPreviewThreads.ts",
+    from: "https://github.com/pingdotgg/t3code/pull/${spec.pullRequest.number}",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/pull/\${spec.pullRequest.number}`,
+  },
+  {
+    file: "/packages/client-runtime/src/threadRowPreviewThreads.ts",
+    from: 'scope: "pingdotgg/t3code"',
+    to: `scope: "${CLI_RELEASE_REPOSITORY}"`,
+  },
+  {
+    file: "/packages/client-runtime/src/threadRowPreviewThreads.ts",
+    from: "https://github.com/pingdotgg/t3code/issues/${41 + issue}",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/issues/\${41 + issue}`,
+  },
+  {
+    file: "/apps/server/src/telemetry/AnalyticsService.ts",
+    from: 'Config.withDefault("https://ingest.t3.codes")',
+    to: 'Config.withDefault("https://ingest.invalid")',
+  },
+  {
+    file: "/apps/server/src/provider/ModelManifest.ts",
+    from: '"https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json"',
+    to: '"https://manifest.invalid/model-manifest.json"',
+  },
+  {
+    file: "/apps/server/src/cloud/npmRelease.ts",
+    from: "`https://registry.npmjs.org/t3/${spec}`",
+    to: "`https://registry.invalid/t3/${spec}`",
+  },
+  {
+    file: "/apps/server/src/cloud/publicConfig.ts",
+    from: 'NIGHTLY_HOSTED_APP_URL = "https://nightly.app.t3.codes"',
+    to: 'NIGHTLY_HOSTED_APP_URL = "https://hosted-app.invalid"',
+  },
+  {
+    file: "/apps/server/src/triage/TriageService.ts",
+    from: 'T3CODE_REPOSITORY_URL = "https://github.com/pingdotgg/t3code"',
+    to: `T3CODE_REPOSITORY_URL = "https://github.com/${CLI_RELEASE_REPOSITORY}"`,
+  },
+  {
+    file: "/apps/server/src/triage/TriageService.ts",
+    from: 'client.webDeployment === "hosted" ? "(app.t3.codes)" : undefined',
+    to: "undefined",
+  },
+  {
+    file: "/apps/server/src/project/ManagedProjectFolders.ts",
+    from: '"Created in [T3 Code](https://t3.codes)."',
+    to: '"Created in TX."',
+  },
+  {
+    file: "/apps/server/src/policy/policyTemplates.ts",
+    from: 'label: "Remote: phones, other computers, app.t3.codes"',
+    to: 'label: "Remote: phones, other computers"',
+  },
+  {
+    file: "/apps/server/src/auth/McpOAuth.ts",
+    from: '"Outside MCP clients get app.t3.codes thread links"',
+    to: '"Outside MCP clients get local thread links"',
+  },
+  {
+    file: "/packages/audio-cpp/src/runtime.ts",
+    from: "`https://github.com/pingdotgg/audio.cpp/releases/download/${AUDIO_CPP_VERSION}/${filename}`",
+    to:
+      "`https://github.com/" +
+      CLI_RELEASE_REPOSITORY +
+      "/releases/download/audio-${AUDIO_CPP_VERSION}/${filename}`",
+  },
+  {
+    file: "/packages/audio-cpp/src/runtime.ts",
+    from: "`https://github.com/pingdotgg/audio.cpp/releases/download/${AUDIO_CPP_VERSION}/audio-${AUDIO_CPP_VERSION}-espeak-ng-data.bin`",
+    to:
+      "`https://github.com/" +
+      CLI_RELEASE_REPOSITORY +
+      "/releases/download/audio-${AUDIO_CPP_VERSION}/audio-${AUDIO_CPP_VERSION}-espeak-ng-data.bin`",
+  },
+  {
+    file: "/apps/server/src/speech/LocalSpeechSynthesis.ts",
+    from: "`https://github.com/pingdotgg/audio.cpp/releases/download/${VOICE_CLIP_RELEASE}/${filename}`",
+    to:
+      "`https://github.com/" +
+      CLI_RELEASE_REPOSITORY +
+      "/releases/download/audio-${VOICE_CLIP_RELEASE}/${filename}`",
   },
   {
     // Our releases have one track, so nothing is a beta.

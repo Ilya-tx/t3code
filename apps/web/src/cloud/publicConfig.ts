@@ -1,3 +1,4 @@
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import {
   clerkFrontendApiHostnameFromPublishableKey,
   relayClerkTokenOptions,
@@ -58,6 +59,18 @@ function resolveConnectConfig() {
 }
 
 export function resolveCloudPublicConfig(): CloudPublicConfig {
+  if (!MAKERS_SERVICES) {
+    return {
+      clerkPublishableKey: null,
+      clerkJwtTemplate: null,
+      relayUrl: null,
+      relayTracing: {
+        tracesUrl: null,
+        tracesDataset: null,
+        tracesToken: null,
+      },
+    };
+  }
   const { clerkPublishableKey, clerkJwtTemplate, relayUrl } = resolveConnectConfig();
   return {
     clerkPublishableKey,
@@ -110,6 +123,7 @@ export function setClientLabsReader(read: () => ReadonlyArray<string>): void {
 export const getClientLabs = () => (clientTelemetryTier === "full" ? readClientLabs() : []);
 
 export function relayTelemetryEnabled(): boolean | null {
+  if (!MAKERS_SERVICES) return false;
   if (typeof window === "undefined") return true;
   if (window.desktopBridge) {
     desktopRelayTelemetry ??= window.desktopBridge.getRelayTelemetryEnabled();
@@ -134,6 +148,7 @@ export function resolveRelayTracingConfig() {
 }
 
 export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boolean {
+  if (!MAKERS_SERVICES) return false;
   if (!config.clerkPublishableKey || !config.clerkJwtTemplate || !config.relayUrl) {
     return false;
   }

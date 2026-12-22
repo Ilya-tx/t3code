@@ -1,6 +1,7 @@
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -267,6 +268,24 @@ const stopSuperseded = (connector: ActiveConnector) =>
 
 /** @public */
 export const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    const linkStateSemaphore = yield* Semaphore.make(1);
+    return CloudManagedEndpointRuntime.of({
+      applyConfig: Effect.fn("CloudManagedEndpointRuntime.applyConfig")(() =>
+        Effect.succeed({ status: "disabled" as const }),
+      ),
+      inspectConnector: Effect.succeed(null),
+      readinessChanged: Stream.empty,
+      recoveryRequests: Stream.empty,
+      requestRecovery: Effect.fn("CloudManagedEndpointRuntime.requestRecovery")(() => Effect.void),
+      restartConnector: Effect.fn("CloudManagedEndpointRuntime.restartConnector")(() =>
+        Effect.succeed(false),
+      ),
+      tunnelConnected: Stream.empty,
+      tunnelWanted: Stream.make(false),
+      withLinkStateLock: linkStateSemaphore.withPermits(1),
+    });
+  }
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const relayClient = yield* RelayClient.RelayClient;
   const relayClientLedger = yield* RelayClientLedger.RelayClientLedger;

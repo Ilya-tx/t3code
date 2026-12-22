@@ -11,3 +11,12 @@ that can conflict when upstream changes it. The build puts our name in instead.
 Kept on purpose, because nobody sees them or because something else depends on them: package names,
 `T3CODE_*` variables, the `~/.t3` folder, database and protocol names, the `t3-code` tool server,
 and instructions sent to agents. The licence and the credits always name the upstream project.
+
+## No contact with the makers of T3 Code
+
+`MAKERS_SERVICES` in `packages/shared/src/makersServices.ts` guards every feature that talks to T3 Tools. It is on in the source, so upstream's tests stay as they are, and `brand.ts` turns it off in every build. Two checks hold it there:
+
+- `node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron` fails when a build contains one of their addresses.
+- `scripts/brand/network-check.sh` (Linux) runs the build with no network, on a machine that was linked to T3 Connect, and fails when it looks up one of their names.
+
+After an update, a new upstream feature that contacts them shows up in the first check. Guard it with the constant.

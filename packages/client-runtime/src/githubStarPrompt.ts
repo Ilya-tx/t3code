@@ -1,4 +1,5 @@
 import { type EnvironmentId, SourceControlProviderKind } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 
 // The GitHub star prompt's rules, shared by every client: when to ask, what counts as a
 // dismissal, and which servers still need one written.
@@ -13,7 +14,8 @@ export const GITHUB_STAR_PROMPT_IDLE_MS = 30_000;
 const PROMPTS_BEFORE_ASKING = 5;
 
 /** Whether the prompt may ask once `sent` prompts were counted. */
-export const asksAfterPrompts = (sent: number): boolean => sent > PROMPTS_BEFORE_ASKING;
+export const asksAfterPrompts = (sent: number): boolean =>
+  MAKERS_SERVICES && sent > PROMPTS_BEFORE_ASKING;
 
 export interface StarPromptServer {
   readonly environmentId: EnvironmentId;
@@ -33,6 +35,7 @@ export interface StarPromptDismissals {
 }
 
 export const isStarPromptDismissed = (dismissals: StarPromptDismissals): boolean =>
+  !MAKERS_SERVICES ||
   dismissals.session ||
   dismissals.localStorage ||
   dismissals.clientSettings ||

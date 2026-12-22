@@ -12,6 +12,7 @@ import {
   verifyRelayJwt,
   verifyRelayKeyManifest,
 } from "@t3tools/shared/relayJwt";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Signature from "effect/crypto/Signature";
@@ -165,6 +166,16 @@ const text = (bytes: Option.Option<Uint8Array>) =>
   Option.map(bytes, (value) => textDecoder.decode(value));
 
 const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    const disabledReplaceLink: CloudMintKeys["Service"]["replaceLink"] = (effect) => effect;
+    return CloudMintKeys.of({
+      verify: Effect.fn("CloudMintKeys.verify")(() =>
+        Effect.succeed({ _tag: "Rejected" as const }),
+      ),
+      replaceLink: disabledReplaceLink,
+      pinnableAlgorithms: Effect.succeed([]),
+    });
+  }
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const httpClient = yield* HttpClient.HttpClient;

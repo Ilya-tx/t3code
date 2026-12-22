@@ -3,6 +3,7 @@
 
 import { sendingTelemetryTier, type ServerSelfUpdateOutcome } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -111,6 +112,11 @@ export class HealthTelemetry extends Context.Service<
 >()("t3/telemetry/HealthTelemetry") {}
 
 const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    return HealthTelemetry.of({
+      updateSettled: Effect.fn("HealthTelemetry.updateSettled")(() => Effect.void),
+    });
+  }
   const analytics = yield* AnalyticsService.AnalyticsService;
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;

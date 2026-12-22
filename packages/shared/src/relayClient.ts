@@ -28,6 +28,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { isWindowsRenameLock } from "./atomicWrite.ts";
 import * as HostProcess from "./HostProcess.ts";
+import { MAKERS_SERVICES } from "./makersServices.ts";
 
 export const CLOUDFLARED_VERSION = "2026.12.2";
 // Minimum for --output support and the eMudhra fix, which 2026.10.2 macOS builds lack.
@@ -288,6 +289,20 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
   const installSemaphore = yield* Semaphore.make(1);
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
+  if (!MAKERS_SERVICES) {
+    const disabled = Effect.fail(
+      new RelayClientInstallError({
+        reason: "managed_by_policy",
+        message: "Relay client installation is disabled in this build.",
+      }),
+    );
+    return RelayClient.of({
+      resolve: Effect.succeed({ status: "missing", version: CLOUDFLARED_VERSION }),
+      install: disabled,
+      installWithProgress: Effect.fn("RelayClient.installWithProgress")(() => disabled),
+      pruneManagedVersions: Effect.void,
+    });
+  }
   const releaseAsset = options.releaseAsset ?? resolveReleaseAsset(platform, arch);
   const loadCloudflaredConfig = Effect.suspend(() => CloudflaredConfig).pipe(Effect.orDie);
   const managedRoot = path.join(options.baseDir, "tools", "cloudflared");

@@ -20,7 +20,7 @@ export function brandPlugins() {
           const path = modulePath(id);
           let code = source;
           for (const patch of FILE_PATCHES) {
-            if (!path.endsWith(patch.file)) continue;
+            if (!path.endsWith(patch.file) || (patch.buildOnly && process.env.VITEST)) continue;
             if (!code.includes(patch.from))
               throw new Error(`brand: ${patch.file} no longer contains ${patch.from}`);
             code = code.replace(patch.from, () => patch.to);

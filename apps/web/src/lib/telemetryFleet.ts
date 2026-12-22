@@ -4,6 +4,7 @@ import {
   type TelemetryTier,
 } from "@t3tools/contracts";
 import { CLIENT_LABS_SETTING_KEYS, isTelemetryTier } from "@t3tools/contracts/settings";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
@@ -129,6 +130,10 @@ export const telemetryFleet = createTelemetryFleet({
 
 /** Keeps this device and its computers in step, and this device under a lock on its own computer. */
 export function startTelemetry(): () => void {
+  if (!MAKERS_SERVICES) {
+    setClientTelemetryTier("off");
+    return () => {};
+  }
   const stops = [
     telemetryFleet.start(),
     appAtomRegistry.subscribe(primaryLockStateAtom, applyDeviceTier, { immediate: true }),

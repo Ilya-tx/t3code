@@ -1,4 +1,5 @@
 import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import {
   asksAfterPrompts,
   GITHUB_STAR_PROMPT_DISMISSED_KEY,
@@ -135,6 +136,7 @@ function dismiss(): void {
 
 /** Keeps a dismissal from any tab, client, or server in sync with the others while the app runs. */
 export function startGitHubStarPromptSync(): () => void {
+  if (!MAKERS_SERVICES) return () => {};
   const unsubscribes = [
     appAtomRegistry.subscribe(starPromptServersAtom, syncDismissal),
     subscribeClientSettings(syncDismissal),
@@ -275,6 +277,7 @@ async function starRepository(environmentId: EnvironmentId) {
  * or once the environment's GitHub account starred the repo.
  */
 export async function recordPromptSent(environmentId: EnvironmentId): Promise<void> {
+  if (!MAKERS_SERVICES) return;
   if (shownThisSession || promptCheckInFlight || isDismissedAnywhere()) return;
   try {
     const sent = (getLocalStorageItem(SENT_KEY, Schema.Number) ?? 0) + 1;
