@@ -88,6 +88,15 @@ def served():
         return None
 
 
+def links():
+    """How many linked machines answer, or None when this version cannot say."""
+    if not CFG.get("cli"):
+        return None
+    p = subprocess.run([os.path.expanduser(CFG["cli"]), "environment", "list", "--base-dir", str(HOME)],
+                       capture_output=True, text=True, timeout=60)
+    return None if p.returncode else len(re.findall(r"^\s+reachable\b", p.stdout, re.M))
+
+
 def held():
     tool = ["lsof", "-t", "--", DB] if MAC else ["fuser", DB]
     return bool(run(*tool, check=False))
@@ -298,6 +307,8 @@ def check():
     now, names = counts(), busy()
     say(f"now: {BOX.old()}, database step {step()}, " + ", ".join(f"{v} {k}" for k, v in now.items()))
     say(f"next: TX {NEW}, database step {CFG['step']}; {free / 1e9:.0f} GB free")
+    if (answering := links()) is not None:
+        say(f"linked machines that answer: {answering}")
     say("no chat is working" if not names else f"{len(names)} chats are working now")
     if BOX.inside():
         say("NOTE: this window belongs to T3; 'go' will refuse to run here")
@@ -325,6 +336,7 @@ def put_back(backup):
 def go():
     global LOG
     names = check()
+    linked = links()
     if BOX.inside():
         raise Stop("run this from a plain terminal window")
     if names:
@@ -354,6 +366,10 @@ def go():
         (DATA / "server-runtime.json").unlink(missing_ok=True)
         changed = True
         BOX.place(backup)
+        if CFG.get("board"):
+            # The old version knew this shared board file by heart; TX reads where it is.
+            (DATA / "board").mkdir(exist_ok=True)
+            (DATA / "board/location").write_text(os.path.expanduser(CFG["board"]) + "\n")
         if os.environ.get("TX_SWITCH_BREAK") == "place":
             raise Stop("rehearsed failure")
         BOX.start()
@@ -379,6 +395,11 @@ def go():
             say("nothing had been changed; the old app was started again")
         raise SystemExit(1)
     say(f"away for {time.time() - began - CFG.get('settle', 20):.0f} seconds")
+    # The other machine may be restarting too, so a missing link is a warning, not a reason to go back.
+    if linked is not None and (answering := links()) != linked:
+        say(f"WARNING: {answering} linked machines answer, {linked} did before")
+    elif linked is not None:
+        say(f"linked machines that answer: {linked}, as before")
     if CFG.get("test_backup", True):
         say("testing the backup (about two minutes; TX is already usable)")
         say(f"backup test: {query('pragma quick_check', backup / DB.name)[0][0]}")
