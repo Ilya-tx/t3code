@@ -300,7 +300,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.phase2ControlListReviewEdges]: "phase2-control",
   [WS_METHODS.phase2SearchSessions]: "phase2-search",
   [WS_METHODS.phase2FailoverGetStatus]: "phase2-failover",
-  [WS_METHODS.phase2FailoverSwitchHumanAccount]: "phase2-failover",
+  [WS_METHODS.phase2FailoverSetPin]: "phase2-failover",
   [WS_METHODS.phase2AutomationIngestEvent]: "phase2-automation",
   [WS_METHODS.phase2AutomationReadJobMemory]: "phase2-automation",
   [WS_METHODS.phase2AutomationWriteJobMemory]: "phase2-automation",

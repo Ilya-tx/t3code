@@ -1,25 +1,17 @@
 import { createPhase2AutomationCommands } from "@t3tools/client-runtime/phase2/automation";
-import { createPhase2ControlCommands } from "@t3tools/client-runtime/phase2/control";
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
-import type { EnvironmentId, RunId, ScheduledTask, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ScheduledTask, ThreadId } from "@t3tools/contracts";
 import { lazy, Suspense, type ReactNode } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { ScheduledTaskMemoryBadge } from "./automation/ScheduledTaskMemoryBadge";
 import type { AccountPoolInstance } from "./failover/AccountPoolSlot";
 
-// The palette loads at startup; these slots load with the settings and chat chunks they sit in.
+// The palette loads at startup; this slot loads with the settings chunk it sits in.
 const AccountPoolSlot = lazy(() =>
   import("./failover/AccountPoolSlot").then((module) => ({ default: module.AccountPoolSlot })),
 );
-const FailoverReconcileBannerSlot = lazy(() =>
-  import("./control/FailoverReconcileBannerSlot").then((module) => ({
-    default: module.FailoverReconcileBannerSlot,
-  })),
-);
-
 const phase2Commands = {
-  control: createPhase2ControlCommands(connectionAtomRuntime),
   failover: createPhase2FailoverCommands(connectionAtomRuntime),
   automation: createPhase2AutomationCommands(connectionAtomRuntime),
 };
@@ -27,27 +19,16 @@ const phase2Commands = {
 export interface Phase2ProviderSettingsSlotProps {
   readonly environmentId: EnvironmentId;
   readonly readOnly: boolean;
-  /** Enabled provider instances in this environment; only drivers with two or more form a pool. */
+  /** The thread's provider accounts; fewer than two show nothing. */
   readonly instances?: readonly AccountPoolInstance[];
-  /** An explicit thread in this environment; without one, live pools stay quiet. */
+  /** The thread whose accounts show; without one the slot stays empty. */
   readonly threadId?: ThreadId | undefined;
-}
-
-export interface Phase2UsageLimitBannerSlotProps {
-  readonly runId: RunId;
-  readonly errorCode: string | null;
 }
 
 interface Phase2SlotRenderers {
   readonly providerSettings?: (
     props: Phase2ProviderSettingsSlotProps & {
       readonly commands: typeof phase2Commands.failover;
-    },
-  ) => ReactNode;
-  readonly usageLimitBanner?: (
-    props: Phase2UsageLimitBannerSlotProps & {
-      readonly controlCommands: typeof phase2Commands.control;
-      readonly failoverCommands: typeof phase2Commands.failover;
     },
   ) => ReactNode;
 }
@@ -65,11 +46,6 @@ const phase2SlotRenderers: Phase2SlotRenderers = {
       />
     </Suspense>
   ),
-  usageLimitBanner: ({ runId, controlCommands }) => (
-    <Suspense fallback={null}>
-      <FailoverReconcileBannerSlot runId={runId} controlCommands={controlCommands} />
-    </Suspense>
-  ),
 };
 
 export function Phase2ProviderSettingsSlot(props: Phase2ProviderSettingsSlotProps): ReactNode {
@@ -77,18 +53,6 @@ export function Phase2ProviderSettingsSlot(props: Phase2ProviderSettingsSlotProp
     phase2SlotRenderers.providerSettings?.({
       ...props,
       commands: phase2Commands.failover,
-    }) ?? null
-  );
-}
-
-export function renderPhase2UsageLimitBannerSlot(
-  props: Phase2UsageLimitBannerSlotProps,
-): ReactNode {
-  return (
-    phase2SlotRenderers.usageLimitBanner?.({
-      ...props,
-      controlCommands: phase2Commands.control,
-      failoverCommands: phase2Commands.failover,
     }) ?? null
   );
 }

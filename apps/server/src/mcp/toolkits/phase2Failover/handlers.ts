@@ -26,20 +26,7 @@ const handlers = {
         }
 
         const failover = yield* FailoverService.AccountFailoverService;
-        return yield* failover
-          .getStatus({
-            threadId: resolvedThreadId,
-            providerDriver,
-          })
-          .pipe(
-            Effect.mapError(
-              (error) =>
-                new OrchestratorMcpFailure({
-                  code: "orchestration_error",
-                  message: error.message,
-                }),
-            ),
-          );
+        return yield* failover.getStatus({ threadId: resolvedThreadId, providerDriver });
       }),
   ),
 } satisfies McpToolAccess.Handlers<typeof Phase2FailoverToolkit.tools>;

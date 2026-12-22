@@ -1,7 +1,5 @@
 import {
-  AccountHandleId,
   CommandId,
-  isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -47,7 +45,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
-import * as FailoverFenceGuard from "../phase2/failover/fenceGuard.ts";
+import * as EventFence from "../phase2/failover/eventFence.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -96,138 +94,6 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       ? [event.threadId, event.payload.appThreadId]
       : [event.threadId],
   );
-
-const isTeardownStatus = (status: string): boolean =>
-  status === "cancelled" || status === "interrupted" || status === "failed";
-
-const isTeardownRequestStatus = (status: string): boolean =>
-  status === "cancelled" || status === "expired";
-
-const isActiveTurnItemStatus = (status: string): status is "pending" | "running" | "waiting" =>
-  status === "pending" || status === "running" || status === "waiting";
-
-const isProviderThreadRosterCleanup = (
-  expected: OrchestrationV2ProviderThread,
-  event: OrchestrationV2DomainEvent,
-): boolean => {
-  if (event.type !== "provider-thread.updated") return false;
-  const beforeTasks = expected.pendingBackgroundTasks ?? [];
-  const afterTasks = event.payload.pendingBackgroundTasks ?? [];
-  if (afterTasks.length >= beforeTasks.length) return false;
-  const beforeIds = new Set(beforeTasks.map((task) => task.taskId));
-  return (
-    afterTasks.every((task) => beforeIds.has(task.taskId)) &&
-    event.payload.id === expected.id &&
-    event.payload.driver === expected.driver &&
-    event.payload.providerInstanceId === expected.providerInstanceId &&
-    event.payload.providerSessionId === expected.providerSessionId &&
-    event.payload.appThreadId === expected.appThreadId &&
-    event.payload.ownerNodeId === expected.ownerNodeId &&
-    event.payload.status === expected.status
-  );
-};
-
-// Runtime turn writes are fenced when a thread's account epoch is revoked/rotated; narrow teardown cleanup passes through.
-const isRuntimeTurnEvent = (event: OrchestrationV2DomainEvent): boolean => {
-  switch (event.type) {
-    case "message.updated":
-    case "plan.updated":
-    case "run.output-submitted":
-    case "run-attempt.created":
-    case "provider-session.attached":
-    case "subagent.updated":
-    case "provider-turn.updated":
-    case "run.updated":
-    case "run-attempt.updated":
-      return true;
-    case "turn-item.updated":
-      return !(
-        (event.payload.type === "approval_request" ||
-          event.payload.type === "user_input_request") &&
-        (event.payload.status === "cancelled" || event.payload.status === "failed")
-      );
-    case "node.updated":
-      return !isTeardownStatus(event.payload.status);
-    case "runtime-request.updated":
-      return !isTeardownRequestStatus(event.payload.status);
-    case "provider-thread.updated": {
-      const isTeardownThreadStatus =
-        event.payload.status === "closed" ||
-        event.payload.status === "archived" ||
-        event.payload.status === "not_loaded" ||
-        event.payload.status === "error";
-      if (isTeardownThreadStatus) return false;
-      return !(event.payload.providerSessionId === null && event.payload.status === "idle");
-    }
-    case "provider-session.updated":
-      return event.payload.status !== "stopped" && event.payload.status !== "error";
-    default:
-      return false;
-  }
-};
-
-const isTerminalRunSettlementEvent = (
-  threadId: ThreadId,
-  runId: RunId,
-  runProviderInstanceId: string | null,
-  event: OrchestrationV2DomainEvent,
-): boolean => {
-  if (
-    event.threadId === threadId &&
-    event.providerInstanceId !== undefined &&
-    runProviderInstanceId !== null &&
-    event.providerInstanceId !== runProviderInstanceId
-  ) {
-    return false;
-  }
-  switch (event.type) {
-    case "run.updated":
-      return event.payload.id === runId && isTeardownStatus(event.payload.status);
-    case "run-attempt.updated":
-      return event.payload.runId === runId && isTeardownStatus(event.payload.status);
-    case "node.updated":
-    case "provider-turn.updated":
-    case "subagent.updated":
-      return isTeardownStatus(event.payload.status);
-    case "turn-item.updated":
-      if (!isTeardownStatus(event.payload.status)) return false;
-      if (event.threadId !== threadId) return true;
-      return (
-        event.payload.type === "error" ||
-        event.payload.type === "run_interrupt_result" ||
-        event.payload.type === "command_execution" ||
-        event.payload.type === "dynamic_tool" ||
-        event.payload.type === "subagent" ||
-        event.payload.type === "approval_request" ||
-        event.payload.type === "user_input_request"
-      );
-    case "provider-thread.updated":
-      return event.payload.status !== "active";
-    case "runtime-request.updated":
-      return isTeardownRequestStatus(event.payload.status);
-    default:
-      return !isRuntimeTurnEvent(event);
-  }
-};
-
-const isTerminalRunSettlementBatch = (
-  threadId: ThreadId,
-  runId: RunId,
-  runProviderInstanceId: string | null,
-  events: ReadonlyArray<OrchestrationV2DomainEvent>,
-): boolean => {
-  const settlesThisRun = events.some(
-    (event) =>
-      event.type === "run.updated" &&
-      event.threadId === threadId &&
-      event.payload.id === runId &&
-      isTeardownStatus(event.payload.status),
-  );
-  if (!settlesThisRun) return false;
-  return events.every((event) =>
-    isTerminalRunSettlementEvent(threadId, runId, runProviderInstanceId, event),
-  );
-};
 
 type EffectCancellation = Omit<
   Parameters<EffectOutbox.EffectOutboxV2Shape["cancelUnsettled"]>[0],
@@ -473,195 +339,7 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
-    const layerFenceGuard = yield* Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard);
-    const resolveFenceGuard = Effect.map(
-      Effect.serviceOption(FailoverFenceGuard.AdapterFenceGuard),
-      (current) => Option.orElse(current, () => layerFenceGuard),
-    );
-    // Runs on every sink write; the enclosing write span already covers it.
-    const verifyRuntimeEventsFence = Effect.fnUntraced(function* <E = never>(
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
-      isFenceExempt?: (event: OrchestrationV2DomainEvent) => Effect.Effect<boolean, E>,
-    ) {
-      const guard = yield* resolveFenceGuard;
-      if (Option.isNone(guard)) return false;
-      const checks = new Map<
-        string,
-        {
-          readonly threadId: ThreadId;
-          readonly handleId: AccountHandleId | undefined;
-          readonly runId: RunId | undefined;
-        }
-      >();
-      for (const event of events) {
-        if (!isRuntimeTurnEvent(event)) continue;
-        if (isFenceExempt !== undefined && (yield* isFenceExempt(event))) continue;
-        const handleId =
-          event.providerInstanceId === undefined
-            ? undefined
-            : AccountHandleId.make(event.providerInstanceId);
-        const key = `${event.threadId}\u0000${handleId ?? ""}`;
-        if (!checks.has(key)) {
-          checks.set(key, {
-            threadId: event.threadId,
-            handleId,
-            runId: event.runId,
-          });
-        }
-      }
-      let hasManagedEpoch = false;
-      for (const check of checks.values()) {
-        const epoch = yield* guard.value.verifyLiveBoundary({
-          threadId: check.threadId,
-          boundary: "event_sink",
-          runtimeBoundary: "event_sink",
-          ...(check.handleId === undefined ? {} : { handleId: check.handleId }),
-          ...(check.runId === undefined ? {} : { runId: check.runId }),
-        });
-        if (epoch !== undefined) {
-          hasManagedEpoch = true;
-        }
-      }
-      return hasManagedEpoch;
-    });
-
-    const isTurnItemPayloadTeardownOnly = (
-      expected: OrchestrationV2TurnItem,
-      expectedJson: string,
-      event: OrchestrationV2DomainEvent,
-    ): Effect.Effect<boolean, Schema.SchemaError> => {
-      if (
-        !isOrchestrationV2WorkActive(expected.status) ||
-        (expected.type !== "command_execution" &&
-          expected.type !== "dynamic_tool" &&
-          expected.type !== "subagent") ||
-        event.type !== "turn-item.updated" ||
-        event.threadId !== expected.threadId ||
-        event.payload.id !== expected.id ||
-        event.payload.type !== expected.type ||
-        !isTeardownStatus(event.payload.status)
-      ) {
-        return Effect.succeed(false);
-      }
-      const restored: OrchestrationV2TurnItem = {
-        ...event.payload,
-        status: expected.status,
-        completedAt: expected.completedAt,
-        updatedAt: expected.updatedAt,
-      };
-      return ProjectionStore.encodeTurnItemPayload(restored).pipe(
-        Effect.map((encoded) => encoded === expectedJson),
-      );
-    };
-
-    // Runs inside an active EventSink CAS transaction span.
-    const isStoredActiveTurnItemTeardownOnly = Effect.fnUntraced(function* (
-      event: Extract<OrchestrationV2DomainEvent, { readonly type: "turn-item.updated" }>,
-    ) {
-      if (!isTeardownStatus(event.payload.status)) return false;
-      const rows = yield* sql<{
-        readonly payload_json: string;
-        readonly status: string | null;
-        readonly completed_at: string | null;
-        readonly updated_at: string | null;
-      }>`
-          SELECT
-            payload_json,
-            json_extract(payload_json, '$.status') AS status,
-            json_extract(payload_json, '$.completedAt') AS completed_at,
-            json_extract(payload_json, '$.updatedAt') AS updated_at
-          FROM orchestration_v2_projection_turn_items
-          WHERE turn_item_id = ${event.payload.id}
-            AND thread_id = ${event.threadId}
-          LIMIT 1
-        `;
-      const row = rows[0];
-      if (
-        row === undefined ||
-        row.status === null ||
-        row.updated_at === null ||
-        !isActiveTurnItemStatus(row.status)
-      ) {
-        return false;
-      }
-      const restored: OrchestrationV2TurnItem = {
-        ...event.payload,
-        status: row.status,
-        completedAt: row.completed_at === null ? null : DateTime.makeUnsafe(row.completed_at),
-        updatedAt: DateTime.makeUnsafe(row.updated_at),
-      };
-      const encoded = yield* ProjectionStore.encodeTurnItemPayload(restored);
-      return encoded === row.payload_json;
-    });
-
-    const isSubagentTeardownCleanup = (
-      expected: OrchestrationV2Subagent,
-      expectedJson: string,
-      event: OrchestrationV2DomainEvent,
-    ): Effect.Effect<boolean, Schema.SchemaError | SqlError.SqlError> => {
-      if (expected.parked === true && expected.status === "idle") {
-        if (
-          event.type !== "subagent.updated" ||
-          event.threadId !== expected.threadId ||
-          event.payload.id !== expected.id ||
-          event.payload.status !== "idle" ||
-          event.payload.parked !== undefined
-        ) {
-          return Effect.succeed(false);
-        }
-        const restored: OrchestrationV2Subagent = {
-          ...event.payload,
-          parked: true,
-          updatedAt: expected.updatedAt,
-        };
-        return ProjectionStore.encodeSubagentPayload(restored).pipe(
-          Effect.map((encoded) => encoded === expectedJson),
-        );
-      }
-      if (!isOrchestrationV2WorkActive(expected.status)) {
-        return Effect.succeed(false);
-      }
-      if (event.type === "subagent.updated") {
-        if (
-          event.threadId !== expected.threadId ||
-          event.payload.id !== expected.id ||
-          !isTeardownStatus(event.payload.status)
-        ) {
-          return Effect.succeed(false);
-        }
-        const restored: OrchestrationV2Subagent = {
-          ...event.payload,
-          status: expected.status,
-          completedAt: expected.completedAt,
-          updatedAt: expected.updatedAt,
-        };
-        return ProjectionStore.encodeSubagentPayload(restored).pipe(
-          Effect.map((encoded) => encoded === expectedJson),
-        );
-      }
-      if (event.type === "provider-turn.updated") {
-        return Effect.succeed(
-          expected.childThreadId !== null &&
-            event.threadId === expected.childThreadId &&
-            isTeardownStatus(event.payload.status),
-        );
-      }
-      if (event.type === "turn-item.updated") {
-        const ownsSubagentItem =
-          event.threadId === expected.threadId &&
-          event.payload.type === "subagent" &&
-          event.payload.subagentId === expected.id;
-        const ownsChildRunlessItem =
-          expected.childThreadId !== null &&
-          event.threadId === expected.childThreadId &&
-          event.payload.runId === null;
-        if (!ownsSubagentItem && !ownsChildRunlessItem) {
-          return Effect.succeed(false);
-        }
-        return isStoredActiveTurnItemTeardownOnly(event);
-      }
-      return Effect.succeed(false);
-    };
+    const fence = yield* EventFence.make;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveReactorEvents: Record<
       ReactorEventStream,
@@ -1088,14 +766,13 @@ const layerBase: Layer.Layer<
         "orchestration_v2.thread_id": input.events[0]?.threadId ?? null,
       });
 
-      const hasManagedEpoch = yield* verifyRuntimeEventsFence(input.events);
-
+      const isBoundToAccount = yield* fence.verify(input.events);
       const batch = yield* CurrentProviderBatch;
       if (batch !== undefined) batch.eventCount += input.events.length;
       const event = input.events[0];
       const prepareInsert = eventStore.prepareProgressInsert;
       if (
-        !hasManagedEpoch &&
+        !isBoundToAccount &&
         batch === undefined &&
         event !== undefined &&
         input.events.length === 1 &&
@@ -1192,7 +869,7 @@ const layerBase: Layer.Layer<
             input.moveTurnItemToEnd,
             input.keepStoredContextUsage,
           );
-          yield* verifyRuntimeEventsFence(normalized);
+          yield* fence.verify(normalized);
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -1235,12 +912,10 @@ const layerBase: Layer.Layer<
             const rows = yield* sql<{
               readonly status: string;
               readonly active_attempt_id: string | null;
-              readonly provider_instance_id: string | null;
             }>`
             SELECT
               status,
-              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id,
-              json_extract(payload_json, '$.providerInstanceId') AS provider_instance_id
+              json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
             FROM orchestration_v2_projection_runs
             WHERE run_id = ${input.runId}
               AND thread_id = ${input.threadId}
@@ -1283,17 +958,7 @@ const layerBase: Layer.Layer<
               undefined,
               input.keepStoredContextUsage,
             );
-            const isTerminalSettlement =
-              input.expectedStatus === "running" &&
-              isTerminalRunSettlementBatch(
-                input.threadId,
-                input.runId,
-                current.provider_instance_id,
-                normalized,
-              );
-            if (!isTerminalSettlement) {
-              yield* verifyRuntimeEventsFence(normalized);
-            }
+            yield* fence.verifyRunWrite(input, normalized);
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
@@ -1370,7 +1035,7 @@ const layerBase: Layer.Layer<
               ? yield* guardRequestCancellations(input.events)
               : input.events,
           );
-          yield* verifyRuntimeEventsFence(normalized);
+          yield* fence.verify(normalized);
           const storedEvents = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
@@ -1386,11 +1051,11 @@ const layerBase: Layer.Layer<
     });
 
     // Appends the events only if the stored payload still matches, in one transaction.
-    const writeIfStoredPayloadMatches = <E, E2 = never>(
+    const writeIfStoredPayloadMatches = <E, E2>(
       readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
-      isFenceExempt?: (event: OrchestrationV2DomainEvent) => Effect.Effect<boolean, E2>,
+      isFenceExempt: (event: OrchestrationV2DomainEvent) => Effect.Effect<boolean, E2>,
     ) =>
       commitThenPublish(
         projectedThreadIds(events),
@@ -1404,7 +1069,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          yield* verifyRuntimeEventsFence(normalized, isFenceExempt);
+          yield* fence.verify(normalized, isFenceExempt);
           const storedEvents = yield* eventStore.append({ events: normalized });
           const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
@@ -1432,7 +1097,7 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
-        (event) => Effect.succeed(isProviderThreadRosterCleanup(input.expected, event)),
+        fence.allowsRosterCleanup(input.expected),
       );
     });
 
@@ -1453,7 +1118,7 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
-        (event) => isTurnItemPayloadTeardownOnly(input.expected, expectedJson, event),
+        fence.allowsTurnItemTeardown(input.expected, expectedJson),
       );
     });
 
@@ -1474,7 +1139,7 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
-        (event) => isSubagentTeardownCleanup(input.expected, expectedJson, event),
+        fence.allowsSubagentTeardown(input.expected, expectedJson),
       );
     });
 

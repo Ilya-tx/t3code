@@ -51,6 +51,7 @@ import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFindIn, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
+import { useAccountLimitBanner } from "../phase2/failover/useAccountLimitBanner";
 import {
   isThreadEnvironmentLocked,
   resolveDraftHeroState,
@@ -116,8 +117,6 @@ import {
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
-  AccountEpoch,
-  type OrchestrationV2Run,
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
@@ -609,22 +608,6 @@ function createPromptHistoryReader(input: {
   };
 }
 
-/** The server's resume message names the limited run and the epoch it rotated to. */
-function failoverResumeOf(
-  threadId: ThreadId,
-  latestRunId: string | undefined,
-  runs: ReadonlyArray<OrchestrationV2Run>,
-) {
-  const latest = runs.find((run) => run.id === latestRunId);
-  const prefix = `failover-resume:${threadId}:`;
-  if (latest === undefined || latest.completedAt !== null) return null;
-  if (!latest.userMessageId.startsWith(prefix)) return null;
-  const match = /^(.+):(\d+)$/.exec(latest.userMessageId.slice(prefix.length));
-  const limitedRun = match ? runs.find((run) => run.id === match[1]) : undefined;
-  const epoch = Number(match?.[2]);
-  if (limitedRun === undefined || !Number.isSafeInteger(epoch)) return null;
-  return { limitedRun, epoch: AccountEpoch.make(epoch) };
-}
 const selectShellWorktreePath = (shell: EnvironmentThreadShell | null) =>
   shell?.worktreePath ?? null;
 
@@ -3154,36 +3137,16 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
-  const loadedRuns =
-    activeThreadShell !== null && serverProjection?.thread.id === activeThreadShell.id
-      ? serverProjection.runs
-      : [];
-  const failoverResume =
-    limitRecoveryRun === null && activeThreadShell !== null
-      ? failoverResumeOf(activeThreadShell.id, activeThreadShell.latestRun?.runId, loadedRuns)
-      : null;
-  const recoveryRunId = limitRecoveryRun?.runId ?? failoverResume?.limitedRun.id ?? null;
-  // The limited run's own provider, never the composer's draft pick.
-  const recoveryInstanceId = loadedRuns.find((run) => run.id === recoveryRunId)?.providerInstanceId;
-  const recoveryProviderInstances =
-    providerEnvironmentId === environmentId ? providerInstanceEntries : [];
-  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
-    recoveryRunId !== null && activeThreadShell !== null
+  const usageLimitBanner = useUsageLimitRecoveryBannerItem(
+    limitRecoveryRun !== null && activeThreadShell !== null
       ? {
-          runId: recoveryRunId,
-          environmentId,
-          threadId: activeThreadShell.id,
-          providerDriver:
-            recoveryProviderInstances.find((entry) => entry.instanceId === recoveryInstanceId)
-              ?.driverKind ?? null,
-          providerInstances: recoveryProviderInstances,
-          ...(failoverResume ? { resumeEpoch: failoverResume.epoch } : {}),
+          runId: limitRecoveryRun.runId,
           errorCode: serverRuntime?.lastErrorCode ?? null,
           resetAt: limitRecoveryResetAt,
           isRetry: limitRecoveryResetAt !== (activeThreadShell.runtime?.usageLimitResetAt ?? null),
           stoppedAt:
-            limitRecoveryRun?.completedAt ??
-            limitRecoveryRun?.requestedAt ??
+            limitRecoveryRun.completedAt ??
+            limitRecoveryRun.requestedAt ??
             activeThreadShell.updatedAt,
           settled: activeThreadShell.settledOverride === "settled",
           requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
@@ -3200,6 +3163,19 @@ export default function ChatView(props: ChatViewProps) {
         }
       : null,
     messages,
+  );
+  const limitRecoveryBanner = useAccountLimitBanner(
+    usageLimitBanner,
+    activeThreadShell === null || providerEnvironmentId !== environmentId
+      ? null
+      : {
+          environmentId,
+          threadId: activeThreadShell.id,
+          limitedRunId: limitRecoveryRun?.runId ?? null,
+          latestRunId: activeThreadShell.latestRun?.runId ?? null,
+          runs: serverProjection?.thread.id === activeThreadShell.id ? serverProjection.runs : [],
+          providerInstances: providerInstanceEntries,
+        },
   );
   const threadHandoffBannerItem = useThreadHandoffBannerItem(activeThreadShell);
   const composerBannerItems = (() => {

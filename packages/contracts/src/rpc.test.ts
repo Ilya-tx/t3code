@@ -103,22 +103,20 @@ describe("WebSocket RPC contracts", () => {
     expect(Exit.isFailure(decodePayload({}))).toBe(true);
 
     const decodeSuccess = Schema.decodeUnknownExit(rpc.successSchema);
-    for (const state of ["UNKNOWN", "RECONCILE", "NEEDS_HUMAN_RECONCILE"] as const) {
-      expect(
-        Exit.isSuccess(
-          decodeSuccess({
-            edges: [
-              {
-                edgeId: "edge:parent:child",
-                childThreadId: "thread-child-1",
-                expectedLeaseGeneration: 2,
-                state,
-              },
-            ],
-          }),
-        ),
-      ).toBe(true);
-    }
+    expect(
+      Exit.isSuccess(
+        decodeSuccess({
+          edges: [
+            {
+              edgeId: "edge:parent:child",
+              childThreadId: "thread-child-1",
+              expectedLeaseGeneration: 2,
+              state: "NEEDS_HUMAN_RECONCILE",
+            },
+          ],
+        }),
+      ),
+    ).toBe(true);
     for (const state of ["ACTIVE", "ADOPTED", "RETRY_FENCED", "COMPLETED", "CANCELLED"] as const) {
       expect(
         Exit.isFailure(
@@ -143,7 +141,7 @@ describe("WebSocket RPC contracts", () => {
               edgeId: "edge:parent:child",
               childThreadId: "thread-child-1",
               expectedLeaseGeneration: -1,
-              state: "UNKNOWN",
+              state: "NEEDS_HUMAN_RECONCILE",
             },
           ],
         }),
@@ -151,16 +149,17 @@ describe("WebSocket RPC contracts", () => {
     ).toBe(true);
   });
 
-  it("requires both provider management and orchestration operate for human account failover switches", () => {
-    expect(clientRpcRequiredScopes(WS_METHODS.phase2FailoverSwitchHumanAccount, undefined)).toEqual(
-      [AuthProvidersManageScope, AuthOrchestrationOperateScope],
-    );
+  it("requires both provider management and orchestration operate for pinning a thread to an account", () => {
+    expect(clientRpcRequiredScopes(WS_METHODS.phase2FailoverSetPin, undefined)).toEqual([
+      AuthProvidersManageScope,
+      AuthOrchestrationOperateScope,
+    ]);
     expect(
-      clientRpcRequiredScopes(WS_METHODS.phase2FailoverSwitchHumanAccount, {
+      clientRpcRequiredScopes(WS_METHODS.phase2FailoverSetPin, {
         threadId: "thread-1",
         providerDriver: "claudeAgent",
-        targetHandleId: "acct-1",
-        activeRunId: null,
+        pinned: true,
+        expectedHandleId: "acct-1",
       }),
     ).toEqual([AuthProvidersManageScope, AuthOrchestrationOperateScope]);
 

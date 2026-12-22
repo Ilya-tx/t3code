@@ -122,7 +122,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.phase2ControlReconcileEdge]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2ControlListReviewEdges]: AuthOrchestrationReadScope,
   [WS_METHODS.phase2FailoverGetStatus]: AuthOrchestrationReadScope,
-  [WS_METHODS.phase2FailoverSwitchHumanAccount]: AuthProvidersManageScope,
+  [WS_METHODS.phase2FailoverSetPin]: AuthProvidersManageScope,
   [WS_METHODS.phase2AutomationIngestEvent]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationReadJobMemory]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationWriteJobMemory]: AuthOrchestrationOperateScope,
@@ -163,8 +163,8 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  // Switching a thread's human account changes both provider selection and thread operation.
-  if (method === WS_METHODS.phase2FailoverSwitchHumanAccount) {
+  // Pinning a thread's account changes both provider selection and thread operation.
+  if (method === WS_METHODS.phase2FailoverSetPin) {
     return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)

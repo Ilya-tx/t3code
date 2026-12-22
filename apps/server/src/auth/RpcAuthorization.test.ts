@@ -1,6 +1,7 @@
 import {
   AccountEpoch,
   AccountHandleId,
+  type FailoverStatusInput,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -1008,13 +1009,10 @@ it.effect("requires provider management to send /logout through chat", () =>
 );
 
 it.effect(
-  "requires both provider management and orchestration operate for human account failover switches",
+  "requires both provider management and orchestration operate to pin a thread to its account",
   () =>
     Effect.gen(function* () {
-      const tested = [
-        WS_METHODS.phase2FailoverGetStatus,
-        WS_METHODS.phase2FailoverSwitchHumanAccount,
-      ] as const;
+      const tested = [WS_METHODS.phase2FailoverGetStatus, WS_METHODS.phase2FailoverSetPin] as const;
       const group = WsRpcGroup.omit(
         ...[...WsRpcGroup.requests.keys()].filter(
           (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
@@ -1022,35 +1020,30 @@ it.effect(
         ),
       );
       const handled: Array<string> = [];
+      const status = ({ threadId, providerDriver }: FailoverStatusInput) => ({
+        threadId,
+        providerDriver,
+        activeHandleId: null,
+        accountEpoch: AccountEpoch.make(0),
+        pinned: false,
+        rotatedFromRunId: null,
+        state: "BOUND" as const,
+        nextResetAt: null,
+        cooldowns: [],
+        updatedAt: "2026-06-01T12:00:00.000Z",
+      });
       const handlers = Layer.mergeAll(
-        group.toLayerHandler(WS_METHODS.phase2FailoverGetStatus, ({ threadId, providerDriver }) =>
+        group.toLayerHandler(WS_METHODS.phase2FailoverGetStatus, (input) =>
           Effect.sync(() => {
             handled.push("status");
-            return {
-              threadId,
-              providerDriver,
-              activeHandleId: null,
-              accountEpoch: AccountEpoch.make(0),
-              humanFloorEpoch: AccountEpoch.make(0),
-              activeRunId: null,
-              state: "BOUND" as const,
-              cooldowns: [],
-              updatedAt: "2026-06-01T12:00:00.000Z",
-            };
+            return status(input);
           }),
         ),
-        group.toLayerHandler(
-          WS_METHODS.phase2FailoverSwitchHumanAccount,
-          ({ threadId, targetHandleId }) =>
-            Effect.sync(() => {
-              handled.push("switch");
-              return {
-                threadId,
-                activeHandleId: targetHandleId,
-                accountEpoch: AccountEpoch.make(1),
-                humanFloorEpoch: AccountEpoch.make(1),
-              };
-            }),
+        group.toLayerHandler(WS_METHODS.phase2FailoverSetPin, (input) =>
+          Effect.sync(() => {
+            handled.push("pin");
+            return status(input);
+          }),
         ),
       );
       const clientWith = (...scopes: Parameters<typeof RpcAuthorization.layer>[0]) =>
@@ -1060,15 +1053,13 @@ it.effect(
       const input = {
         threadId: ThreadId.make("thread-failover-auth"),
         providerDriver: ProviderDriverKind.make("claudeAgent"),
-        targetHandleId: AccountHandleId.make("acct-1"),
-        activeRunId: null,
+        pinned: true,
+        expectedHandleId: AccountHandleId.make("acct-1"),
       };
 
       const providerManagerOnly = yield* clientWith(AuthProvidersManageScope);
       expect(
-        yield* providerManagerOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(
-          Effect.flip,
-        ),
+        yield* providerManagerOnly[WS_METHODS.phase2FailoverSetPin](input).pipe(Effect.flip),
       ).toMatchObject({
         _tag: "EnvironmentAuthorizationError",
         requiredPermission: AuthOrchestrationOperateScope,
@@ -1076,7 +1067,7 @@ it.effect(
 
       const operatorOnly = yield* clientWith(AuthOrchestrationOperateScope);
       expect(
-        yield* operatorOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(Effect.flip),
+        yield* operatorOnly[WS_METHODS.phase2FailoverSetPin](input).pipe(Effect.flip),
       ).toMatchObject({
         _tag: "EnvironmentAuthorizationError",
         requiredPermission: AuthProvidersManageScope,
@@ -1084,7 +1075,7 @@ it.effect(
 
       const readerOnly = yield* clientWith(AuthOrchestrationReadScope);
       expect(
-        yield* readerOnly[WS_METHODS.phase2FailoverSwitchHumanAccount](input).pipe(Effect.flip),
+        yield* readerOnly[WS_METHODS.phase2FailoverSetPin](input).pipe(Effect.flip),
       ).toMatchObject({
         _tag: "EnvironmentAuthorizationError",
         requiredPermission: AuthProvidersManageScope,
@@ -1099,8 +1090,8 @@ it.effect(
       expect(handled).toEqual(["status"]);
 
       const authorized = yield* clientWith(AuthProvidersManageScope, AuthOrchestrationOperateScope);
-      yield* authorized[WS_METHODS.phase2FailoverSwitchHumanAccount](input);
-      expect(handled).toEqual(["status", "switch"]);
+      yield* authorized[WS_METHODS.phase2FailoverSetPin](input);
+      expect(handled).toEqual(["status", "pin"]);
     }).pipe(Effect.scoped),
 );
 

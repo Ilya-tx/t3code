@@ -2221,7 +2221,7 @@ export function ThreadsSettingsPanel() {
         <SettingsRow
           serverScoped
           {...setting("auto-resume-limited-threads")}
-          description={gt`Automatically resume threads when their usage limits reset. You can cancel auto-resume in each thread.`}
+          description={gt`Automatically resume threads when their usage limits reset, or sooner on another ready account of the same provider. You can cancel auto-resume in each thread.`}
           settingKeys={["autoResumeLimitedThreads"]}
           control={
             <ScopedSwitch

@@ -1,14 +1,11 @@
-import { threadFollowsConnection } from "@t3tools/client-runtime/state/models";
 import { createFileRoute } from "@tanstack/react-router";
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 
-import {
-  type AccountPoolThread,
-  ProviderSettingsPanel,
-} from "../components/settings/ProviderSettingsPanel";
+import { ProviderSettingsPanel } from "../components/settings/ProviderSettingsPanel";
+import type { AccountPoolThread } from "../phase2/failover/accountPoolInstances";
 import {
   SettingsLoadingNotice,
   SettingsPageContainer,
@@ -67,10 +64,6 @@ function SettingsProvidersRoute() {
           environmentId: shell.environmentId,
           threadId: shell.id,
           projectId: shell.projectId,
-          idle:
-            !threadFollowsConnection(shell) &&
-            (shell.runtime?.activeRunId ?? null) === null &&
-            (shell.limitRecovery ?? null) === null,
           activeInstanceId: shell.runtime?.providerInstanceId ?? shell.modelSelection.instanceId,
         }
       : undefined;

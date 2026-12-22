@@ -9,11 +9,10 @@ import {
 } from "./phase2/control.ts";
 import { SessionSearchError, SessionSearchInput, SessionSearchResult } from "./phase2/search.ts";
 import {
-  AccountFailoverError,
+  AccountPinRefusedError,
   FailoverStatus,
   FailoverStatusInput,
-  SwitchHumanAccountInput,
-  SwitchHumanAccountResult,
+  SetAccountPinInput,
 } from "./phase2/failover.ts";
 import {
   AutomationTriggerError,
@@ -855,7 +854,7 @@ export const WS_METHODS = {
   phase2ControlListReviewEdges: "phase2.control.listReviewEdges",
   phase2SearchSessions: "phase2.search.sessions",
   phase2FailoverGetStatus: "phase2.failover.getStatus",
-  phase2FailoverSwitchHumanAccount: "phase2.failover.switchHumanAccount",
+  phase2FailoverSetPin: "phase2.failover.setPin",
   phase2AutomationIngestEvent: "phase2.automation.ingestEvent",
   phase2AutomationReadJobMemory: "phase2.automation.readJobMemory",
   phase2AutomationWriteJobMemory: "phase2.automation.writeJobMemory",
@@ -2855,17 +2854,14 @@ const WsPhase2SearchSessionsRpc = Rpc.make(WS_METHODS.phase2SearchSessions, {
 const WsPhase2FailoverGetStatusRpc = Rpc.make(WS_METHODS.phase2FailoverGetStatus, {
   payload: FailoverStatusInput,
   success: FailoverStatus,
-  error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
+  error: EnvironmentAuthorizationError,
 });
 
-const WsPhase2FailoverSwitchHumanAccountRpc = Rpc.make(
-  WS_METHODS.phase2FailoverSwitchHumanAccount,
-  {
-    payload: SwitchHumanAccountInput,
-    success: SwitchHumanAccountResult,
-    error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
-  },
-);
+const WsPhase2FailoverSetPinRpc = Rpc.make(WS_METHODS.phase2FailoverSetPin, {
+  payload: SetAccountPinInput,
+  success: FailoverStatus,
+  error: Schema.Union([AccountPinRefusedError, EnvironmentAuthorizationError]),
+});
 
 const WsPhase2AutomationIngestEventRpc = Rpc.make(WS_METHODS.phase2AutomationIngestEvent, {
   payload: IngestAutomationEventInput,
@@ -3185,7 +3181,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPhase2ControlListReviewEdgesRpc,
   WsPhase2SearchSessionsRpc,
   WsPhase2FailoverGetStatusRpc,
-  WsPhase2FailoverSwitchHumanAccountRpc,
+  WsPhase2FailoverSetPinRpc,
   WsPhase2AutomationIngestEventRpc,
   WsPhase2AutomationReadJobMemoryRpc,
   WsPhase2AutomationWriteJobMemoryRpc,

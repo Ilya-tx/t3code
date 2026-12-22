@@ -29,7 +29,6 @@ import {
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
 import {
-  AccountHandleId,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
@@ -276,7 +275,7 @@ import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
-import * as FailoverService from "../phase2/failover/service.ts";
+import * as AccountSwitchCommit from "../phase2/failover/commitHook.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -544,23 +543,6 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: DispatchCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
-  /** Serialize a thread-scoped mutation with ordinary Orchestrator commands on that thread. */
-  readonly withThreadLock?: <A, E, R>(
-    threadId: ThreadId,
-    run: (locked: {
-      readonly setModelSelection: (input: {
-        readonly commandName: string;
-        readonly modelSelection: ModelSelection;
-      }) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
-      readonly getProviderInstanceInfo: (instanceId: ProviderInstanceId) => Effect.Effect<
-        | {
-            readonly driver: ProviderDriverKind;
-            readonly enabled: boolean;
-          }
-        | undefined
-      >;
-    }) => Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, E, R>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -2198,57 +2180,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   };
   const providerAdapters = yield* ProviderAdapterRegistryV2;
-  const layerFailover = yield* Effect.serviceOption(FailoverService.AccountFailoverService);
-  const resolveFailoverService = Effect.map(
-    Effect.serviceOption(FailoverService.AccountFailoverService),
-    (current) => Option.orElse(current, () => layerFailover),
-  );
-  const resolveProviderDriver = (instanceId: ProviderInstanceId) =>
-    (providerAdapters.getMetadata !== undefined
-      ? providerAdapters.getMetadata(instanceId).pipe(Effect.map((meta) => meta.driver))
-      : providerAdapters.get(instanceId).pipe(Effect.map((adapter) => adapter.driver))
-    ).pipe(Effect.orElseSucceed(() => undefined));
-  const commitWithProviderSwitches = <A, E, R>(
-    events: ReadonlyArray<OrchestrationV2DomainEvent>,
-    commit: Effect.Effect<A, E, R>,
-    wasCommitted?: (result: A) => boolean,
-  ): Effect.Effect<A, E, R> => {
-    if (!events.some((event) => event.type === "thread.provider-switched")) return commit;
-    // Once an old account is revoked, cancellation must not split the new binding
-    // from the provider change or roll it back after the event has committed.
-    return Effect.uninterruptible(
-      Effect.gen(function* () {
-        const failover = yield* resolveFailoverService;
-        if (Option.isNone(failover)) return yield* commit;
-
-        const switches = new Map<ThreadId, ProviderInstanceId>();
-        for (const event of events) {
-          if (event.type === "thread.provider-switched") {
-            switches.set(event.threadId, event.payload.providerInstanceId);
-          }
-        }
-        const rollbacks: Array<Effect.Effect<void>> = [];
-        const rollback = Effect.suspend(() =>
-          Effect.forEach(rollbacks.toReversed(), (undo) => undo, { discard: true }),
-        );
-        return yield* Effect.gen(function* () {
-          for (const [threadId, instanceId] of switches) {
-            const providerDriver = yield* resolveProviderDriver(instanceId);
-            if (providerDriver === undefined) continue;
-            const change = yield* failover.value.reconcileExplicitProviderSwitch({
-              threadId,
-              providerDriver,
-              targetHandleId: AccountHandleId.make(instanceId),
-            });
-            rollbacks.push(change.rollback);
-          }
-          const result = yield* commit;
-          if (wasCommitted !== undefined && !wasCommitted(result)) yield* rollback;
-          return result;
-        }).pipe(Effect.onError(() => rollback));
-      }),
-    );
-  };
+  const withAccountSwitch = yield* AccountSwitchCommit.make;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const backgroundCompactions = yield* BackgroundCompactions;
@@ -2718,10 +2650,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       options: { readonly updateDelegatedCompletionOnly?: boolean } = {},
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
-      yield* commitWithProviderSwitches(
-        withIds,
-        eventSink.writeWithEffects({ events: withIds, effects, ...options }),
-      );
+      yield* eventSink
+        .writeWithEffects({ events: withIds, effects, ...options })
+        .pipe(withAccountSwitch(withIds));
     });
 
   const completionDeliveryRun = (
@@ -9498,6 +9429,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const run = usageLimitBlockedRun(projection.runs, projection.turnItems, null);
       const recovery = projection.thread.limitRecovery;
       const now = yield* DateTime.now;
+      // On another account there is no reset to wait for.
+      const changesAccount =
+        command.modelSelection !== undefined &&
+        command.modelSelection.instanceId !== run?.providerInstanceId;
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
@@ -9506,13 +9441,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         recovery.runId !== run.id ||
         recovery.resetAt !==
           usageLimitRecoveryResetAt(run, projection.runs, projection.turnItems) ||
-        Date.parse(recovery.resetAt) > DateTime.toEpochMillis(now) ||
+        (Date.parse(recovery.resetAt) > DateTime.toEpochMillis(now) && !changesAccount) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
-        projection.thread.providerInstanceId !== run.providerInstanceId ||
+        (projection.thread.providerInstanceId !== run.providerInstanceId && !changesAccount) ||
         projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (projection.thread.snoozedUntil != null &&
+        (!changesAccount &&
+          projection.thread.snoozedUntil != null &&
           DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
       ) {
         yield* emit(
@@ -20582,7 +20518,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     cascadeIds: ReadonlyArray<ThreadId> = [],
     cancelledTask?: OrchestrationV2Subagent,
     pendingRestartStop?: PendingRestartStop,
-    options?: { readonly skipFailoverSync?: boolean },
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     // Invalidate before planning: a turn may start while this command holds the lock.
     if (
@@ -20815,9 +20750,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               payload: cancelledTask,
             }).pipe(mapDispatchError(command)),
           ];
-    const committed = yield* commitWithProviderSwitches(
-      options?.skipFailoverSync === true ? [] : commitEvents,
-      eventSink.commitCommand({
+    const committed = yield* eventSink
+      .commitCommand({
         commandId: command.commandId,
         threadId: commandThreadId(command),
         commandType: command.type,
@@ -20830,18 +20764,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-      }),
-      (result) => result.committed,
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause,
-          }),
-      ),
-    );
+      })
+      .pipe(
+        withAccountSwitch(commitEvents),
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
+        ),
+      );
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
@@ -21846,49 +21780,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
-    withThreadLock: Effect.fn("OrchestratorV2.withThreadLock")((threadId, run) =>
-      threadDispatch.withLock(
-        threadId,
-        run({
-          setModelSelection: Effect.fn("OrchestratorV2.lockedSetModelSelection")(function* (input) {
-            const commandId = yield* idAllocator.allocate
-              .command({ fixtureName: "phase2-failover", commandName: input.commandName })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestratorDispatchError({
-                      commandId: CommandId.make(`phase2-failover:${input.commandName}:${threadId}`),
-                      commandType: "thread.model-selection.set",
-                      cause,
-                    }),
-                ),
-              );
-            return yield* dispatchWithReceiptEffect(
-              {
-                type: "thread.model-selection.set",
-                commandId,
-                threadId,
-                modelSelection: input.modelSelection,
-              },
-              [],
-              undefined,
-              undefined,
-              { skipFailoverSync: true },
-            );
-          }),
-          getProviderInstanceInfo: (instanceId) =>
-            providerAdapters.getMetadata !== undefined
-              ? providerAdapters.getMetadata(instanceId).pipe(
-                  Effect.map((meta) => ({ driver: meta.driver, enabled: meta.enabled })),
-                  Effect.orElseSucceed(() => undefined),
-                )
-              : providerAdapters.get(instanceId).pipe(
-                  Effect.map((adapter) => ({ driver: adapter.driver, enabled: true })),
-                  Effect.orElseSucceed(() => undefined),
-                ),
-        }),
-      ),
-    ),
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

@@ -16,7 +16,7 @@ const describedString = <A, RD, RE>(schema: Schema.Codec<A, string, RD, RE>, des
 
 const AccountFailoverStatusTool = Tool.make("t3_account_failover_status", {
   description:
-    "Read multi-account failover state for a thread: active opaque handleId, accountEpoch, humanFloorEpoch, state (BOUND..PAUSED_EXHAUSTED), and resetsAt cooldowns. Check on rate limits before retrying. On PAUSED_EXHAUSTED or human override floor, report resetsAt and pause; never switch models silently.",
+    "Read which account a thread is on and which accounts of its provider are limited: activeHandleId, pinned, state (BOUND, ROTATED, PAUSED_EXHAUSTED), nextResetAt, and resetsAt cooldowns. Check on rate limits before retrying. T3 moves an unpinned thread to a ready account by itself. On PAUSED_EXHAUSTED or a pinned account, report resetsAt and pause; never switch models silently.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optionalKey(describedString(ThreadId, "Omit for this thread.")),

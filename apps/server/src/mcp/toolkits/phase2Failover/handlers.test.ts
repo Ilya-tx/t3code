@@ -16,8 +16,11 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
+import {
+  layerProviderInstances,
+  makeProviderInstanceFixture,
+} from "../../../phase2/failover/accountFixtures.testkit.ts";
 import * as FailoverService from "../../../phase2/failover/service.ts";
-import * as FailoverTestHooks from "../../../phase2/failover/testHooks.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as Phase2FailoverHandlers from "./handlers.ts";
@@ -27,10 +30,8 @@ const ENVIRONMENT_ID = EnvironmentId.make("environment:phase2-failover");
 const THREAD_ID = ThreadId.make("thread:phase2-failover-mcp");
 const OTHER_THREAD_ID = ThreadId.make("thread:phase2-failover-other");
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
-const CODEX_DRIVER = ProviderDriverKind.make("codex");
-const ACCT_A = AccountHandleId.make("acct-claude-a");
-const ACCT_B = AccountHandleId.make("acct-claude-b");
-const ACCT_CODEX = AccountHandleId.make("acct-codex-a");
+const ACCT_A = ProviderInstanceId.make("acct-claude-a");
+const ACCT_B = ProviderInstanceId.make("acct-claude-b");
 const BASE_TIME = DateTime.makeUnsafe("2026-12-16T12:00:00.000Z");
 
 const makeTestLayer = (
@@ -43,15 +44,10 @@ const makeTestLayer = (
     Layer.provideMerge(
       Layer.mergeAll(
         SqlitePersistence.layerMemory,
-        Layer.succeed(
-          FailoverTestHooks.AccountFailoverTestHooks,
-          FailoverTestHooks.AccountFailoverTestHooks.of({
-            accountPool: new Map([
-              [CLAUDE_DRIVER, [ACCT_A, ACCT_B]],
-              [CODEX_DRIVER, [ACCT_CODEX]],
-            ]),
-          }),
-        ),
+        layerProviderInstances([
+          makeProviderInstanceFixture({ instanceId: ACCT_A, driver: CLAUDE_DRIVER }),
+          makeProviderInstanceFixture({ instanceId: ACCT_B, driver: CLAUDE_DRIVER }),
+        ]),
         Layer.succeed(McpInvocationContext.McpInvocationContext, {
           environmentId: ENVIRONMENT_ID,
           requestNamespace: "provider:phase2-failover",
@@ -97,80 +93,67 @@ it.effect("t3_account_failover_status delegates to AccountFailoverService.getSta
     yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
 
     const failover = yield* FailoverService.AccountFailoverService;
-    const initial = yield* callStatus({ providerDriver: CLAUDE_DRIVER });
-    assert.deepStrictEqual(initial, {
+    assert.deepStrictEqual(yield* callStatus({ providerDriver: CLAUDE_DRIVER }), {
       threadId: THREAD_ID,
       providerDriver: CLAUDE_DRIVER,
       activeHandleId: null,
       accountEpoch: AccountEpoch.make(0),
-      humanFloorEpoch: AccountEpoch.make(0),
-      activeRunId: null,
+      pinned: false,
+      rotatedFromRunId: null,
       state: "BOUND",
+      nextResetAt: null,
       cooldowns: [],
       updatedAt: DateTime.formatIso(BASE_TIME),
     });
 
-    const resetsAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 20 }));
+    const now = yield* DateTime.now;
+    const resetOf = (minutes: number) => DateTime.formatIso(DateTime.add(now, { minutes }));
     yield* failover.recordCooldown({
-      handleId: ACCT_CODEX,
-      providerDriver: CODEX_DRIVER,
-      resetsAt,
+      handleId: AccountHandleId.make("acct-codex-a"),
+      providerDriver: ProviderDriverKind.make("codex"),
+      resetsAt: resetOf(20),
     });
-    yield* failover.switchHumanAccount({
+    yield* failover.recordCooldown({
+      handleId: AccountHandleId.make(ACCT_A),
+      providerDriver: CLAUDE_DRIVER,
+      resetsAt: resetOf(20),
+    });
+    void (yield* failover.beginSwitch({
+      threadId: OTHER_THREAD_ID,
+      target: ACCT_B,
+      limitedRunId: RunId.make("run:mcp-1"),
+    }));
+    const other = callStatus({ threadId: OTHER_THREAD_ID, providerDriver: CLAUDE_DRIVER });
+    const rotated = {
       threadId: OTHER_THREAD_ID,
       providerDriver: CLAUDE_DRIVER,
-      targetHandleId: ACCT_A,
-      activeRunId: RunId.make("run:mcp-1"),
-    });
-    yield* failover.failoverBetweenTurns({
-      threadId: OTHER_THREAD_ID,
-      runId: RunId.make("run:mcp-2"),
-      providerDriver: CLAUDE_DRIVER,
-      failedHandleId: ACCT_A,
-      expectedEpoch: AccountEpoch.make(1),
-      resetsAt,
-    });
-
-    const rotated = yield* callStatus({
-      threadId: OTHER_THREAD_ID,
-      providerDriver: CLAUDE_DRIVER,
-    });
-    assert.deepStrictEqual(rotated, {
-      threadId: OTHER_THREAD_ID,
-      providerDriver: CLAUDE_DRIVER,
-      activeHandleId: ACCT_B,
-      accountEpoch: AccountEpoch.make(2),
-      humanFloorEpoch: AccountEpoch.make(1),
-      activeRunId: RunId.make("run:mcp-2"),
-      state: "ROTATED",
+      activeHandleId: AccountHandleId.make(ACCT_B),
+      accountEpoch: AccountEpoch.make(1),
+      pinned: false,
+      rotatedFromRunId: RunId.make("run:mcp-1"),
+      state: "ROTATED" as const,
+      nextResetAt: null,
       cooldowns: [
         {
-          handleId: ACCT_A,
+          handleId: AccountHandleId.make(ACCT_A),
           providerDriver: CLAUDE_DRIVER,
-          resetsAt,
+          resetsAt: resetOf(20),
           attemptCount: 1,
-          exhaustedUntil: resetsAt,
         },
       ],
       updatedAt: DateTime.formatIso(BASE_TIME),
+    };
+    assert.deepStrictEqual(yield* other, rotated);
+
+    yield* failover.recordCooldown({
+      handleId: AccountHandleId.make(ACCT_B),
+      providerDriver: CLAUDE_DRIVER,
+      resetsAt: resetOf(10),
     });
+    assert.deepInclude(yield* other, { state: "PAUSED_EXHAUSTED", nextResetAt: resetOf(10) });
 
     yield* TestClock.adjust("21 minutes");
-    const afterCooldown = yield* callStatus({
-      threadId: OTHER_THREAD_ID,
-      providerDriver: CLAUDE_DRIVER,
-    });
-    assert.deepStrictEqual(afterCooldown, {
-      threadId: OTHER_THREAD_ID,
-      providerDriver: CLAUDE_DRIVER,
-      activeHandleId: ACCT_B,
-      accountEpoch: AccountEpoch.make(2),
-      humanFloorEpoch: AccountEpoch.make(1),
-      activeRunId: RunId.make("run:mcp-2"),
-      state: "ROTATED",
-      cooldowns: [],
-      updatedAt: DateTime.formatIso(BASE_TIME),
-    });
+    assert.deepStrictEqual(yield* other, { ...rotated, cooldowns: [] });
   }).pipe(Effect.provide(makeTestLayer(true))),
 );
 
