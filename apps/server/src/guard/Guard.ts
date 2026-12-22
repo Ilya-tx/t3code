@@ -156,28 +156,6 @@ export class Guard extends Context.Service<
       readonly tool: string;
       readonly args: unknown;
     }) => Effect.Effect<GuardDecision>;
-    /**
-     * Internal execution check for receipt-bound MCP calls. Enforces the exact same approval and
-     * budget rules as `checkMcp` and remembers a consumed `ask` approval for `receiptKey`.
-     */
-    readonly checkMcpForReceipt?: (input: {
-      readonly threadId: ThreadId;
-      readonly server: string;
-      readonly tool: string;
-      readonly args: unknown;
-      readonly receiptKey: string;
-    }) => Effect.Effect<GuardDecision>;
-    /**
-     * Internal non-mutating policy recheck for replaying a previously verified receipt. Never
-     * consumes pending approvals or increments per-turn budgets.
-     */
-    readonly checkMcpReceiptReplay?: (input: {
-      readonly threadId: ThreadId;
-      readonly server: string;
-      readonly tool: string;
-      readonly args: unknown;
-      readonly receiptKey?: string | undefined;
-    }) => Effect.Effect<GuardDecision>;
   }
 >()("t3/guard/Guard") {}
 
@@ -198,8 +176,6 @@ const make = Effect.gen(function* () {
 
   let cached: { readonly version: string; readonly loaded: Loaded } | undefined;
   let lastGood: CompiledGuard | undefined;
-  let policyEpoch = 0;
-  let brokenPolicyError: string | undefined;
   const turns = new Map<
     ThreadId,
     {
@@ -216,18 +192,6 @@ const make = Effect.gen(function* () {
   const approvals = new Map<
     string,
     ReadonlyArray<{ readonly end: number; readonly turn: string }>
-  >();
-  /** Consumed `ask` approvals bound to a specific receipt key for unchanged-policy replay. */
-  const approvedReplays = new Map<
-    string,
-    {
-      readonly threadId: ThreadId;
-      readonly approvalKey: string;
-      readonly seat: string | undefined;
-      readonly turn: string;
-      readonly end: number;
-      readonly policyEpoch: number;
-    }
   >();
   /** Authoritative turn of each `ask` returned by `check`, so stale approvals cannot transfer. */
   const askTurns = new WeakMap<
@@ -250,10 +214,7 @@ const make = Effect.gen(function* () {
   const clearOnDelete = () => {
     cached = undefined;
     lastGood = undefined;
-    brokenPolicyError = undefined;
-    policyEpoch += 1;
     approvals.clear();
-    approvedReplays.clear();
     askedTurns.clear();
     turns.clear();
   };
@@ -261,9 +222,6 @@ const make = Effect.gen(function* () {
   const broken = Effect.fnUntraced(function* (version: string, error: string) {
     if (cached?.version === version) return cached.loaded;
     approvals.clear();
-    approvedReplays.clear();
-    policyEpoch += 1;
-    brokenPolicyError = error;
     yield* Effect.logError(
       lastGood === undefined
         ? "The guard file is broken, so every tool call asks."
@@ -282,13 +240,10 @@ const make = Effect.gen(function* () {
     const version = `${Option.getOrUndefined(mtime)?.getTime()}:${size}:${Option.getOrUndefined(ino)}`;
     if (cached?.version === version) return cached.loaded;
     approvals.clear();
-    approvedReplays.clear();
     return yield* fileSystem.readFileString(guardPath).pipe(
       Effect.flatMap(decode),
       Effect.map((guard): Loaded => {
         lastGood = guard;
-        brokenPolicyError = undefined;
-        policyEpoch += 1;
         const loaded: Loaded = { _tag: "Guard", guard };
         cached = { version, loaded };
         return loaded;
@@ -364,13 +319,6 @@ const make = Effect.gen(function* () {
     return false;
   };
 
-  const hasApprovedReplayForThread = (threadId: ThreadId): boolean => {
-    for (const entry of approvedReplays.values()) {
-      if (entry.threadId === threadId) return true;
-    }
-    return false;
-  };
-
   const purgeStaleApprovals = (threadId: ThreadId, activeTurn: string) => {
     const prefix = `${threadId}\u0000`;
     for (const [key, entries] of approvals) {
@@ -378,11 +326,6 @@ const make = Effect.gen(function* () {
       const matching = entries.filter((entry) => entry.turn === activeTurn);
       if (matching.length === 0) approvals.delete(key);
       else if (matching.length !== entries.length) approvals.set(key, matching);
-    }
-    for (const [receiptKey, entry] of approvedReplays) {
-      if (entry.threadId === threadId && entry.turn !== activeTurn) {
-        approvedReplays.delete(receiptKey);
-      }
     }
   };
 
@@ -395,7 +338,7 @@ const make = Effect.gen(function* () {
     if (askedTurn !== undefined && askedTurn !== activeTurn) {
       askedTurns.delete(threadId);
     }
-    if (approvals.size > 0 || approvedReplays.size > 0) {
+    if (approvals.size > 0) {
       purgeStaleApprovals(threadId, activeTurn);
     }
   };
@@ -722,8 +665,7 @@ const make = Effect.gen(function* () {
         ((hasCommandCap && call.kind === "command") ||
           turns.has(threadId) ||
           askedTurns.has(threadId) ||
-          hasApprovalForThread(threadId) ||
-          hasApprovedReplayForThread(threadId))
+          hasApprovalForThread(threadId))
       ) {
         const liveRun = yield* liveRunOf(threadId);
         activeTurn = resolveHookTurn(threadId, options.hookTurn, liveRun);
@@ -879,65 +821,18 @@ const make = Effect.gen(function* () {
   /** An approval is good for one call within the turn that approved it. */
   const takeApproval = (key: string, activeTurn: string | undefined) =>
     Effect.map(Clock.currentTimeMillis, (now) => {
-      if (activeTurn === undefined) return undefined;
+      if (activeTurn === undefined) return false;
       const entries = (approvals.get(key) ?? []).filter(({ end }) => end > now);
       const index = entries.findIndex(({ turn }) => turn === activeTurn);
       if (index === -1) {
         if (entries.length === 0) approvals.delete(key);
         else approvals.set(key, entries);
-        return undefined;
+        return false;
       }
-      const taken = entries[index]!;
       const rest = [...entries.slice(0, index), ...entries.slice(index + 1)];
       if (rest.length === 0) approvals.delete(key);
       else approvals.set(key, rest);
-      return taken;
-    });
-
-  const recordApprovedReplay = (
-    receiptKey: string,
-    entry: {
-      readonly threadId: ThreadId;
-      readonly approvalKey: string;
-      readonly seat: string | undefined;
-      readonly turn: string;
-      readonly end: number;
-      readonly policyEpoch: number;
-    },
-  ) =>
-    Effect.map(Clock.currentTimeMillis, (now) => {
-      for (const [other, existing] of approvedReplays) {
-        if (existing.end <= now) approvedReplays.delete(other);
-      }
-      approvedReplays.delete(receiptKey);
-      if (entry.end > now) {
-        approvedReplays.set(receiptKey, entry);
-        trimMap(approvedReplays, MAX_APPROVAL_KEYS);
-      }
-    });
-
-  const hasApprovedReplay = (
-    receiptKey: string | undefined,
-    expected: {
-      readonly threadId: ThreadId;
-      readonly approvalKey: string;
-      readonly seat: string | undefined;
-      readonly turn: string;
-      readonly policyEpoch: number;
-    },
-  ) =>
-    Effect.map(Clock.currentTimeMillis, (now) => {
-      if (receiptKey === undefined) return false;
-      const entry = approvedReplays.get(receiptKey);
-      return (
-        entry !== undefined &&
-        entry.end > now &&
-        entry.policyEpoch === expected.policyEpoch &&
-        entry.threadId === expected.threadId &&
-        entry.turn === expected.turn &&
-        entry.seat === expected.seat &&
-        entry.approvalKey === expected.approvalKey
-      );
+      return true;
     });
 
   const buildMcpCall = Effect.fnUntraced(function* (input: {
@@ -981,29 +876,12 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const runCheckMcp = Effect.fnUntraced(function* (
-    input: {
-      readonly threadId: ThreadId;
-      readonly server: string;
-      readonly tool: string;
-      readonly args: unknown;
-    },
-    receiptKey: string | undefined,
-  ): Effect.fn.Return<GuardDecision> {
+  const checkMcp: Guard["Service"]["checkMcp"] = Effect.fnUntraced(function* (input) {
     const loaded = yield* load;
     if (loaded._tag === "None") {
       return { verdict: "allow" };
     }
     const call = yield* buildMcpCall(input);
-    if (receiptKey !== undefined && (loaded._tag === "Broken" || brokenPolicyError !== undefined)) {
-      const refused = {
-        verdict: "deny",
-        ruleId: "guard-file",
-        reason: "The guard file is broken. This call requires a valid policy.",
-      } satisfies GuardDecision;
-      yield* logCall(input.threadId, "mcp", call, refused, "deny");
-      return refused;
-    }
     const liveRunResult = yield* liveRunOf(input.threadId).pipe(
       Effect.map((liveRun) => ({ _tag: "Ok" as const, liveRun })),
       Effect.catchCause((cause) =>
@@ -1026,13 +904,9 @@ const make = Effect.gen(function* () {
       activeTurn,
       useMcpCredit: true,
     });
-    const approvalMatchKey =
-      decision.verdict === "ask" ? approvalKey(input.threadId, call, decision) : undefined;
-    const takenApproval =
-      approvalMatchKey !== undefined
-        ? yield* takeApproval(approvalMatchKey, activeTurn)
-        : undefined;
-    const approved = takenApproval !== undefined;
+    const approved =
+      decision.verdict === "ask" &&
+      (yield* takeApproval(approvalKey(input.threadId, call, decision), activeTurn));
     const countedByHook = yield* takeMcpCounted(input.threadId, call);
     if (decision.verdict === "allow" || approved) {
       if (!countedByHook) {
@@ -1042,22 +916,6 @@ const make = Effect.gen(function* () {
           yield* logCall(input.threadId, "mcp", call, refused, "deny");
           return refused;
         }
-      }
-      if (
-        approved &&
-        approvalMatchKey !== undefined &&
-        receiptKey !== undefined &&
-        brokenPolicyError === undefined &&
-        loaded._tag === "Guard"
-      ) {
-        yield* recordApprovedReplay(receiptKey, {
-          threadId: input.threadId,
-          approvalKey: approvalMatchKey,
-          seat,
-          turn: takenApproval.turn,
-          end: takenApproval.end,
-          policyEpoch,
-        });
       }
       return { verdict: "allow" };
     }
@@ -1072,99 +930,6 @@ const make = Effect.gen(function* () {
     yield* logCall(input.threadId, "mcp", call, refused, "deny");
     return refused;
   });
-
-  const checkMcp: Guard["Service"]["checkMcp"] = (input) => runCheckMcp(input, undefined);
-
-  const checkMcpForReceipt: NonNullable<Guard["Service"]["checkMcpForReceipt"]> = (input) =>
-    runCheckMcp(input, input.receiptKey);
-
-  const checkMcpReceiptReplay: NonNullable<Guard["Service"]["checkMcpReceiptReplay"]> =
-    Effect.fnUntraced(function* (input) {
-      const loaded = yield* load;
-      if (loaded._tag === "None") {
-        return { verdict: "allow" };
-      }
-      const call = yield* buildMcpCall(input);
-      if (loaded._tag === "Broken" || brokenPolicyError !== undefined) {
-        const detail = loaded._tag === "Broken" ? loaded.error : brokenPolicyError;
-        const refused = {
-          verdict: "deny",
-          ruleId: "guard-file",
-          reason: `guard file is broken: ${detail}`,
-        } satisfies GuardDecision;
-        yield* logCall(input.threadId, "mcp", call, refused, "deny");
-        return refused;
-      }
-      const liveRunResult = yield* liveRunOf(input.threadId).pipe(
-        Effect.map((liveRun) => ({ _tag: "Ok" as const, liveRun })),
-        Effect.catchCause((cause) =>
-          Effect.logError("The guard could not verify the active turn for an MCP receipt replay.", {
-            cause,
-          }).pipe(Effect.as({ _tag: "Error" as const })),
-        ),
-      );
-      if (liveRunResult._tag === "Error") {
-        const refused = {
-          verdict: "deny",
-          ruleId: "guard-error",
-          reason: "The guard could not verify the active turn for this receipt.",
-        } satisfies GuardDecision;
-        yield* logCall(input.threadId, "mcp", call, refused, "deny");
-        return refused;
-      }
-      const activeTurn = resolveServiceTurn(input.threadId, liveRunResult.liveRun);
-      const evaluated = yield* Effect.gen(function* () {
-        const seat = yield* seatOf(loaded.guard, input.threadId);
-        const realPaths = yield* realPathsOf(call);
-        const decision = evaluateGuard({
-          guard: loaded.guard,
-          call,
-          seat,
-          commandsUsed: 0,
-          places: { home, realPaths },
-        });
-        return { decision, seat };
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logError("The guard could not verify replay policy for an MCP receipt.", {
-            cause,
-          }).pipe(
-            Effect.as({
-              decision: {
-                verdict: "deny",
-                ruleId: "guard-error",
-                reason: "The guard could not verify replay policy for this receipt.",
-              } satisfies GuardDecision,
-              seat: undefined as string | undefined,
-            }),
-          ),
-        ),
-      );
-      if (evaluated.decision.verdict === "allow") {
-        return { verdict: "allow" };
-      }
-      if (evaluated.decision.verdict === "ask") {
-        const replayApproved = yield* hasApprovedReplay(input.receiptKey, {
-          threadId: input.threadId,
-          approvalKey: approvalKey(input.threadId, call, evaluated.decision),
-          seat: evaluated.seat,
-          turn: activeTurn,
-          policyEpoch,
-        });
-        if (replayApproved) {
-          return { verdict: "allow" };
-        }
-        const refused = {
-          ...evaluated.decision,
-          verdict: "deny",
-          reason: `${evaluated.decision.reason} T3 cannot verify a matching prior approval for this receipt under the current policy.`,
-        } satisfies GuardDecision;
-        yield* logCall(input.threadId, "mcp", call, refused, "deny");
-        return refused;
-      }
-      yield* logCall(input.threadId, "mcp", call, evaluated.decision, "deny");
-      return evaluated.decision;
-    });
 
   const readInstructions = Effect.fn("Guard.readInstructions")(function* (file: string) {
     const resolved = expandHomePath(file, home);
@@ -1210,8 +975,6 @@ const make = Effect.gen(function* () {
     answered,
     instructions,
     checkMcp,
-    checkMcpForReceipt,
-    checkMcpReceiptReplay,
   });
 });
 

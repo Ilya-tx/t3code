@@ -113,11 +113,6 @@ describe("BoardPaths security and symlink invariants", () => {
         NodeFS.symlinkSync(realHome, linkHome);
         NodeFS.symlinkSync(realTmp, linkTmp);
 
-        const homeSecret = NodePath.join(realHome, "secret.json");
-        const tmpSecret = NodePath.join(realTmp, "tmp-secret.json");
-        NodeFS.writeFileSync(homeSecret, JSON.stringify({ secret: "home" }), "utf8");
-        NodeFS.writeFileSync(tmpSecret, JSON.stringify({ secret: "tmp" }), "utf8");
-
         const broadRoots = [realHome, linkHome, realTmp, linkTmp, NodePath.parse(realHome).root];
 
         for (const badRoot of broadRoots) {
@@ -128,20 +123,10 @@ describe("BoardPaths security and symlink invariants", () => {
               T3_BOARD_PATH: undefined,
               T3_BOARD_ALLOWED_ROOTS: badRoot,
             },
-            Effect.gen(function* () {
-              const service = yield* BoardStreamService.BoardStreamService;
-              for (const probe of [
-                homeSecret,
-                NodePath.join(linkHome, "secret.json"),
-                tmpSecret,
-                NodePath.join(linkTmp, "tmp-secret.json"),
-              ]) {
-                const res = yield* Effect.result(
-                  service.registerSource({ path: probe, kind: "handoff" }),
-                );
-                expect(res._tag).toBe("Failure");
-              }
-            }).pipe(Effect.provide(makeTestBoardLayer(stateBase))),
+            Effect.sync(() => {
+              const { allowedRoots } = BoardStreamService.resolveDefaultBoardConfig(stateBase);
+              expect(allowedRoots).not.toContain(badRoot);
+            }),
           );
         }
 
@@ -176,17 +161,15 @@ describe("BoardPaths security and symlink invariants", () => {
           Effect.sync(() => {
             for (const badRoot of broadRoots) {
               expect(() =>
-                BoardStreamService.validateBoardSourcePath(
-                  NodePath.join(badRoot, "board.jsonl"),
-                  "board",
-                  [badRoot],
-                ),
+                BoardStreamService.validateBoardSourcePath(NodePath.join(badRoot, "board.jsonl"), [
+                  badRoot,
+                ]),
               ).toThrow(BoardStreamService.BoardPathValidationError);
             }
           }),
         );
 
-        // Explicit subdirectories under lexical or real HOME/tmpDir stay allowed while keeping parent secrets blocked.
+        // Explicit subdirectories under lexical or real HOME/tmpDir stay allowed.
         const validSubdirs = [
           NodePath.join(linkHome, "boards-lex"),
           NodePath.join(realHome, "boards-real"),
@@ -211,11 +194,6 @@ describe("BoardPaths security and symlink invariants", () => {
                 msg: "explicit subdir ok",
               });
               expect(posted.ok).toBe(true);
-              expect(
-                (yield* Effect.result(
-                  service.registerSource({ path: homeSecret, kind: "handoff" }),
-                ))._tag,
-              ).toBe("Failure");
             }).pipe(Effect.provide(makeTestBoardLayer(stateBase))),
           );
         }
@@ -290,7 +268,6 @@ describe("BoardPaths security and symlink invariants", () => {
         expect(cfgDarwin.allowedRoots).toContain(explicitRoot);
         const validated = BoardStreamService.validateBoardSourcePath(
           NodePath.join(explicitRoot, "board.jsonl"),
-          "board",
           cfgDarwin.allowedRoots,
           undefined,
           darwinEnv,
@@ -303,7 +280,6 @@ describe("BoardPaths security and symlink invariants", () => {
         expect(() =>
           BoardStreamService.validateBoardSourcePath(
             NodePath.join(explicitRoot, "board.jsonl"),
-            "board",
             [explicitRoot],
             undefined,
             linuxEnv,
@@ -320,7 +296,6 @@ describe("BoardPaths security and symlink invariants", () => {
         expect(() =>
           BoardStreamService.validateBoardSourcePath(
             NodePath.join(broadAlias, "board.jsonl"),
-            "board",
             [broadAlias],
             undefined,
             darwinEnv,
@@ -342,7 +317,6 @@ describe("BoardPaths security and symlink invariants", () => {
         expect(() =>
           BoardStreamService.validateBoardSourcePath(
             NodePath.join(badSubRoot, "board.jsonl"),
-            "board",
             [badSubRoot],
             undefined,
             darwinEnv,
@@ -358,7 +332,6 @@ describe("BoardPaths security and symlink invariants", () => {
       expect(() =>
         BoardStreamService.validateBoardSourcePath(
           NodePath.join(aliasTmp, "existing-boards", "leaf-link.jsonl"),
-          "board",
           [NodePath.join(aliasTmp, "existing-boards")],
           undefined,
           darwinEnv,
@@ -375,7 +348,6 @@ describe("BoardPaths security and symlink invariants", () => {
       expect(() =>
         BoardStreamService.validateBoardSourcePath(
           NodePath.join(hijackedAlias, "nested", "board.jsonl"),
-          "board",
           [NodePath.join(hijackedAlias, "nested")],
           undefined,
           hijackedEnv,
@@ -394,10 +366,9 @@ describe("BoardPaths security and symlink invariants", () => {
         const realHome = NodePath.join(sandbox, "real-home");
         const linkHome = NodePath.join(sandbox, "link-home");
         const outside = NodePath.join(sandbox, "outside");
-        const outsideNested = NodePath.join(outside, "nested");
         const outsideFile = NodePath.join(outside, "outside.jsonl");
         NodeFS.mkdirSync(realHome, { recursive: true });
-        NodeFS.mkdirSync(outsideNested, { recursive: true });
+        NodeFS.mkdirSync(outside, { recursive: true });
         NodeFS.writeFileSync(outsideFile, "", "utf8");
         NodeFS.symlinkSync(realHome, linkHome);
 
@@ -433,30 +404,6 @@ describe("BoardPaths security and symlink invariants", () => {
             expect(
               NodeFS.readFileSync(NodePath.join(linkStateDirect, "board", "board.jsonl"), "utf8"),
             ).toContain("fresh symlinked stateDir works");
-
-            // Both lexical stateDir path and canonical path work for sibling warroom sources inside board/.
-            const lexicalWarroom = NodePath.join(linkStateDirect, "board", "warroom-lex.jsonl");
-            const realWarroom = NodePath.join(realStateDirect, "board", "warroom-real.jsonl");
-            NodeFS.writeFileSync(lexicalWarroom, "", "utf8");
-            NodeFS.writeFileSync(realWarroom, "", "utf8");
-
-            expect(
-              (yield* service.registerSource({ path: lexicalWarroom, kind: "warroom" })).ok,
-            ).toBe(true);
-            expect((yield* service.registerSource({ path: realWarroom, kind: "warroom" })).ok).toBe(
-              true,
-            );
-
-            // User symlink descendant beneath symlinked stateDir/board must be rejected.
-            NodeFS.symlinkSync(outside, NodePath.join(realStateDirect, "board", "escape-link"));
-            expect(
-              (yield* Effect.result(
-                service.registerSource({
-                  path: NodePath.join(linkStateDirect, "board", "escape-link", "warroom.jsonl"),
-                  kind: "warroom",
-                }),
-              ))._tag,
-            ).toBe("Failure");
           }).pipe(Effect.provide(makeTestBoardLayer(baseDirDirect))),
         );
 
@@ -532,79 +479,39 @@ describe("BoardPaths security and symlink invariants", () => {
           );
         }
 
-        // Case E: Symlinked HOME works for default ~/Developer/system/board, while rejecting user symlink descendants.
-        const realHomeBoardDir = NodePath.join(realHome, "Developer", "system", "board");
+        // Case E: A board below a symlinked HOME works.
+        const realHomeBoardDir = NodePath.join(realHome, "boards-home");
         NodeFS.mkdirSync(realHomeBoardDir, { recursive: true });
         NodeFS.writeFileSync(
           NodePath.join(realHomeBoardDir, "board.jsonl"),
           `${JSON.stringify({ ts: "2026-12-16T00:00:00Z", host: "h1", mission: "m1", from: "seed", kind: "status", msg: "symlinked home board" })}\n`,
           "utf8",
         );
-        NodeFS.symlinkSync(outside, NodePath.join(realHome, "user-link"));
 
         yield* withEnv(
           {
             HOME: linkHome,
-            T3_BOARD_PATH: undefined,
-            T3_BOARD_ALLOWED_ROOTS: NodePath.join(linkHome, "user-link", "nested"),
+            T3_BOARD_PATH: NodePath.join(linkHome, "boards-home", "board.jsonl"),
+            T3_BOARD_ALLOWED_ROOTS: undefined,
           },
           Effect.gen(function* () {
             const service = yield* BoardStreamService.BoardStreamService;
             const snap = yield* service.snapshot();
             expect(snap.entries.some((e) => e.msg === "symlinked home board")).toBe(true);
-
-            // Both lexical HOME and real HOME paths inside ~/Developer/system/board work.
-            const lexHandoff = NodePath.join(linkHome, "Developer", "system", "board", "H1.json");
-            const realHandoff = NodePath.join(realHome, "Developer", "system", "board", "H2.json");
-            NodeFS.writeFileSync(
-              lexHandoff,
-              JSON.stringify({ retiredAgent: "a", summary: "ok" }),
-              "utf8",
-            );
-            NodeFS.writeFileSync(
-              realHandoff,
-              JSON.stringify({ retiredAgent: "b", summary: "ok" }),
-              "utf8",
-            );
-            expect((yield* service.registerSource({ path: lexHandoff, kind: "handoff" })).ok).toBe(
-              true,
-            );
-            expect((yield* service.registerSource({ path: realHandoff, kind: "handoff" })).ok).toBe(
-              true,
-            );
-
-            // Real nested dir behind a user symlink inside symlinked HOME must be rejected even in T3_BOARD_ALLOWED_ROOTS.
-            const escapedViaUserLink = NodePath.join(
-              linkHome,
-              "user-link",
-              "nested",
-              "HANDOFF.json",
-            );
-            NodeFS.writeFileSync(
-              NodePath.join(outsideNested, "HANDOFF.json"),
-              JSON.stringify({ retiredAgent: "x", summary: "escape" }),
-              "utf8",
-            );
-            expect(
-              (yield* Effect.result(
-                service.registerSource({ path: escapedViaUserLink, kind: "handoff" }),
-              ))._tag,
-            ).toBe("Failure");
           }).pipe(Effect.provide(makeTestBoardLayer(baseDirDirect))),
         );
 
-        // Symlinked HOME with symlinked Developer ancestor must fail closed.
+        // Symlinked HOME with a symlinked board folder must fail closed.
         const realHomeBad = NodePath.join(sandbox, "real-home-bad");
         const linkHomeBad = NodePath.join(sandbox, "link-home-bad");
         NodeFS.mkdirSync(realHomeBad, { recursive: true });
-        NodeFS.mkdirSync(NodePath.join(outside, "system", "board"), { recursive: true });
         NodeFS.symlinkSync(realHomeBad, linkHomeBad);
-        NodeFS.symlinkSync(outside, NodePath.join(realHomeBad, "Developer"));
+        NodeFS.symlinkSync(outside, NodePath.join(realHomeBad, "boards-home"));
 
         yield* withEnv(
           {
             HOME: linkHomeBad,
-            T3_BOARD_PATH: undefined,
+            T3_BOARD_PATH: NodePath.join(linkHomeBad, "boards-home", "board.jsonl"),
             T3_BOARD_ALLOWED_ROOTS: undefined,
           },
           Effect.gen(function* () {
@@ -668,17 +575,6 @@ describe("BoardPaths security and symlink invariants", () => {
           expect(postAfterSwap.failure._tag).toBe("BoardPathValidationError");
         }
 
-        const regAfterSwap = yield* Effect.result(
-          service.registerSource({
-            path: NodePath.join(missingRoot, "warroom.jsonl"),
-            kind: "warroom",
-          }),
-        );
-        expect(regAfterSwap._tag).toBe("Failure");
-        if (regAfterSwap._tag === "Failure") {
-          expect(regAfterSwap.failure._tag).toBe("BoardPathValidationError");
-        }
-
         // Swap the created root with a symlink pointing outside -> also rejected.
         NodeFS.rmSync(missingRoot, { recursive: true, force: true });
         NodeFS.symlinkSync(outside, missingRoot);
@@ -726,11 +622,8 @@ describe("BoardPaths security and symlink invariants", () => {
           enableGpuProbe: false,
         });
         NodeFS.mkdirSync(extRoot, { mode: 0o700 });
-        const extWarroom = NodePath.join(extRoot, "warroom.jsonl");
-        NodeFS.writeFileSync(extWarroom, "", "utf8");
-        expect((yield* extService.registerSource({ path: extWarroom, kind: "warroom" })).ok).toBe(
-          true,
-        );
+        NodeFS.writeFileSync(NodePath.join(extRoot, "board.jsonl"), "", "utf8");
+        yield* extService.snapshot();
 
         NodeFS.renameSync(extRoot, NodePath.join(sandbox, "ext-missing-root-old"));
         NodeFS.mkdirSync(extRoot, { mode: 0o700 });

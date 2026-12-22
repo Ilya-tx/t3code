@@ -7,21 +7,12 @@ import {
   ReconcileEdgeResult,
   TaskControlError,
 } from "./phase2/control.ts";
+import { SessionSearchError, SessionSearchInput, SessionSearchResult } from "./phase2/search.ts";
 import {
-  GrantSearchScopeInput,
-  GrantSearchScopeResult,
-  ReclassifySearchScopeInput,
-  ReclassifySearchScopeResult,
-  ScopedSearchError,
-  ScopedSearchInput,
-  ScopedSearchResult,
-} from "./phase2/search.ts";
-import {
-  AccountFailoverError,
+  AccountPinRefusedError,
   FailoverStatus,
   FailoverStatusInput,
-  SwitchHumanAccountInput,
-  SwitchHumanAccountResult,
+  SetAccountPinInput,
 } from "./phase2/failover.ts";
 import {
   AutomationTriggerError,
@@ -464,6 +455,10 @@ import {
   ServerProcessResourceHistoryResult,
   ServerSignalProcessInput,
   ServerSignalProcessResult,
+  ServerSetTelemetryTierInput,
+  ServerReportClientErrorInput,
+  ServerTelemetryStatus,
+  TelemetryLockedError,
   ServerUpsertKeybindingInput,
   ServerUpsertKeybindingResult,
 } from "./server.ts";
@@ -731,6 +726,8 @@ export const WS_METHODS = {
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
   serverRetryResourceTelemetry: "server.retryResourceTelemetry",
   serverCheckOtlpEndpoint: "server.checkOtlpEndpoint",
+  serverSetTelemetryTier: "server.setTelemetryTier",
+  serverReportClientError: "server.reportClientError",
   serverListTextGeneratorModels: "server.listTextGeneratorModels",
   serverPrepareTriage: "server.prepareTriage",
   serverSignalProcess: "server.signalProcess",
@@ -855,11 +852,9 @@ export const WS_METHODS = {
   phase2ControlRespondApproval: "phase2.control.respondApproval",
   phase2ControlReconcileEdge: "phase2.control.reconcileEdge",
   phase2ControlListReviewEdges: "phase2.control.listReviewEdges",
-  phase2SearchQueryScoped: "phase2.search.queryScoped",
-  phase2SearchGrantScope: "phase2.search.grantScope",
-  phase2SearchReclassifyScope: "phase2.search.reclassifyScope",
+  phase2SearchSessions: "phase2.search.sessions",
   phase2FailoverGetStatus: "phase2.failover.getStatus",
-  phase2FailoverSwitchHumanAccount: "phase2.failover.switchHumanAccount",
+  phase2FailoverSetPin: "phase2.failover.setPin",
   phase2AutomationIngestEvent: "phase2.automation.ingestEvent",
   phase2AutomationReadJobMemory: "phase2.automation.readJobMemory",
   phase2AutomationWriteJobMemory: "phase2.automation.writeJobMemory",
@@ -1376,6 +1371,19 @@ const WsServerRetryResourceTelemetryRpc = Rpc.make(WS_METHODS.serverRetryResourc
 const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint, {
   payload: OtlpEndpointCheckInput,
   success: OtlpEndpointCheckResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerSetTelemetryTierRpc = Rpc.make(WS_METHODS.serverSetTelemetryTier, {
+  payload: ServerSetTelemetryTierInput,
+  success: ServerTelemetryStatus,
+  error: Schema.Union([TelemetryLockedError, ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+/** Answers whether the report was queued; false below Full or when throttled. */
+const WsServerReportClientErrorRpc = Rpc.make(WS_METHODS.serverReportClientError, {
+  payload: ServerReportClientErrorInput,
+  success: Schema.Boolean,
   error: EnvironmentAuthorizationError,
 });
 
@@ -2628,6 +2636,12 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     discoveryDeltas: Schema.optional(Schema.Boolean),
     /** Send checkedAt-only provider and usage-limit polls as `checkStampsUpdated`; older clients reject the event type. */
     checkStampDeltas: Schema.optional(Schema.Boolean),
+    /**
+     * Digest from `serverConfigSnapshotDigest` of the `ServerConfig` this client already holds.
+     * When it matches, the server replies with `snapshotUnchanged` instead of resending the
+     * snapshot; older servers ignore it and send the full snapshot.
+     */
+    knownConfigDigest: Schema.optional(TrimmedNonEmptyString),
   }),
   success: ServerConfigStreamEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
@@ -2831,38 +2845,23 @@ const WsPhase2ControlListReviewEdgesRpc = Rpc.make(WS_METHODS.phase2ControlListR
   error: Schema.Union([TaskControlError, EnvironmentAuthorizationError]),
 });
 
-const WsPhase2SearchQueryScopedRpc = Rpc.make(WS_METHODS.phase2SearchQueryScoped, {
-  payload: ScopedSearchInput,
-  success: ScopedSearchResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
-});
-
-const WsPhase2SearchGrantScopeRpc = Rpc.make(WS_METHODS.phase2SearchGrantScope, {
-  payload: GrantSearchScopeInput,
-  success: GrantSearchScopeResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
-});
-
-const WsPhase2SearchReclassifyScopeRpc = Rpc.make(WS_METHODS.phase2SearchReclassifyScope, {
-  payload: ReclassifySearchScopeInput,
-  success: ReclassifySearchScopeResult,
-  error: Schema.Union([ScopedSearchError, EnvironmentAuthorizationError]),
+const WsPhase2SearchSessionsRpc = Rpc.make(WS_METHODS.phase2SearchSessions, {
+  payload: SessionSearchInput,
+  success: SessionSearchResult,
+  error: Schema.Union([SessionSearchError, EnvironmentAuthorizationError]),
 });
 
 const WsPhase2FailoverGetStatusRpc = Rpc.make(WS_METHODS.phase2FailoverGetStatus, {
   payload: FailoverStatusInput,
   success: FailoverStatus,
-  error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
+  error: EnvironmentAuthorizationError,
 });
 
-const WsPhase2FailoverSwitchHumanAccountRpc = Rpc.make(
-  WS_METHODS.phase2FailoverSwitchHumanAccount,
-  {
-    payload: SwitchHumanAccountInput,
-    success: SwitchHumanAccountResult,
-    error: Schema.Union([AccountFailoverError, EnvironmentAuthorizationError]),
-  },
-);
+const WsPhase2FailoverSetPinRpc = Rpc.make(WS_METHODS.phase2FailoverSetPin, {
+  payload: SetAccountPinInput,
+  success: FailoverStatus,
+  error: Schema.Union([AccountPinRefusedError, EnvironmentAuthorizationError]),
+});
 
 const WsPhase2AutomationIngestEventRpc = Rpc.make(WS_METHODS.phase2AutomationIngestEvent, {
   payload: IngestAutomationEventInput,
@@ -2978,6 +2977,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
   WsServerCheckOtlpEndpointRpc,
+  WsServerSetTelemetryTierRpc,
+  WsServerReportClientErrorRpc,
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
@@ -3178,11 +3179,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsPhase2ControlRespondApprovalRpc,
   WsPhase2ControlReconcileEdgeRpc,
   WsPhase2ControlListReviewEdgesRpc,
-  WsPhase2SearchQueryScopedRpc,
-  WsPhase2SearchGrantScopeRpc,
-  WsPhase2SearchReclassifyScopeRpc,
+  WsPhase2SearchSessionsRpc,
   WsPhase2FailoverGetStatusRpc,
-  WsPhase2FailoverSwitchHumanAccountRpc,
+  WsPhase2FailoverSetPinRpc,
   WsPhase2AutomationIngestEventRpc,
   WsPhase2AutomationReadJobMemoryRpc,
   WsPhase2AutomationWriteJobMemoryRpc,

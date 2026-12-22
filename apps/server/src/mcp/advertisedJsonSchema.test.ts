@@ -149,3 +149,16 @@ it("advertises optional baseRef on delegate_task", () => {
   expect(schema.properties?.baseRef).not.toHaveProperty("anyOf");
   expect(schema.required ?? []).not.toContain("baseRef");
 });
+
+it("advertises null for the nested model selection ids t3_thread_import accepts as null", () => {
+  expect(
+    advertisedOptions(ProjectToolkit.tools.t3_thread_import, ["modelSelection"]),
+  ).toMatchObject({
+    properties: {
+      provider: { anyOf: [{ type: "string" }, { type: "null" }] },
+      instanceId: { anyOf: [{ type: "string" }, { type: "null" }] },
+      model: { type: "string" },
+    },
+    required: ["model"],
+  });
+});

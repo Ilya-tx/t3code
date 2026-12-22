@@ -6,7 +6,7 @@ import {
 } from "@t3tools/client-runtime/voice-input";
 import { useEffect, useLayoutEffect, useState } from "react";
 
-import { updateClientSettings } from "../hooks/useSettings";
+import { getClientSettings, updateClientSettings } from "../hooks/useSettings";
 import { isElementOfAnyWindow } from "../lib/ownerWindow";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
@@ -392,7 +392,8 @@ function createHandsFreeDriver(initial: HandsFreeInput, onView: (view: HandsFree
     },
     beginFor: (expectedArmKey: string, expectedWindow: Window) => {
       if (!mounted || appAtomRegistry.get(readAloudConfirmingAtom)) return;
-      if (!read().liveVoiceOn || !read().allowed) return;
+      // The press that turns live voice on gets here before React commits the new setting.
+      if (!getClientSettings().readAloudEnabled || !read().allowed) return;
       if (read().armKey !== expectedArmKey) return;
       if ((read().ownerWindow ?? window) !== expectedWindow) return;
       claimReadAloudWindow(expectedWindow);

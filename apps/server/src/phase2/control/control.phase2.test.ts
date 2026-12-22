@@ -9,18 +9,11 @@ import {
   type ParentEdgeState,
   ProjectId,
   RuntimeRequestId,
-  SecretRef,
-  SecretRequestError,
-  StaleLeaseError,
   type TaskControlError,
   ThreadId,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -28,9 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import { makeSqlStatementCounter } from "../../../benchmarks/SqlStatementCounter.integration.ts";
-import * as Guard from "../../guard/Guard.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
-import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as ControlService from "./service.ts";
 
 const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
@@ -61,14 +52,6 @@ const expectStaleLease = (error: TaskControlError, label?: string) => {
   return error;
 };
 
-const expectNeedsHumanReconcile = (error: TaskControlError, label?: string) => {
-  if (error._tag !== "NeedsHumanReconcileError") {
-    assert.strictEqual(error._tag, "NeedsHumanReconcileError", label);
-    throw new Error(`Expected NeedsHumanReconcileError, got ${error._tag}`);
-  }
-  return error;
-};
-
 interface ParentEdgeRow {
   readonly edge_id: string;
   readonly parent_thread_id: string;
@@ -79,80 +62,10 @@ interface ParentEdgeRow {
   readonly updated_at: string;
 }
 
-interface OperationReceiptRow {
-  readonly operation_id: string;
-  readonly thread_id: string;
-  readonly lease_generation: number;
-  readonly effect_class: string;
-  readonly outcome_hash: string;
-  readonly provenance_json: string;
-  readonly committed_at: string;
-}
-
 const makeControlLayer = () =>
   ControlService.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
 
-const makeTestSecretMcpExecutorLayer = () =>
-  Layer.succeed(
-    ControlService.SecretMcpExecutor,
-    ControlService.SecretMcpExecutor.of({
-      execute: (input) =>
-        Effect.succeed({
-          output: JSON.stringify({
-            serverName: input.serverName,
-            toolName: input.toolName,
-            effectClass: input.effectClass,
-            status: "ok",
-          }),
-          provenance: `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`,
-        }),
-    }),
-  );
-
 const DEFAULT_TEST_PROJECT_ID = ProjectId.make("project-phase2-control-test");
-
-const makeAllowGuardLayer = () =>
-  Layer.succeed(
-    Guard.Guard,
-    Guard.Guard.of({
-      active: Effect.succeed(true),
-      instructions: () => Effect.succeed(""),
-      check: () => Effect.succeed({ verdict: "allow" }),
-      answered: () => Effect.succeed({ verdict: "allow" }),
-      checkMcp: () => Effect.succeed({ verdict: "allow" }),
-    }),
-  );
-
-const makeSyntheticSecretRequestsLayer = (projectId: ProjectId = DEFAULT_TEST_PROJECT_ID) =>
-  Layer.succeed(
-    SecretRequests.SecretRequests,
-    SecretRequests.SecretRequests.of({
-      answer: () => Effect.void,
-      savedRef: () => Effect.succeedNone,
-      consume: ({ projectId: reqProjectId }) =>
-        reqProjectId === projectId
-          ? Effect.succeed("synthetic-control-phase2-secret")
-          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
-      consumeMany: ({ refs, projectId: reqProjectId }) =>
-        reqProjectId === projectId
-          ? Effect.succeed(new Map(refs.map((ref) => [ref, "synthetic-control-phase2-secret"])))
-          : Effect.fail(new SecretRequestError({ reason: "ref_unavailable" })),
-      saveToFile: () => Effect.fail(new SecretRequestError({ reason: "not_a_file_request" })),
-      savePasted: () => Effect.fail(new SecretRequestError({ reason: "store_failed" })),
-    }),
-  );
-
-const makeControlLayerWithSecretExecutor = () =>
-  ControlService.layer.pipe(
-    Layer.provideMerge(
-      Layer.mergeAll(
-        makeTestSecretMcpExecutorLayer(),
-        makeAllowGuardLayer(),
-        makeSyntheticSecretRequestsLayer(),
-      ),
-    ),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
-  );
 
 const makeAuthority = (overrides?: {
   readonly explicitWorkspaceGrants?: ReadonlyArray<string>;
@@ -172,6 +85,21 @@ const makeAuthority = (overrides?: {
   leaseGeneration: LeaseGeneration.make(overrides?.leaseGeneration ?? 1),
   fullAccessNeverGrantsApproval: true,
   deniedOwnerOnlyActions: overrides?.deniedOwnerOnlyActions ?? [...ALL_OWNER_ONLY_ACTIONS],
+});
+
+const seedReceipt = Effect.fnUntraced(function* (receipt: OperationReceipt) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO phase2_operation_receipts ${sql.insert({
+      operation_id: receipt.operationId,
+      thread_id: receipt.threadId,
+      lease_generation: receipt.leaseGeneration,
+      effect_class: receipt.effectClass,
+      outcome_hash: receipt.outcomeHash,
+      provenance_json: JSON.stringify(receipt.receiptProvenance),
+      committed_at: receipt.committedAt,
+    })}
+  `;
 });
 
 const seedParentEdge = Effect.fnUntraced(function* (input: {
@@ -247,16 +175,6 @@ const readParentEdge = Effect.fnUntraced(function* (edgeId: ParentEdgeId) {
   return rows[0];
 });
 
-const readReceiptRow = Effect.fnUntraced(function* (operationId: OperationId) {
-  const sql = yield* SqlClient.SqlClient;
-  const rows = yield* sql<OperationReceiptRow>`
-    SELECT operation_id, thread_id, lease_generation, effect_class, outcome_hash, provenance_json, committed_at
-    FROM phase2_operation_receipts
-    WHERE operation_id = ${operationId}
-  `;
-  return rows[0];
-});
-
 const countReceipts = Effect.fnUntraced(function* (operationId: OperationId) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ readonly count: number }>`
@@ -270,21 +188,14 @@ const countReceipts = Effect.fnUntraced(function* (operationId: OperationId) {
 /** Builds a fresh TaskControlService over the shared SqlClient to simulate a process restart. */
 const withFreshControlService = <A, E>(
   effect: Effect.Effect<A, E, ControlService.TaskControlService | SqlClient.SqlClient>,
-  options?: { readonly withSecretExecutor?: boolean },
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const sharedSqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
-    const deps =
-      options?.withSecretExecutor === true
-        ? Layer.mergeAll(
-            sharedSqlLayer,
-            makeTestSecretMcpExecutorLayer(),
-            makeAllowGuardLayer(),
-            makeSyntheticSecretRequestsLayer(),
-          )
-        : sharedSqlLayer;
-    return yield* effect.pipe(Effect.provide(ControlService.layer.pipe(Layer.provideMerge(deps))));
+    return yield* effect.pipe(
+      Effect.provide(
+        ControlService.layer.pipe(Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql))),
+      ),
+    );
   });
 
 const isTransactionControlSql = (query: string) =>
@@ -726,7 +637,6 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
       "reconciles UNKNOWN edge across crash/restart over shared SqlClient and rejects stale expectedLeaseGeneration with StaleLeaseError",
       () =>
         Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
           const parentId = ThreadId.make("thread-parent-dag");
           const childA = ThreadId.make("thread-child-dag-a");
           const childB = ThreadId.make("thread-child-dag-b");
@@ -739,8 +649,8 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
             edgeId: edgeA,
             parentThreadId: parentId,
             childThreadId: childA,
-            leaseGeneration: 1,
-            state: "ACTIVE",
+            leaseGeneration: 2,
+            state: "UNKNOWN",
           });
           yield* seedParentEdge({
             edgeId: edgeB,
@@ -750,36 +660,16 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
             state: "COMPLETED",
           });
 
-          yield* withFreshControlService(
-            Effect.gen(function* () {
-              const preCrash = yield* ControlService.TaskControlService;
-              const advanced = yield* preCrash.advanceLease({
-                edgeId: edgeA,
-                expectedLeaseGeneration: LeaseGeneration.make(1),
-                effectClass: "READ_ONLY",
-              });
-              assert.strictEqual(advanced.leaseGeneration, LeaseGeneration.make(2));
-
-              // Seed a pre-crash receipt at stale generation 1 so we verify stale callers cannot adopt it.
-              yield* preCrash.recordReceipt({
-                receipt: {
-                  operationId: opStale,
-                  threadId: childA,
-                  leaseGeneration: LeaseGeneration.make(1),
-                  effectClass: "READ_ONLY",
-                  outcomeHash: "sha256:stale-pre-crash-receipt",
-                  receiptProvenance: "worker:pre-crash",
-                  committedAt: DateTime.formatIso(yield* DateTime.now),
-                },
-              });
-            }),
-          );
-
-          yield* sql`
-            UPDATE phase2_parent_edges
-            SET state = 'UNKNOWN'
-            WHERE edge_id = ${edgeA}
-          `;
+          // A receipt from the stale generation, so we verify stale callers cannot adopt it.
+          yield* seedReceipt({
+            operationId: opStale,
+            threadId: childA,
+            leaseGeneration: LeaseGeneration.make(1),
+            effectClass: "READ_ONLY",
+            outcomeHash: "sha256:stale-pre-crash-receipt",
+            receiptProvenance: "worker:pre-crash",
+            committedAt: DateTime.formatIso(yield* DateTime.now),
+          });
 
           yield* withFreshControlService(
             Effect.gen(function* () {
@@ -849,114 +739,6 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
           );
         }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
     );
-
-    it.effect(
-      "advanceLease atomically increments lease_generation in SQLite and rejects stale concurrent callers with StaleLeaseError",
-      () =>
-        Effect.gen(function* () {
-          const control = yield* ControlService.TaskControlService;
-          const edgeId = ParentEdgeId.make("edge-cas-lease");
-
-          yield* seedParentEdge({
-            edgeId,
-            parentThreadId: ThreadId.make("thread-parent-cas"),
-            childThreadId: ThreadId.make("thread-child-cas"),
-            leaseGeneration: 1,
-            state: "ACTIVE",
-          });
-
-          const step1 = yield* control.advanceLease({
-            edgeId,
-            expectedLeaseGeneration: LeaseGeneration.make(1),
-            effectClass: "READ_ONLY",
-          });
-          assert.strictEqual(step1.edgeId, edgeId);
-          assert.strictEqual(step1.leaseGeneration, LeaseGeneration.make(2));
-          assert.strictEqual((yield* readParentEdge(edgeId))?.lease_generation, 2);
-
-          const step2 = yield* control.advanceLease({
-            edgeId,
-            expectedLeaseGeneration: LeaseGeneration.make(2),
-            effectClass: "LOCAL_REVERSIBLE",
-          });
-          assert.strictEqual(step2.leaseGeneration, LeaseGeneration.make(3));
-          assert.strictEqual((yield* readParentEdge(edgeId))?.lease_generation, 3);
-
-          const externalRefused = expectNeedsHumanReconcile(
-            yield* control
-              .advanceLease({
-                edgeId,
-                expectedLeaseGeneration: LeaseGeneration.make(3),
-                effectClass: "EXTERNAL_SIDE_EFFECT",
-              })
-              .pipe(Effect.flip),
-          );
-          assert.strictEqual(externalRefused.edgeId, edgeId);
-          assert.strictEqual(externalRefused.effectClass, "EXTERNAL_SIDE_EFFECT");
-          assert.strictEqual((yield* readParentEdge(edgeId))?.lease_generation, 3);
-
-          const startGate = yield* Deferred.make<void>();
-          const raceFiber = yield* Effect.forkChild(
-            Effect.all(
-              Array.from({ length: 4 }, () =>
-                Deferred.await(startGate).pipe(
-                  Effect.andThen(
-                    Effect.exit(
-                      control.advanceLease({
-                        edgeId,
-                        expectedLeaseGeneration: LeaseGeneration.make(3),
-                        effectClass: "READ_ONLY",
-                      }),
-                    ),
-                  ),
-                ),
-              ),
-              { concurrency: "unbounded" },
-            ),
-          );
-          yield* Deferred.succeed(startGate, undefined);
-          const outcomes = yield* Fiber.join(raceFiber);
-
-          const successes = outcomes.filter(Exit.isSuccess);
-          const failures = outcomes.filter(Exit.isFailure);
-
-          assert.strictEqual(successes.length, 1);
-          assert.strictEqual(successes[0]?.value.leaseGeneration, LeaseGeneration.make(4));
-          assert.strictEqual(failures.length, 3);
-          for (const failed of failures) {
-            const err = Cause.squash(failed.cause);
-            assert.instanceOf(err, StaleLeaseError);
-            assert.strictEqual(err.edgeId, edgeId);
-            assert.strictEqual(err.expectedGeneration, LeaseGeneration.make(3));
-            assert.strictEqual(err.actualGeneration, LeaseGeneration.make(4));
-          }
-
-          assert.strictEqual((yield* readParentEdge(edgeId))?.lease_generation, 4);
-
-          yield* withFreshControlService(
-            Effect.gen(function* () {
-              const restarted = yield* ControlService.TaskControlService;
-              const staleAfterRestart = expectStaleLease(
-                yield* restarted
-                  .advanceLease({
-                    edgeId,
-                    expectedLeaseGeneration: LeaseGeneration.make(3),
-                    effectClass: "READ_ONLY",
-                  })
-                  .pipe(Effect.flip),
-              );
-              assert.strictEqual(staleAfterRestart.actualGeneration, LeaseGeneration.make(4));
-
-              const nextAfterRestart = yield* restarted.advanceLease({
-                edgeId,
-                expectedLeaseGeneration: LeaseGeneration.make(4),
-                effectClass: "READ_ONLY",
-              });
-              assert.strictEqual(nextAfterRestart.leaseGeneration, LeaseGeneration.make(5));
-            }),
-          );
-        }).pipe(Effect.provide(makeControlLayer())),
-    );
   });
 
   describe("D1-03: Edge Case 1 — Lost Ack on EXTERNAL_SIDE_EFFECT or Ambiguous Workspace", () => {
@@ -993,21 +775,6 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
           assert.strictEqual(persisted.state, "NEEDS_HUMAN_RECONCILE");
           assert.strictEqual(persisted.lease_generation, 3);
           assert.strictEqual(yield* countReceipts(operationId), 0);
-
-          yield* withFreshControlService(
-            Effect.gen(function* () {
-              const restarted = yield* ControlService.TaskControlService;
-              const blockedLeaseBump = yield* restarted
-                .advanceLease({
-                  edgeId,
-                  expectedLeaseGeneration: LeaseGeneration.make(3),
-                  effectClass: "READ_ONLY",
-                })
-                .pipe(Effect.flip);
-              assert.strictEqual(blockedLeaseBump._tag, "NeedsHumanReconcileError");
-              assert.strictEqual((yield* readParentEdge(edgeId))?.lease_generation, 3);
-            }),
-          );
         }).pipe(Effect.provide(makeControlLayer())),
     );
 
@@ -1071,69 +838,9 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
 
   describe("D1-04: Edge Case 1 — Receipt-First Adopt & Safe READ_ONLY Fenced Retry", () => {
     it.effect(
-      "recordReceipt persists (operationId, outcomeHash, receiptProvenance) idempotently across restarts",
-      () =>
-        Effect.gen(function* () {
-          const control = yield* ControlService.TaskControlService;
-          const operationId = OperationId.make("op-d1-04-idempotent");
-          const committedAt = DateTime.formatIso(yield* DateTime.now);
-          const originalReceipt: OperationReceipt = {
-            operationId,
-            threadId: ThreadId.make("thread-d1-04-receipt"),
-            leaseGeneration: LeaseGeneration.make(2),
-            effectClass: "EXTERNAL_SIDE_EFFECT",
-            outcomeHash: "sha256:original-outcome-hash-111",
-            receiptProvenance: "mcp:artifact-upload:tx-001",
-            committedAt,
-          };
-
-          const first = yield* control.recordReceipt({ receipt: originalReceipt });
-          assert.strictEqual(first.recorded, true);
-          assert.deepStrictEqual(first.receipt, originalReceipt);
-
-          const persistedRow = yield* readReceiptRow(operationId);
-          assert.isDefined(persistedRow);
-          assert.strictEqual(persistedRow.operation_id, operationId);
-          assert.strictEqual(persistedRow.thread_id, originalReceipt.threadId);
-          assert.strictEqual(persistedRow.lease_generation, 2);
-          assert.strictEqual(persistedRow.effect_class, "EXTERNAL_SIDE_EFFECT");
-          assert.strictEqual(persistedRow.outcome_hash, originalReceipt.outcomeHash);
-          assert.strictEqual(persistedRow.committed_at, committedAt);
-          assert.include(persistedRow.provenance_json, originalReceipt.receiptProvenance);
-
-          yield* TestClock.adjust("5 seconds");
-          const conflictingReceipt: OperationReceipt = {
-            ...originalReceipt,
-            outcomeHash: "sha256:conflicting-overwrite-999",
-            receiptProvenance: "mcp:tampered-duplicate",
-            committedAt: DateTime.formatIso(yield* DateTime.now),
-          };
-          const second = yield* control.recordReceipt({ receipt: conflictingReceipt });
-          assert.strictEqual(second.recorded, false);
-          assert.deepStrictEqual(second.receipt, originalReceipt);
-          assert.strictEqual(yield* countReceipts(operationId), 1);
-          assert.strictEqual(
-            (yield* readReceiptRow(operationId))?.outcome_hash,
-            originalReceipt.outcomeHash,
-          );
-
-          yield* withFreshControlService(
-            Effect.gen(function* () {
-              const restarted = yield* ControlService.TaskControlService;
-              const third = yield* restarted.recordReceipt({ receipt: conflictingReceipt });
-              assert.strictEqual(third.recorded, false);
-              assert.deepStrictEqual(third.receipt, originalReceipt);
-              assert.strictEqual(yield* countReceipts(operationId), 1);
-            }),
-          );
-        }).pipe(Effect.provide(makeControlLayer())),
-    );
-
-    it.effect(
       "reconcileEdge probes durable receipts first and returns ADOPTED with adoptedReceipt and 0 lease increments",
       () =>
         Effect.gen(function* () {
-          const control = yield* ControlService.TaskControlService;
           const parentId = ThreadId.make("thread-parent-d1-04-adopt");
           const extEdgeId = ParentEdgeId.make("edge-d1-04-adopt-ext");
           const extChildId = ThreadId.make("thread-child-d1-04-adopt-ext");
@@ -1176,8 +883,8 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
             receiptProvenance: "checkpoint:local:committed",
             committedAt: DateTime.formatIso(yield* DateTime.now),
           };
-          assert.isTrue((yield* control.recordReceipt({ receipt: extReceipt })).recorded);
-          assert.isTrue((yield* control.recordReceipt({ receipt: localReceipt })).recorded);
+          yield* seedReceipt(extReceipt);
+          yield* seedReceipt(localReceipt);
 
           yield* withFreshControlService(
             Effect.gen(function* () {
@@ -1297,268 +1004,6 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
     );
   });
 
-  describe("execSecretMcp: Host-Secret Stdio Isolation", () => {
-    it.effect(
-      "rejects invalid/unauthorized secret refs and policy denials with AuthorityDeniedError without leaking secret material",
-      () =>
-        Effect.gen(function* () {
-          const control = yield* ControlService.TaskControlService;
-          const parentId = ThreadId.make("thread-parent-mcp-sec");
-          const authorizedChild = ThreadId.make("thread-child-mcp-authorized");
-          const deniedChild = ThreadId.make("thread-child-mcp-guard-denied");
-          const validSecretRef = SecretRef.make("secret-ref:0123456789abcdef0123456789abcdef");
-
-          yield* seedParentEdge({
-            edgeId: ParentEdgeId.make("edge-mcp-authorized"),
-            parentThreadId: parentId,
-            childThreadId: authorizedChild,
-            leaseGeneration: 2,
-            state: "ACTIVE",
-            authority: makeAuthority({
-              explicitWorkspaceGrants: ["/repo/apps/server"],
-              activeGuardPolicy: "allow",
-              childCeiling: "auto-accept-edits",
-              worktreeLease: "/repo/apps/server",
-              leaseGeneration: 2,
-            }),
-          });
-          yield* seedParentEdge({
-            edgeId: ParentEdgeId.make("edge-mcp-denied"),
-            parentThreadId: parentId,
-            childThreadId: deniedChild,
-            leaseGeneration: 1,
-            state: "ACTIVE",
-            authority: makeAuthority({
-              explicitWorkspaceGrants: ["/repo/apps/server"],
-              activeGuardPolicy: "deny",
-              childCeiling: "full-access",
-              worktreeLease: "/repo/apps/server",
-              leaseGeneration: 1,
-            }),
-          });
-
-          const baseline = yield* control.execSecretMcp({
-            threadId: authorizedChild,
-            serverName: "ci-tools-mcp",
-            toolName: "read_build_status",
-            secretRefs: [validSecretRef],
-            operationId: OperationId.make("op-mcp-baseline-ok"),
-            effectClass: "READ_ONLY",
-          });
-          assert.strictEqual(baseline.operationId, OperationId.make("op-mcp-baseline-ok"));
-
-          const rawSecretSentinel = "sk-live-secret-sentinel-9f8e7d6c";
-          const rawRefOp = OperationId.make("op-mcp-raw-secret-ref");
-          const rawRefErr = expectAuthorityDenied(
-            yield* control
-              .execSecretMcp({
-                threadId: authorizedChild,
-                serverName: "ci-tools-mcp",
-                toolName: "read_build_status",
-                secretRefs: [SecretRef.make(rawSecretSentinel)],
-                operationId: rawRefOp,
-                effectClass: "READ_ONLY",
-              })
-              .pipe(Effect.flip),
-          );
-          assert.notInclude(rawRefErr.message, rawSecretSentinel);
-          assert.notInclude(rawRefErr.reason, rawSecretSentinel);
-          assert.notInclude(rawRefErr.action, rawSecretSentinel);
-          assert.notInclude(JSON.stringify(rawRefErr), "secret-sentinel");
-          assert.strictEqual(yield* countReceipts(rawRefOp), 0);
-
-          const traversalRef = "secret-ref:../../etc/shadow";
-          const traversalOp = OperationId.make("op-mcp-traversal-ref");
-          const traversalErr = yield* control
-            .execSecretMcp({
-              threadId: authorizedChild,
-              serverName: "ci-tools-mcp",
-              toolName: "read_build_status",
-              secretRefs: [SecretRef.make(traversalRef)],
-              operationId: traversalOp,
-              effectClass: "READ_ONLY",
-            })
-            .pipe(Effect.flip);
-          assert.strictEqual(traversalErr._tag, "AuthorityDeniedError");
-          assert.notInclude(JSON.stringify(traversalErr), "../../etc/shadow");
-          assert.strictEqual(yield* countReceipts(traversalOp), 0);
-
-          const emptyRefsOp = OperationId.make("op-mcp-empty-refs");
-          const emptyRefsErr = yield* control
-            .execSecretMcp({
-              threadId: authorizedChild,
-              serverName: "ci-tools-mcp",
-              toolName: "read_build_status",
-              secretRefs: [],
-              operationId: emptyRefsOp,
-              effectClass: "READ_ONLY",
-            })
-            .pipe(Effect.flip);
-          assert.strictEqual(emptyRefsErr._tag, "AuthorityDeniedError");
-          assert.strictEqual(yield* countReceipts(emptyRefsOp), 0);
-
-          const guardDeniedOp = OperationId.make("op-mcp-guard-denied");
-          const guardDeniedErr = yield* control
-            .execSecretMcp({
-              threadId: deniedChild,
-              serverName: "ci-tools-mcp",
-              toolName: "read_build_status",
-              secretRefs: [validSecretRef],
-              operationId: guardDeniedOp,
-              effectClass: "READ_ONLY",
-            })
-            .pipe(Effect.flip);
-          assert.strictEqual(guardDeniedErr._tag, "AuthorityDeniedError");
-          assert.strictEqual(yield* countReceipts(guardDeniedOp), 0);
-
-          const unregisteredOp = OperationId.make("op-mcp-unregistered");
-          const unregisteredErr = yield* control
-            .execSecretMcp({
-              threadId: ThreadId.make("thread-unregistered-mcp"),
-              serverName: "ci-tools-mcp",
-              toolName: "read_build_status",
-              secretRefs: [validSecretRef],
-              operationId: unregisteredOp,
-              effectClass: "READ_ONLY",
-            })
-            .pipe(Effect.flip);
-          assert.strictEqual(unregisteredErr._tag, "AuthorityDeniedError");
-          assert.strictEqual(yield* countReceipts(unregisteredOp), 0);
-
-          for (const ownerTool of ["secrets_access", "git_push_pr"] as const) {
-            const ownerToolOp = OperationId.make(`op-mcp-owner-${ownerTool}`);
-            const ownerToolErr = yield* control
-              .execSecretMcp({
-                threadId: authorizedChild,
-                serverName: "ci-tools-mcp",
-                toolName: ownerTool,
-                secretRefs: [validSecretRef],
-                operationId: ownerToolOp,
-                effectClass: "EXTERNAL_SIDE_EFFECT",
-              })
-              .pipe(Effect.flip);
-            assert.strictEqual(ownerToolErr._tag, "AuthorityDeniedError", ownerTool);
-            assert.strictEqual(yield* countReceipts(ownerToolOp), 0);
-          }
-        }).pipe(Effect.provide(makeControlLayerWithSecretExecutor())),
-    );
-
-    it.effect(
-      "fails closed with AuthorityDeniedError and zero receipts when no SecretMcpExecutor is configured",
-      () =>
-        Effect.gen(function* () {
-          const control = yield* ControlService.TaskControlService;
-          const parentId = ThreadId.make("thread-parent-mcp-no-exec");
-          const childId = ThreadId.make("thread-child-mcp-no-exec");
-          const opId = OperationId.make("op-mcp-no-executor");
-
-          yield* seedParentEdge({
-            edgeId: ParentEdgeId.make("edge-mcp-no-exec"),
-            parentThreadId: parentId,
-            childThreadId: childId,
-            leaseGeneration: 1,
-            state: "ACTIVE",
-          });
-
-          const denied = expectAuthorityDenied(
-            yield* control
-              .execSecretMcp({
-                threadId: childId,
-                serverName: "ci-tools-mcp",
-                toolName: "read_build_status",
-                secretRefs: [SecretRef.make("secret-ref:0123456789abcdef0123456789abcdef")],
-                operationId: opId,
-                effectClass: "READ_ONLY",
-              })
-              .pipe(Effect.flip),
-          );
-          assert.strictEqual(denied.action, "secrets_access");
-          assert.strictEqual(yield* countReceipts(opId), 0);
-        }).pipe(Effect.provide(makeControlLayer())),
-    );
-
-    it.effect(
-      "authorized execSecretMcp records a deterministic OperationReceipt in phase2_operation_receipts without leaking secret material",
-      () =>
-        Effect.gen(function* () {
-          const secretHexToken = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
-          const secretRef = SecretRef.make(`secret-ref:${secretHexToken}`);
-          const parentId = ThreadId.make("thread-parent-mcp-ok");
-          const childId = ThreadId.make("thread-child-mcp-ok");
-          const operationId = OperationId.make("op-mcp-deterministic-1");
-
-          const runIsolatedExec = Effect.gen(function* () {
-            const control = yield* ControlService.TaskControlService;
-            yield* seedParentEdge({
-              edgeId: ParentEdgeId.make("edge-mcp-ok"),
-              parentThreadId: parentId,
-              childThreadId: childId,
-              leaseGeneration: 3,
-              state: "ACTIVE",
-              authority: makeAuthority({
-                explicitWorkspaceGrants: ["/repo/apps/server"],
-                activeGuardPolicy: "allow",
-                childCeiling: "auto-accept-edits",
-                worktreeLease: "/repo/apps/server",
-                leaseGeneration: 3,
-              }),
-            });
-
-            const first = yield* control.execSecretMcp({
-              threadId: childId,
-              serverName: "release-status-mcp",
-              toolName: "inspect_release",
-              secretRefs: [secretRef],
-              operationId,
-              effectClass: "READ_ONLY",
-            });
-            assert.strictEqual(first.operationId, operationId);
-            assert.strictEqual(first.receipt.operationId, operationId);
-            assert.strictEqual(first.receipt.threadId, childId);
-            assert.strictEqual(first.receipt.leaseGeneration, LeaseGeneration.make(3));
-            assert.strictEqual(first.receipt.effectClass, "READ_ONLY");
-            assert.isAbove(first.receipt.outcomeHash.length, 0);
-            assert.isAbove(first.receipt.receiptProvenance.length, 0);
-            assert.notInclude(JSON.stringify(first), secretHexToken);
-
-            const persistedRow = yield* readReceiptRow(operationId);
-            assert.isDefined(persistedRow);
-            assert.strictEqual(persistedRow.operation_id, operationId);
-            assert.strictEqual(persistedRow.thread_id, childId);
-            assert.strictEqual(persistedRow.lease_generation, 3);
-            assert.strictEqual(persistedRow.effect_class, "READ_ONLY");
-            assert.strictEqual(persistedRow.outcome_hash, first.receipt.outcomeHash);
-            assert.strictEqual(persistedRow.committed_at, first.receipt.committedAt);
-            assert.notInclude(persistedRow.outcome_hash, secretHexToken);
-            assert.notInclude(persistedRow.provenance_json, secretHexToken);
-
-            const replayed = yield* withFreshControlService(
-              Effect.gen(function* () {
-                const restarted = yield* ControlService.TaskControlService;
-                return yield* restarted.execSecretMcp({
-                  threadId: childId,
-                  serverName: "release-status-mcp",
-                  toolName: "inspect_release",
-                  secretRefs: [secretRef],
-                  operationId,
-                  effectClass: "READ_ONLY",
-                });
-              }),
-              { withSecretExecutor: true },
-            );
-            assert.deepStrictEqual(replayed.receipt, first.receipt);
-            assert.strictEqual(yield* countReceipts(operationId), 1);
-
-            return first.receipt;
-          }).pipe(Effect.provide(makeControlLayerWithSecretExecutor()));
-
-          const receiptRun1 = yield* runIsolatedExec;
-          const receiptRun2 = yield* runIsolatedExec;
-          assert.strictEqual(receiptRun1.outcomeHash, receiptRun2.outcomeHash);
-        }),
-    );
-  });
-
   describe("P-02: Bounded SQL Statement Invariant", () => {
     it.effect(
       "reconcileEdge executes bounded indexed lookups across 10 vs 500 seeded rows with zero full-table scans",
@@ -1628,16 +1073,14 @@ describe("Phase 2 Pod A — TaskControlService Iron Cage", () => {
               const retryEdgeId = ParentEdgeId.make(`edge-p02-${rowCount - 2}`);
               const retryOpId = OperationId.make(`op-p02-missing-${rowCount - 2}`);
 
-              yield* control.recordReceipt({
-                receipt: {
-                  operationId: adoptedOpId,
-                  threadId: ThreadId.make(`thread-child-p02-${rowCount - 1}`),
-                  leaseGeneration: LeaseGeneration.make(1),
-                  effectClass: "EXTERNAL_SIDE_EFFECT",
-                  outcomeHash: `sha256:target-${rowCount}`,
-                  receiptProvenance: "p02:target-receipt",
-                  committedAt: nowIso,
-                },
+              yield* seedReceipt({
+                operationId: adoptedOpId,
+                threadId: ThreadId.make(`thread-child-p02-${rowCount - 1}`),
+                leaseGeneration: LeaseGeneration.make(1),
+                effectClass: "EXTERNAL_SIDE_EFFECT",
+                outcomeHash: `sha256:target-${rowCount}`,
+                receiptProvenance: "p02:target-receipt",
+                committedAt: nowIso,
               });
 
               const trace = makeSqlQueryTrace();

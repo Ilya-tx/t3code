@@ -1,14 +1,15 @@
-import { threadFollowsConnection } from "@t3tools/client-runtime/state/models";
 import { createFileRoute } from "@tanstack/react-router";
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 
+import { ProviderSettingsPanel } from "../components/settings/ProviderSettingsPanel";
+import type { AccountPoolThread } from "../phase2/failover/accountPoolInstances";
 import {
-  type AccountPoolThread,
-  ProviderSettingsPanel,
-} from "../components/settings/ProviderSettingsPanel";
+  SettingsLoadingNotice,
+  SettingsPageContainer,
+} from "../components/settings/settingsLayout";
 import { useSettingsScope } from "../components/settings/SettingsScopeContext";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 import { useThreadShell } from "../state/entities";
@@ -18,7 +19,7 @@ const decodeProviderInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
 
 function SettingsProvidersRoute() {
   const target = Route.useSearch();
-  const { environment, scope } = useSettingsScope();
+  const { environment, scope, configPending } = useSettingsScope();
   const gt = useGT();
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
   // Only the saved server thread Settings opened over, in this environment; never a draft.
@@ -29,6 +30,13 @@ function SettingsProvidersRoute() {
       ? shownTarget.threadRef
       : null;
   const shell = useThreadShell(shownRef);
+  if (!environment && configPending) {
+    return (
+      <SettingsPageContainer>
+        <SettingsLoadingNotice />
+      </SettingsPageContainer>
+    );
+  }
   if (!environment) {
     return (
       <p className="p-8 text-sm text-muted-foreground">
@@ -56,10 +64,6 @@ function SettingsProvidersRoute() {
           environmentId: shell.environmentId,
           threadId: shell.id,
           projectId: shell.projectId,
-          idle:
-            !threadFollowsConnection(shell) &&
-            (shell.runtime?.activeRunId ?? null) === null &&
-            (shell.limitRecovery ?? null) === null,
           activeInstanceId: shell.runtime?.providerInstanceId ?? shell.modelSelection.instanceId,
         }
       : undefined;

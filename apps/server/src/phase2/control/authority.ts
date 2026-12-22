@@ -4,7 +4,6 @@ import {
   LeaseGeneration,
   type OwnerOnlyAction,
   type ParentEdgeState,
-  type SecretRef,
   type ThreadId,
 } from "@t3tools/contracts";
 
@@ -18,8 +17,6 @@ const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
 ];
 
 const ACTIVE_APPROVAL_EDGE_STATES = new Set<ParentEdgeState>(["ACTIVE", "ADOPTED", "RETRY_FENCED"]);
-
-const SECRET_REF_PATTERN = /^secret-ref:[0-9a-f]{32}$/;
 
 const OWNER_ONLY_PATTERNS: ReadonlyArray<readonly [OwnerOnlyAction, RegExp]> = [
   [
@@ -114,9 +111,6 @@ export const findOwnerOnlyAction = (
   }
   return undefined;
 };
-
-export const areSecretRefsValid = (secretRefs: ReadonlyArray<SecretRef>): boolean =>
-  secretRefs.length > 0 && secretRefs.every((ref) => SECRET_REF_PATTERN.test(ref));
 
 const intersectScopePair = (a: string, b: string): string | undefined => {
   if (findOwnerOnlyAction([a, b]) !== undefined) return undefined;

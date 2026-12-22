@@ -2,9 +2,11 @@ import { expect, it, vi } from "vite-plus/test";
 import { DEFAULT_READ_ALOUD_SETTINGS, EnvironmentId } from "@t3tools/contracts";
 import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
 import {
+  appleSystemSpeechRate,
   createReadAloudController,
   createReadAloudWarmup,
   createTimedWords,
+  isAppleWebKit,
   readAloudButtonAction,
   type SpeechPlayback,
   type SpokenWord,
@@ -729,7 +731,9 @@ it("reads only the finished sentences of a reply still being written, then on fr
   const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
   const sofar = "**Done.** Next one. Thi";
   const until = sofar.indexOf(" Thi");
-  const first = controller.start("1", sofar, settings, undefined, false, undefined, { until });
+  const first = controller.start("1", sofar, settings, undefined, false, undefined, undefined, {
+    until,
+  });
   await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
   // The bold mark is read as the reply shows it, not cut in half.
   expect(texts).toEqual(["Done. Next one."]);
@@ -739,7 +743,7 @@ it("reads only the finished sentences of a reply still being written, then on fr
   expect(controller.getSnapshot().status).toBe("idle");
 
   const whole = "**Done.** Next one. Third and last.";
-  const rest = controller.start("1", whole, settings, until, true, undefined, {
+  const rest = controller.start("1", whole, settings, until, true, undefined, undefined, {
     until: whole.length,
   });
   await vi.waitFor(() => expect(texts).toHaveLength(2));
@@ -749,7 +753,7 @@ it("reads only the finished sentences of a reply still being written, then on fr
   await rest;
 
   // Nothing is read past the end of what is finished.
-  await controller.start("1", whole, settings, whole.length, true, undefined, {
+  await controller.start("1", whole, settings, whole.length, true, undefined, undefined, {
     until: whole.length,
   });
   expect(texts).toHaveLength(2);
@@ -760,7 +764,7 @@ it("follows a rewrite's words in the reply as shown, and reads from a place pick
   const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
   const shown = "## Done\n\nI fixed `speech.ts` today.";
   const prose = "I fixed the speech file today.";
-  void controller.start("1", prose, settings, undefined, false, undefined, { shown });
+  void controller.start("1", prose, settings, undefined, false, undefined, undefined, { shown });
   await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
   expect(texts).toEqual([prose]);
   // Renderers align what they show with the reply, not with the words heard.
@@ -808,4 +812,57 @@ it("tells its stop listeners about each stop, not about a reading that ends or i
   unsubscribe();
   controller.stop();
   expect(stops).toHaveBeenCalledOnce();
+});
+
+it("keeps reading for the reply's host when a reading jumps to another place", async () => {
+  const spoken: string[] = [];
+  const controller = createReadAloudController(async (text) => {
+    spoken.push(text);
+    return {
+      play: async () => {},
+      pause: () => {},
+      stop: () => {},
+      finished: new Promise(() => {}),
+    };
+  });
+  const playing = () =>
+    new Promise<void>((resolve) => {
+      const unsubscribe = controller.subscribe(() => {
+        if (controller.getSnapshot().status !== "playing") return;
+        unsubscribe();
+        resolve();
+      });
+    });
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "system" as const };
+  const markdown = "Intro.\n\nOpen C:\\work\\a.ts:3 now.";
+  void controller.toggle("1", markdown, settings, { windowsDrivePaths: false });
+  await playing();
+  void controller.jump("1", markdown.indexOf("Open"));
+  await playing();
+  expect(spoken).toEqual(["Intro.\nOpen C:\\work\\a.ts:3 now.", "Open C:\\work\\a.ts:3 now."]);
+  controller.stop();
+});
+
+it("scales Apple system speech rates above 1x and detects Apple WebKit user agents", () => {
+  expect(appleSystemSpeechRate(0.75)).toBe(0.75);
+  expect(appleSystemSpeechRate(1)).toBe(1);
+  expect(appleSystemSpeechRate(1.5)).toBeCloseTo(1.1667, 4);
+  expect(appleSystemSpeechRate(4)).toBe(2);
+
+  for (const ua of [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1",
+  ]) {
+    expect(isAppleWebKit(ua)).toBe(true);
+  }
+
+  for (const ua of [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) T3Code/0.1.16 Chrome/134.0.6998.179 Electron/35.1.3 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+  ]) {
+    expect(isAppleWebKit(ua)).toBe(false);
+  }
 });

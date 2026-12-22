@@ -14,7 +14,7 @@ import { Phase2SearchToolkit } from "../mcp/toolkits/phase2Search/tools.ts";
 import * as AutomationService from "./automation/service.ts";
 import * as ControlService from "./control/service.ts";
 import * as FailoverService from "./failover/service.ts";
-import * as SearchService from "./search/service.ts";
+import * as SessionSearch from "./search/service.ts";
 
 // Reuse the server's running Phase 2 service when present so MCP calls share caches and queues,
 // while standalone McpHttpServer.layerTools harnesses can build them lazily from SqlClient.
@@ -30,7 +30,7 @@ const provideIfMissing = <I, S, E, RIn>(
 
 export const layerServices = Layer.mergeAll(
   provideIfMissing(ControlService.TaskControlService, ControlService.layer),
-  provideIfMissing(SearchService.ScopedSearchService, SearchService.layer),
+  provideIfMissing(SessionSearch.SessionSearch, SessionSearch.layer),
   provideIfMissing(FailoverService.AccountFailoverService, FailoverService.layer),
   provideIfMissing(AutomationService.AutomationTriggerService, AutomationService.layer),
 );

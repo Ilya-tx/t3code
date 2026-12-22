@@ -167,4 +167,34 @@ describe("scheduled task schedule calculation", () => {
       }).selectedSlot,
     ).toBeNull();
   });
+
+  it("keeps only the newest 256 fixed-time slots of a long backlog", () => {
+    const at = (year: number, month: number, day: number, hour: number) =>
+      DateTime.makeZonedUnsafe(
+        { year, month, day, hour, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+    const iso = (value: DateTime.DateTime) => DateTime.formatIso(DateTime.toUtc(value));
+    const now = at(2026, 6, 1, 12);
+    const graceMs = 40 * 365 * 24 * 60 * 60 * 1_000;
+
+    const daily = computeMissedSlots({
+      schedule: { type: "fixed_time", timeOfDay: "09:00" },
+      dueAt: at(2025, 7, 1, 9),
+      now,
+      graceMs,
+    });
+    expect(daily).toHaveLength(256);
+    expect(daily.at(-1)).toBe(iso(at(2026, 6, 1, 9)));
+
+    const mondays = computeMissedSlots({
+      schedule: { type: "fixed_time", timeOfDay: "09:00", weekdays: [1] },
+      dueAt: at(1995, 1, 2, 9),
+      now,
+      graceMs,
+    });
+    expect(mondays).toHaveLength(256);
+    expect(mondays[0]).toBe(iso(at(2021, 7, 12, 9)));
+    expect(mondays.at(-1)).toBe(iso(at(2026, 6, 1, 9)));
+  });
 });

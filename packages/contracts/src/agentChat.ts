@@ -15,7 +15,6 @@ import { THREAD_TAG_MAX_LENGTH } from "./threadTags.ts";
 export const BOARD_SNAPSHOT_PATH = "/api/board/snapshot";
 export const BOARD_STREAM_PATH = "/api/board/stream";
 export const BOARD_POST_PATH = "/api/board/post";
-export const BOARD_REGISTER_PATH = "/api/board/register";
 
 export const AgentOrgTier = Schema.Literals([
   "chief-orch",
@@ -263,20 +262,6 @@ export const BoardPostResponse = Schema.Struct({
   cursor: NonNegativeInt,
 });
 export type BoardPostResponse = typeof BoardPostResponse.Type;
-
-export const BoardRegisterSourceRequest = Schema.Struct({
-  path: TrimmedNonEmptyString.check(Schema.isMaxLength(500)),
-  kind: Schema.Literals(["warroom", "handoff"]),
-  mission: Schema.optional(Schema.String.check(Schema.isMaxLength(120))),
-  label: Schema.optional(Schema.String.check(Schema.isMaxLength(160))),
-});
-export type BoardRegisterSourceRequest = typeof BoardRegisterSourceRequest.Type;
-
-export const BoardRegisterSourceResponse = Schema.Struct({
-  ok: Schema.Literal(true),
-  source: BoardRegisteredSource,
-});
-export type BoardRegisterSourceResponse = typeof BoardRegisterSourceResponse.Type;
 
 export const BoardStreamEvent = Schema.Union([
   Schema.Struct({

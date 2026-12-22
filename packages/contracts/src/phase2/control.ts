@@ -4,7 +4,6 @@ import {
   IsoDateTime,
   NonNegativeInt,
   RuntimeRequestId,
-  SecretRef,
   ThreadId,
   TrimmedNonEmptyString,
 } from "../baseSchemas.ts";
@@ -97,17 +96,6 @@ export const ParentEdge = Schema.Struct({
 });
 export type ParentEdge = typeof ParentEdge.Type;
 
-export const RecordOperationReceiptInput = Schema.Struct({
-  receipt: OperationReceipt,
-});
-export type RecordOperationReceiptInput = typeof RecordOperationReceiptInput.Type;
-
-export const RecordOperationReceiptResult = Schema.Struct({
-  recorded: Schema.Boolean,
-  receipt: OperationReceipt,
-});
-export type RecordOperationReceiptResult = typeof RecordOperationReceiptResult.Type;
-
 export const ReconcileEdgeInput = Schema.Struct({
   edgeId: ParentEdgeId,
   operationId: Schema.optionalKey(OperationId),
@@ -146,19 +134,6 @@ export const ListReviewEdgesResult = Schema.Struct({
 });
 export type ListReviewEdgesResult = typeof ListReviewEdgesResult.Type;
 
-export const AdvanceLeaseInput = Schema.Struct({
-  edgeId: ParentEdgeId,
-  expectedLeaseGeneration: LeaseGeneration,
-  effectClass: EffectClass,
-});
-export type AdvanceLeaseInput = typeof AdvanceLeaseInput.Type;
-
-export const AdvanceLeaseResult = Schema.Struct({
-  edgeId: ParentEdgeId,
-  leaseGeneration: LeaseGeneration,
-});
-export type AdvanceLeaseResult = typeof AdvanceLeaseResult.Type;
-
 export const ApprovalResponseInput = Schema.Struct({
   parentThreadId: ThreadId,
   childThreadId: ThreadId,
@@ -175,22 +150,6 @@ export const ApprovalResponseResult = Schema.Struct({
   effectiveAuthority: EffectiveAuthority,
 });
 export type ApprovalResponseResult = typeof ApprovalResponseResult.Type;
-
-export const ExecSecretMcpInput = Schema.Struct({
-  threadId: ThreadId,
-  serverName: TrimmedNonEmptyString,
-  toolName: TrimmedNonEmptyString,
-  secretRefs: Schema.Array(SecretRef),
-  operationId: OperationId,
-  effectClass: EffectClass,
-});
-export type ExecSecretMcpInput = typeof ExecSecretMcpInput.Type;
-
-export const ExecSecretMcpResult = Schema.Struct({
-  operationId: OperationId,
-  receipt: OperationReceipt,
-});
-export type ExecSecretMcpResult = typeof ExecSecretMcpResult.Type;
 
 export class AuthorityDeniedError extends Schema.TaggedError<AuthorityDeniedError>()(
   "AuthorityDeniedError",

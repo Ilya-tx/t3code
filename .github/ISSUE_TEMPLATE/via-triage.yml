@@ -1,14 +1,13 @@
 name: Triage report
-description: Filed with `npx t3 triage`, where an agent investigated the machine. For hand-written reports use the bug report template instead.
+description: Filed with `npx t3 triage`, where a coding agent investigated the machine. For hand-written reports use the bug report template instead.
 labels:
   - via-triage
 body:
   - type: markdown
     attributes:
       value: |
-        `Ilya-tx/t3code` is an **unofficial fork** of T3 Code.
-        This structure is what `t3 triage` follows. Keep one problem per issue
-        and redact secrets and local user directory paths from anything you paste.
+        This structure is what `t3 triage` agents follow. Keep one problem per issue
+        and redact secrets and home directory paths from anything you paste.
 
   - type: textarea
     id: what-happened
@@ -38,8 +37,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: Fork release version or commit the bug happened on (not the `t3 triage` CLI version), or unknown.
-      placeholder: v0.1.16 or main @ abc1234
+      description: Version the bug happened on (not the `t3 triage` CLI version), or unknown.
+      placeholder: 0.0.33
     validations:
       required: true
 
@@ -47,8 +46,8 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, Node version, and provider CLI versions if relevant.
-      placeholder: macOS 15.3, Node 22.14, ...
+      description: OS, Node version, agent CLI versions if relevant.
+      placeholder: macOS 15.3, Node 22.6, claude 2.1.0
     validations:
       required: true
 
@@ -56,14 +55,14 @@ body:
     id: evidence
     attributes:
       label: Evidence
-      description: The most relevant log lines, trace entries, or stack traces only. Redact secrets and local paths.
+      description: The most relevant log lines, trace entries, or stack traces only. Redacted.
       render: shell
 
   - type: input
     id: related
     attributes:
       label: Related issues
-      description: Existing issues in Ilya-tx/t3code that look similar, and why this is not a duplicate.
+      description: Existing issues that look similar, and why this is not a duplicate.
 
   - type: textarea
     id: workaround
@@ -75,5 +74,5 @@ body:
     id: agent
     attributes:
       label: Filed by
-      description: Which tool and model produced this report.
-      placeholder: triage tool (model) via t3 triage
+      description: Which agent and model produced this report.
+      placeholder: claude (opus-5) via t3 triage

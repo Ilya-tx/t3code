@@ -1,5 +1,5 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
-import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
+import type { V2AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { guardInstructionParts } from "@t3tools/provider-core/server/guard";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
@@ -43,7 +43,7 @@ export interface CodexRuntimeInfo {
 /** The guard's instructions, keyed to follow T3 Code's own. */
 export const buildCodexGuardContext = (
   instructions: string,
-): Record<string, V2TurnStartParams__AdditionalContextEntry> =>
+): Record<string, V2AdditionalContextEntry> =>
   Object.fromEntries(
     guardInstructionParts(instructions, CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES).map(
       (value, index) => [
@@ -57,7 +57,7 @@ export const buildCodexGuardContext = (
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
   toolsAvailable: boolean | T3CodeToolAvailability = true,
-): Record<string, V2TurnStartParams__AdditionalContextEntry> {
+): Record<string, V2AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
   const tools = toolInstructions(availability);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.

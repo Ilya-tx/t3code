@@ -16,10 +16,7 @@ const MAX_FIXED_TIME_SCAN = MAX_MISSED_RUN_SLOTS + 64;
 // Covers the 5s scheduler tick plus minor jitter so normal on-time runs bypass missed-run handling.
 export const NORMAL_DUE_TOLERANCE_MS = 6_000;
 
-export type NonWebhookScheduledTaskSchedule = Exclude<
-  ScheduledTaskSchedule,
-  { readonly type: "webhook" }
->;
+type NonWebhookScheduledTaskSchedule = Exclude<ScheduledTaskSchedule, { readonly type: "webhook" }>;
 
 export function parseTimeOfDay(value: string): { hour: number; minute: number } | null {
   const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(value.trim());

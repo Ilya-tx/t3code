@@ -12,9 +12,9 @@ export function createPhase2FailoverCommands<R, E>(
       label: "environment-command:phase2:failover:get-status",
       tag: WS_METHODS.phase2FailoverGetStatus,
     }),
-    switchHumanAccount: createEnvironmentRpcCommand(runtime, {
-      label: "environment-command:phase2:failover:switch-human-account",
-      tag: WS_METHODS.phase2FailoverSwitchHumanAccount,
+    setPin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-command:phase2:failover:set-pin",
+      tag: WS_METHODS.phase2FailoverSetPin,
     }),
   };
 }

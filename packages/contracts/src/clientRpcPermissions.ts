@@ -33,6 +33,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Restarts the server, as an update does.
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverCheckOtlpEndpoint]: AuthSettingsWriteScope,
+  [WS_METHODS.serverSetTelemetryTier]: AuthSettingsWriteScope,
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
   // The agent's commands can read the stored key, as they can read what a sent message names.
   [WS_METHODS.secretsStorePasted]: AuthOrchestrationOperateScope,
@@ -120,11 +121,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.phase2ControlRespondApproval]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2ControlReconcileEdge]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2ControlListReviewEdges]: AuthOrchestrationReadScope,
-  [WS_METHODS.phase2SearchQueryScoped]: AuthOrchestrationReadScope,
-  [WS_METHODS.phase2SearchGrantScope]: AuthAccessWriteScope,
-  [WS_METHODS.phase2SearchReclassifyScope]: AuthSettingsWriteScope,
   [WS_METHODS.phase2FailoverGetStatus]: AuthOrchestrationReadScope,
-  [WS_METHODS.phase2FailoverSwitchHumanAccount]: AuthProvidersManageScope,
+  [WS_METHODS.phase2FailoverSetPin]: AuthProvidersManageScope,
   [WS_METHODS.phase2AutomationIngestEvent]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationReadJobMemory]: AuthOrchestrationOperateScope,
   [WS_METHODS.phase2AutomationWriteJobMemory]: AuthOrchestrationOperateScope,
@@ -165,8 +163,8 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  // Switching a thread's human account changes both provider selection and thread operation.
-  if (method === WS_METHODS.phase2FailoverSwitchHumanAccount) {
+  // Pinning a thread's account changes both provider selection and thread operation.
+  if (method === WS_METHODS.phase2FailoverSetPin) {
     return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
   }
   return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)

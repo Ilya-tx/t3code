@@ -1,15 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
 import { mSource, useMessages, T, msg, useGT } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { MessageResolver } from "~/i18n/messages";
 import {
-  type AccountEpoch,
-  type EnvironmentId,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2LimitRecoveryUpdate,
-  type ProviderDriverKind,
   type RunId,
-  type ThreadId,
 } from "@t3tools/contracts";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { deadlineStore } from "@t3tools/client-runtime/clock";
@@ -18,7 +13,7 @@ import {
   CHATGPT_USAGE_LIMIT_CODE,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
-import { ArrowRightLeftIcon, GaugeIcon } from "lucide-react";
+import { GaugeIcon } from "lucide-react";
 import { useState } from "react";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { OpenAI } from "../Icons";
@@ -27,27 +22,13 @@ import { Button, InlineButton } from "../ui/button";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { toastManager } from "../ui/toast";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
-import { renderPhase2UsageLimitBannerSlot } from "../../phase2/Phase2UiSlots";
-import { phase2BannerNoticesAtom, type Phase2BannerNotice } from "../../phase2/phase2UiState";
-import {
-  RecoveryNoticesContext,
-  useRecoveryNotices,
-  type RecoveryNoticeCommands,
-  type RecoveryNotices,
-  type RecoveryScope,
-} from "../../phase2/control/useRecoveryNotices";
 import { copyAdminRequest } from "./ThreadErrorBanner";
 
 type RecoveryProps = {
   runId: RunId;
-  environmentId?: EnvironmentId;
-  threadId?: ThreadId;
-  providerDriver?: ProviderDriverKind | null;
-  providerInstances?: RecoveryScope["providerInstances"];
-  /** Set on the server's failover continuation, which shows only the account notice. */
-  resumeEpoch?: AccountEpoch;
   errorCode: string | null;
   resetAt: string | null;
+  isRetry: boolean;
   stoppedAt: string;
   settled: boolean;
   requestPending: boolean;
@@ -95,69 +76,21 @@ function limitRecoveryScheduleState(
 export function useUsageLimitRecoveryBannerItem(
   props: RecoveryProps | null,
   providedResolve?: MessageResolver,
-  recoveryCommands?: RecoveryNoticeCommands,
 ): ComposerBannerStackItem | null {
   const currentMessages = useMessages();
   const resolve = providedResolve ?? currentMessages;
   const displayAt = props === null ? null : limitRecoveryScheduleState(props).displayAt;
   const resetPassed = useDeadlinePassed(props === null ? null : parseEpochMs(props.resetAt));
   const displayPassed = useDeadlinePassed(parseEpochMs(displayAt));
-  const phase2Notices = useAtomValue(phase2BannerNoticesAtom);
-  const recoveryNotices = useRecoveryNotices(
-    props?.environmentId !== undefined && props.threadId !== undefined
-      ? {
-          environmentId: props.environmentId,
-          threadId: props.threadId,
-          runId: props.runId,
-          providerDriver: props.providerDriver ?? null,
-          providerInstances: props.providerInstances ?? [],
-          resumeEpoch: props.resumeEpoch ?? null,
-        }
-      : null,
-    recoveryCommands,
-  );
   if (props === null) return null;
-  const runNotices = [...phase2Notices, ...recoveryNotices.notices].filter(
-    (notice) => notice.runId === props.runId,
-  );
-  if (props.resumeEpoch !== undefined && !runNotices.some((notice) => notice.kind === "failover")) {
-    return null;
-  }
-  return usageLimitRecoveryBannerItem(
-    { ...props, resetPassed, displayPassed },
-    runNotices,
-    recoveryNotices,
-    resolve,
-  );
+  return usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, resolve);
 }
 
 function usageLimitRecoveryBannerItem(
   props: RecoveryProps,
-  phase2Notices: readonly Phase2BannerNotice[],
-  recoveryNotices: RecoveryNotices,
   resolve: MessageResolver = mSource,
 ): ComposerBannerStackItem {
   const { runId, errorCode, resetAt, timestampFormat } = props;
-  // The slot renders only the reconcile row here; a failover notice replaces the whole item.
-  const phase2BannerSlot = phase2Notices.some((notice) => notice.kind === "reconcile") ? (
-    <RecoveryNoticesContext value={recoveryNotices}>
-      {renderPhase2UsageLimitBannerSlot({ runId, errorCode })}
-    </RecoveryNoticesContext>
-  ) : null;
-  const failover = phase2Notices.find((notice) => notice.kind === "failover");
-  if (failover !== undefined) {
-    return {
-      id: `usage-limit-recovery:${runId}`,
-      variant: "info",
-      group: "environment",
-      icon: <ArrowRightLeftIcon />,
-      title: resolve(msg("Switched to another account")),
-      description: resolve(
-        msg`Continuing on ${{ accountLabel: failover.accountLabel }} after a usage limit.`,
-      ),
-      ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
-    };
-  }
   const { canSchedule, resumes, displayAt } = limitRecoveryScheduleState(props);
   const resetAtMs = parseEpochMs(resetAt);
   const displayAtMs = parseEpochMs(displayAt);
@@ -174,13 +107,15 @@ function usageLimitRecoveryBannerItem(
     ? formatUpcomingTimestamp(shownAt, timestampFormat, undefined, undefined, resolve)
     : null;
   const resetDescription =
-    formattedTime !== null
-      ? resumesUpcoming
-        ? resolve(msg`Resumes ${{ time: formattedTime }}`)
-        : resetPassed
-          ? resolve(msg`Reset ${{ time: formattedTime }}`)
-          : resolve(msg`Resets ${{ time: formattedTime }}`)
-      : resolve(msg("Reset time unavailable; retry manually"));
+    props.isRetry && displayPassed
+      ? resolve(msg("Waiting to retry"))
+      : formattedTime !== null
+        ? resumesUpcoming
+          ? resolve(msg`Resumes ${{ time: formattedTime }}`)
+          : resetPassed
+            ? resolve(msg`Reset ${{ time: formattedTime }}`)
+            : resolve(msg`Resets ${{ time: formattedTime }}`)
+        : resolve(msg("Reset time unavailable; retry manually"));
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,
@@ -190,7 +125,6 @@ function usageLimitRecoveryBannerItem(
       title: resolve(msg("Usage limit reached")),
       description: resetDescription,
       actions: recoveryActions,
-      ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
     };
   }
   // OpenAI's partner guidelines specify this ChatGPT notice and its actions.
@@ -207,6 +141,9 @@ function usageLimitRecoveryBannerItem(
       : resetDescription,
     actions: (
       <>
+        {workspaceLimit && props.isRetry && resumes ? (
+          <span className="text-muted-foreground">{resetDescription}</span>
+        ) : null}
         {recoveryActions}
         {workspaceLimit ? (
           <Button size="xs" variant="ghost" onClick={copyAdminRequest}>
@@ -217,7 +154,6 @@ function usageLimitRecoveryBannerItem(
         )}
       </>
     ),
-    ...(phase2BannerSlot ? { children: phase2BannerSlot } : {}),
   };
 }
 

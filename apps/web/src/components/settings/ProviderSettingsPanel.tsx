@@ -31,7 +31,6 @@ import {
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
-  type ThreadId,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import {
@@ -109,6 +108,10 @@ import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
 import { Phase2ProviderSettingsSlot } from "../../phase2/Phase2UiSlots";
+import {
+  accountPoolInstances,
+  type AccountPoolThread,
+} from "../../phase2/failover/accountPoolInstances";
 import { ProviderSetupSection, readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
@@ -151,87 +154,6 @@ function providerInstanceName(instance: ProviderInstanceConfig): string {
     providerClients.get(instance.driver)?.label ||
     String(instance.driver)
   );
-}
-
-/** A pool label never shows an instance id or an email-like custom name. */
-function accountPoolLabel(
-  instance: ProviderInstanceConfig | undefined,
-  driver: ProviderDriverKind,
-) {
-  const custom = instance?.displayName?.trim();
-  return custom && !custom.includes("@")
-    ? custom
-    : (providerClients.get(driver)?.label ?? PROVIDER_DISPLAY_NAMES[driver] ?? String(driver));
-}
-
-/** Numbers repeated labels within a driver so two fallback names stay distinguishable. */
-function accountPoolInstances(
-  rows: ReadonlyArray<{
-    readonly instanceId: ProviderInstanceId;
-    readonly explicitInstance: ProviderInstanceConfig | undefined;
-    readonly driver: ProviderDriverKind;
-  }>,
-) {
-  const seen = new Map<string, number>();
-  return rows.map((row) => {
-    const base = accountPoolLabel(row.explicitInstance, row.driver);
-    const key = `${row.driver}\u0000${base}`;
-    const count = (seen.get(key) ?? 0) + 1;
-    seen.set(key, count);
-    return {
-      instanceId: row.instanceId,
-      driver: row.driver,
-      label: count === 1 ? base : `${base} ${count}`,
-    };
-  });
-}
-
-/** The thread an account pool describes; only a present, unarchived, unheld one is passed. */
-export interface AccountPoolThread {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-  readonly projectId: ProjectId;
-  /** Idle with no active run; otherwise its pool stays read-only. */
-  readonly idle: boolean;
-  /** The instance the thread runs on now; only its driver's pool shows. */
-  readonly activeInstanceId: ProviderInstanceId;
-}
-
-/** A thread's pool is its current driver's project-enabled instances, marked with the active one. */
-function resolveAccountPoolInstances(
-  rows: ReadonlyArray<{
-    readonly instanceId: ProviderInstanceId;
-    readonly explicitInstance: ProviderInstanceConfig | undefined;
-    readonly driver: ProviderDriverKind;
-  }>,
-  settings: UnifiedSettings,
-  poolThread: AccountPoolThread | undefined,
-) {
-  if (poolThread === undefined) {
-    return {
-      unproven: false,
-      instances: accountPoolInstances(
-        rows.filter((row) =>
-          resolveProviderInstanceEnabled(row.explicitInstance ?? { driver: row.driver }),
-        ),
-      ),
-    };
-  }
-  const enabled = rows.filter((row) =>
-    resolveProjectProviderInstanceEnabled(settings, poolThread.projectId, row.instanceId),
-  );
-  const active = enabled.find((row) => row.instanceId === poolThread.activeInstanceId);
-  // Without the thread's own instance in scope nothing proves which pin Release would move.
-  if (active === undefined) {
-    return { unproven: true, instances: [] };
-  }
-  return {
-    unproven: false,
-    instances: accountPoolInstances(enabled.filter((row) => row.driver === active.driver)).map(
-      (instance) =>
-        instance.instanceId === active.instanceId ? { ...instance, active: true } : instance,
-    ),
-  };
 }
 
 async function confirmProviderInstanceRemoval(
@@ -513,7 +435,9 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
                       className="size-3.5 shrink-0"
                       aria-hidden
                     />
-                    <span className="max-w-40 truncate">{environment.label}</span>
+                    <span dir="auto" className="max-w-40 truncate">
+                      {environment.label}
+                    </span>
                     {environment.connection.phase !== "connected" ? (
                       <ConnectionStatusDot
                         dotClassName={connectionPhaseDotClassName(environment.connection.phase)}
@@ -918,7 +842,6 @@ export function EnvironmentProviderSettings({
     }
   }
 
-  const poolInstances = resolveAccountPoolInstances(rows, settings, poolThread);
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
     selectedInstanceId === targetInstanceId &&
@@ -1269,9 +1192,9 @@ export function EnvironmentProviderSettings({
       />
       <Phase2ProviderSettingsSlot
         environmentId={environmentId}
-        readOnly={readOnly || poolThread?.idle === false || poolInstances.unproven}
+        readOnly={readOnly}
         threadId={poolThread?.threadId}
-        instances={poolInstances.instances}
+        instances={accountPoolInstances(rows, settings, poolThread)}
       />
 
       {/* The server drops text generators under a provider allow-list. */}

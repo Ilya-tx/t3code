@@ -139,19 +139,6 @@ export const boardHttpApiLayer = HttpApiBuilder.group(
             }),
           );
         }),
-      )
-      .handle(
-        "register",
-        Effect.fn("environment.board.register")(function* (args) {
-          yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
-          return yield* board.registerSource(args.payload).pipe(
-            Effect.catchTags({
-              BoardPathValidationError: () => failEnvironmentInvalidRequest("invalid_command"),
-              BoardOperationError: (error) => failEnvironmentInternal("internal_error", error),
-            }),
-          );
-        }),
       );
   }),
 );

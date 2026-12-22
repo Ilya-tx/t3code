@@ -65,7 +65,7 @@ describe("ThreadStopHooks", () => {
   );
 
   it.effect(
-    "Orchestrator signals ThreadStopHooks on thread.stop and departing handoff; run.interrupt and replay do not",
+    "Orchestrator signals ThreadStopHooks on thread.stop, departing handoff and thread.delete; run.interrupt and replay do not",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -189,6 +189,15 @@ describe("ThreadStopHooks", () => {
           afterClearedMove.thread.lastStoppedAt,
           departed.thread.lastStoppedAt,
         );
+
+        const deleteCommand = {
+          type: "thread.delete" as const,
+          commandId: CommandId.make("delete:orchestrator-stop"),
+          threadId,
+        };
+        yield* orchestrator.dispatch(deleteCommand);
+        yield* orchestrator.dispatch(deleteCommand);
+        assert.deepStrictEqual(stopped, [threadId, movedThreadId, threadId]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

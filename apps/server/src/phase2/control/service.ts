@@ -1,9 +1,4 @@
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Synchronous sha256 digest of real tool execution output avoids async overhead.
-import * as NodeCrypto from "node:crypto";
-
 import {
-  type AdvanceLeaseInput,
-  type AdvanceLeaseResult,
   type ApprovalDecisionState,
   type ApprovalResponseInput,
   type ApprovalResponseResult,
@@ -11,8 +6,6 @@ import {
   CommandId,
   EffectiveAuthority,
   EffectClass,
-  type ExecSecretMcpInput,
-  type ExecSecretMcpResult,
   LeaseGeneration,
   type ListReviewEdgesInput,
   type ListReviewEdgesResult,
@@ -22,19 +15,14 @@ import {
   type ParentEdge,
   ParentEdgeId,
   ParentEdgeState,
-  ProjectId,
   type ProviderApprovalDecision,
   type ReconcileEdgeInput,
   type ReconcileEdgeResult,
-  type RecordOperationReceiptInput,
-  type RecordOperationReceiptResult,
   ReviewEdgeSummary,
   type RuntimeRequestId,
-  type SecretRef,
   StaleLeaseError,
   TaskControlError,
   ThreadId,
-  ThreadToolOverrides,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -43,16 +31,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
-import * as Guard from "../../guard/Guard.ts";
-import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
-import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import {
-  areSecretRefsValid,
   assertCanExerciseAuthority,
   computeEffectiveAuthority,
   findOwnerOnlyAction,
@@ -62,37 +45,6 @@ import {
   isScopeWithin,
   normalizeScopePath,
 } from "./authority.ts";
-
-export class SecretMcpExecutor extends Context.Service<
-  SecretMcpExecutor,
-  {
-    readonly validateTarget?: (input: {
-      readonly threadId: ThreadId;
-      readonly projectId?: ProjectId | undefined;
-      readonly toolOverrides?: ThreadToolOverrides | undefined;
-      readonly serverName: string;
-      readonly toolName: string;
-      readonly secretRefs: ReadonlyArray<SecretRef>;
-    }) => Effect.Effect<void, AuthorityDeniedError>;
-    readonly execute: (input: {
-      readonly threadId: ThreadId;
-      readonly projectId?: ProjectId | undefined;
-      readonly toolOverrides?: ThreadToolOverrides | undefined;
-      readonly serverName: string;
-      readonly toolName: string;
-      readonly operationId: OperationId;
-      readonly effectClass: EffectClass;
-      readonly secretRefs: ReadonlyArray<SecretRef>;
-      readonly resolvedSecrets: ReadonlyMap<SecretRef, string>;
-    }) => Effect.Effect<
-      {
-        readonly output: string;
-        readonly provenance?: string;
-      },
-      AuthorityDeniedError
-    >;
-  }
->()("t3/phase2/control/service/SecretMcpExecutor") {}
 
 export class TaskControlService extends Context.Service<
   TaskControlService,
@@ -106,9 +58,6 @@ export class TaskControlService extends Context.Service<
       readonly childCeiling: string;
       readonly activeGuardPolicy?: "allow" | "ask" | "deny";
     }) => Effect.Effect<ParentEdge, TaskControlError>;
-    readonly recordReceipt: (
-      input: RecordOperationReceiptInput,
-    ) => Effect.Effect<RecordOperationReceiptResult, TaskControlError>;
     readonly reconcileEdge: (
       input: ReconcileEdgeInput,
       options?: { readonly expectedParentThreadId?: ThreadId },
@@ -116,15 +65,9 @@ export class TaskControlService extends Context.Service<
     readonly listReviewEdges: (
       input: ListReviewEdgesInput,
     ) => Effect.Effect<ListReviewEdgesResult, TaskControlError>;
-    readonly advanceLease: (
-      input: AdvanceLeaseInput,
-    ) => Effect.Effect<AdvanceLeaseResult, TaskControlError>;
     readonly respondApproval: (
       input: ApprovalResponseInput,
     ) => Effect.Effect<ApprovalResponseResult, TaskControlError>;
-    readonly execSecretMcp: (
-      input: ExecSecretMcpInput,
-    ) => Effect.Effect<ExecSecretMcpResult, TaskControlError>;
   }
 >()("t3/phase2/control/service/TaskControlService") {}
 
@@ -153,26 +96,6 @@ const encodeAuthorityJson = Schema.encodeSync(Schema.fromJsonString(EffectiveAut
 const decodeEdgeState = Schema.decodeUnknownOption(ParentEdgeState);
 const decodeReviewEdgeSummary = Schema.decodeUnknownOption(ReviewEdgeSummary);
 const decodeEffectClass = Schema.decodeUnknownOption(EffectClass);
-const encodeProvenanceJson = Schema.encodeSync(Schema.fromJsonString(TrimmedNonEmptyString));
-const EXEC_SECRET_MCP_REQUEST_DOMAIN = "t3.phase2.execSecretMcp.request.v1";
-const EXEC_SECRET_MCP_PROVENANCE_VERSION = 1;
-const EXEC_SECRET_MCP_REQUEST_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
-const PERSISTED_EXEC_SECRET_MCP_PROVENANCE_KEYS = new Set<string>([
-  "version",
-  "kind",
-  "provenance",
-  "requestDigest",
-]);
-const PersistedExecSecretMcpProvenance = Schema.Struct({
-  version: Schema.Literal(EXEC_SECRET_MCP_PROVENANCE_VERSION),
-  kind: Schema.Literal("exec_secret_mcp"),
-  provenance: TrimmedNonEmptyString,
-  requestDigest: Schema.String.check(Schema.isPattern(EXEC_SECRET_MCP_REQUEST_DIGEST_PATTERN)),
-});
-const decodeExecSecretMcpProvenance = Schema.decodeUnknownOption(PersistedExecSecretMcpProvenance);
-const encodeExecSecretMcpProvenanceJson = Schema.encodeSync(
-  Schema.fromJsonString(PersistedExecSecretMcpProvenance),
-);
 const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -186,15 +109,6 @@ const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   ),
 );
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-const decodeThreadToolOverrides = Schema.decodeUnknownOption(ThreadToolOverrides);
-
-const ALLOWED_SECRET_EXEC_RUNTIME_MODES = new Set<string>([
-  "auto-accept-edits",
-  "auto",
-  "full-access",
-]);
-const ALLOWED_TOOL_OVERRIDE_KEYS = new Set<string>(["mcpServers", "skills"]);
-
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -287,203 +201,30 @@ const supportsLiveDeclineFeedback = (payloadJson: string, kind: string): boolean
   return capability?.type === "live" && capability.supportsFeedback === true;
 };
 
-const SECRET_REF_PREFIX = "secret-ref:";
-
-const containsSensitiveMaterial = (
-  text: string,
-  secretRefs: ReadonlyArray<SecretRef>,
-  resolvedSecrets: ReadonlyMap<SecretRef, string>,
-): boolean => {
-  for (const ref of secretRefs) {
-    const token = ref.slice(SECRET_REF_PREFIX.length);
-    if (text.includes(ref) || (token.length > 0 && text.includes(token))) {
-      return true;
-    }
-  }
-  for (const value of resolvedSecrets.values()) {
-    if (value.length > 0 && text.includes(value)) {
-      return true;
-    }
-  }
-  return false;
-};
-
-interface DecodedPersistedProvenance {
-  readonly receiptProvenance: OperationReceipt["receiptProvenance"];
-  readonly execSecretMcpRequestDigest: string | undefined;
-}
-
-interface DecodedPersistedReceipt {
-  readonly receipt: OperationReceipt;
-  readonly execSecretMcpRequestDigest: string | undefined;
-}
-
-const decodePersistedProvenance = (raw: string): Option.Option<DecodedPersistedProvenance> => {
+const decodePersistedProvenance = (
+  raw: string,
+): Option.Option<OperationReceipt["receiptProvenance"]> => {
   const decodedJson = decodeUnknownJson(raw);
-  if (Option.isNone(decodedJson)) {
-    const trimmed = raw.trim();
-    return trimmed.length > 0
-      ? Option.some({
-          receiptProvenance: TrimmedNonEmptyString.make(trimmed),
-          execSecretMcpRequestDigest: undefined,
-        })
-      : Option.none();
-  }
-  if (typeof decodedJson.value === "string") {
-    const trimmed = decodedJson.value.trim();
-    return trimmed.length > 0
-      ? Option.some({
-          receiptProvenance: TrimmedNonEmptyString.make(trimmed),
-          execSecretMcpRequestDigest: undefined,
-        })
-      : Option.none();
-  }
-  if (
-    !isPlainRecord(decodedJson.value) ||
-    Object.keys(decodedJson.value).some(
-      (key) => !PERSISTED_EXEC_SECRET_MCP_PROVENANCE_KEYS.has(key),
-    )
-  ) {
-    return Option.none();
-  }
-  const decodedEnvelope = decodeExecSecretMcpProvenance(decodedJson.value);
-  if (Option.isNone(decodedEnvelope)) {
-    return Option.none();
-  }
-  return Option.some({
-    receiptProvenance: decodedEnvelope.value.provenance,
-    execSecretMcpRequestDigest: decodedEnvelope.value.requestDigest,
-  });
+  const text = Option.isNone(decodedJson) ? raw : decodedJson.value;
+  if (typeof text !== "string") return Option.none();
+  const trimmed = text.trim();
+  return trimmed.length > 0 ? Option.some(TrimmedNonEmptyString.make(trimmed)) : Option.none();
 };
 
-const decodePersistedReceiptRow = (
-  row: OperationReceiptRow,
-): Option.Option<DecodedPersistedReceipt> => {
+const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationReceipt> => {
   const effectClass = decodeEffectClass(row.effect_class);
   if (Option.isNone(effectClass)) return Option.none();
   const provenance = decodePersistedProvenance(row.provenance_json);
   if (Option.isNone(provenance)) return Option.none();
   return Option.some({
-    receipt: {
-      operationId: OperationId.make(row.operation_id),
-      threadId: ThreadId.make(row.thread_id),
-      leaseGeneration: LeaseGeneration.make(row.lease_generation),
-      effectClass: effectClass.value,
-      outcomeHash: TrimmedNonEmptyString.make(row.outcome_hash),
-      receiptProvenance: provenance.value.receiptProvenance,
-      committedAt: row.committed_at,
-    },
-    execSecretMcpRequestDigest: provenance.value.execSecretMcpRequestDigest,
+    operationId: OperationId.make(row.operation_id),
+    threadId: ThreadId.make(row.thread_id),
+    leaseGeneration: LeaseGeneration.make(row.lease_generation),
+    effectClass: effectClass.value,
+    outcomeHash: TrimmedNonEmptyString.make(row.outcome_hash),
+    receiptProvenance: provenance.value,
+    committedAt: row.committed_at,
   });
-};
-
-const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationReceipt> =>
-  Option.map(decodePersistedReceiptRow(row), (decoded) => decoded.receipt);
-
-const sha256HexSync = (payload: string): string =>
-  NodeCrypto.createHash("sha256").update(payload, "utf8").digest("hex");
-
-const computeExecSecretMcpRequestDigest = (input: {
-  readonly operationId: OperationId;
-  readonly threadId: ThreadId;
-  readonly projectId: ProjectId;
-  readonly serverName: string;
-  readonly toolName: string;
-  readonly effectClass: EffectClass;
-  readonly secretRefs: ReadonlyArray<SecretRef>;
-}): string => {
-  const canonicalPayload = JSON.stringify([
-    EXEC_SECRET_MCP_REQUEST_DOMAIN,
-    input.operationId,
-    input.threadId,
-    input.projectId,
-    input.serverName,
-    input.toolName,
-    input.effectClass,
-    [...input.secretRefs],
-  ]);
-  return `sha256:${sha256HexSync(canonicalPayload)}`;
-};
-
-const verifyExecSecretMcpReceiptRow = (
-  existingRow: OperationReceiptRow | undefined,
-  expected: {
-    readonly operationId: OperationId;
-    readonly threadId: ThreadId;
-    readonly effectClass: EffectClass;
-    readonly expectedRequestDigest: string;
-  },
-):
-  | { readonly ok: true; readonly receipt: OperationReceipt }
-  | { readonly ok: false; readonly error: AuthorityDeniedError } => {
-  if (existingRow === undefined) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Existing operation receipt could not be loaded.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  if (existingRow.operation_id !== expected.operationId) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Operation receipt id does not match this secret MCP request.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  if (existingRow.thread_id !== expected.threadId) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Operation receipt id is already bound to a different thread.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  const decoded = decodePersistedReceiptRow(existingRow);
-  if (Option.isNone(decoded)) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Existing operation receipt could not be decoded.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  if (decoded.value.execSecretMcpRequestDigest === undefined) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Operation receipt id was not produced for this secret MCP request.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  if (
-    decoded.value.receipt.effectClass !== expected.effectClass ||
-    decoded.value.execSecretMcpRequestDigest !== expected.expectedRequestDigest
-  ) {
-    return {
-      ok: false,
-      error: new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Operation receipt id is already bound to a different secret MCP request.",
-        threadId: expected.threadId,
-      }),
-    };
-  }
-  return {
-    ok: true,
-    receipt: decoded.value.receipt,
-  };
 };
 
 const TERMINAL_RECONCILE_STATES = new Set<string>(["COMPLETED", "CANCELLED"]);
@@ -545,37 +286,6 @@ const isLiveThreadProjectionConsistent = (input: {
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const makeOrchestrator = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
-  const makeSecretMcpExecutor = yield* Effect.serviceOption(SecretMcpExecutor);
-  const makeSecretRequests = yield* Effect.serviceOption(SecretRequests.SecretRequests);
-  const makeGuard = yield* Effect.serviceOption(Guard.Guard);
-  const operationLocks = new Map<
-    string,
-    { readonly semaphore: Semaphore.Semaphore; waiters: number }
-  >();
-
-  const withOperationLock = <A, E, R>(
-    operationId: OperationId,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => {
-        let entry = operationLocks.get(operationId);
-        if (entry === undefined) {
-          entry = { semaphore: Semaphore.makeUnsafe(1), waiters: 0 };
-          operationLocks.set(operationId, entry);
-        }
-        entry.waiters += 1;
-        return entry;
-      }),
-      (entry) => entry.semaphore.withPermits(1)(effect),
-      (entry) =>
-        Effect.sync(() => {
-          entry.waiters -= 1;
-          if (entry.waiters === 0 && operationLocks.get(operationId) === entry) {
-            operationLocks.delete(operationId);
-          }
-        }),
-    );
 
   const withControlTransaction = <A, R>(
     effect: Effect.Effect<A, TaskControlError | SqlError.SqlError, R>,
@@ -745,76 +455,6 @@ const make = Effect.gen(function* () {
     return LeaseGeneration.make(leaseGeneration);
   });
 
-  const insertOrLoadReceipt = Effect.fnUntraced(function* (
-    receipt: OperationReceipt,
-    options?: {
-      readonly execSecretMcpRequestDigest?: string | undefined;
-    },
-  ) {
-    const provenanceJson =
-      options?.execSecretMcpRequestDigest !== undefined
-        ? encodeExecSecretMcpProvenanceJson({
-            version: EXEC_SECRET_MCP_PROVENANCE_VERSION,
-            kind: "exec_secret_mcp",
-            provenance: receipt.receiptProvenance,
-            requestDigest: options.execSecretMcpRequestDigest,
-          })
-        : encodeProvenanceJson(receipt.receiptProvenance);
-    const inserted = yield* sql<{ readonly operation_id: string }>`
-      INSERT INTO phase2_operation_receipts (
-        operation_id,
-        thread_id,
-        lease_generation,
-        effect_class,
-        outcome_hash,
-        provenance_json,
-        committed_at
-      ) VALUES (
-        ${receipt.operationId},
-        ${receipt.threadId},
-        ${receipt.leaseGeneration},
-        ${receipt.effectClass},
-        ${receipt.outcomeHash},
-        ${provenanceJson},
-        ${receipt.committedAt}
-      )
-      ON CONFLICT(operation_id) DO NOTHING
-      RETURNING operation_id
-    `;
-    if (inserted.length > 0) {
-      return { recorded: true, receipt };
-    }
-    const existingRow = yield* findReceiptByOperationId(receipt.operationId);
-    if (options?.execSecretMcpRequestDigest !== undefined) {
-      const verified = verifyExecSecretMcpReceiptRow(existingRow, {
-        operationId: receipt.operationId,
-        threadId: receipt.threadId,
-        effectClass: receipt.effectClass,
-        expectedRequestDigest: options.execSecretMcpRequestDigest,
-      });
-      if (!verified.ok) {
-        return yield* verified.error;
-      }
-      return { recorded: false, receipt: verified.receipt };
-    }
-    if (existingRow !== undefined && existingRow.thread_id !== receipt.threadId) {
-      return yield* new AuthorityDeniedError({
-        action: "recordReceipt",
-        reason: "Operation receipt id is already bound to a different thread.",
-        threadId: receipt.threadId,
-      });
-    }
-    const decoded = existingRow === undefined ? Option.none() : decodeReceiptRow(existingRow);
-    if (Option.isNone(decoded)) {
-      return yield* new AuthorityDeniedError({
-        action: "recordReceipt",
-        reason: "Existing operation receipt could not be decoded.",
-        threadId: receipt.threadId,
-      });
-    }
-    return { recorded: false, receipt: decoded.value };
-  });
-
   const registerParentEdge = Effect.fn("Phase2Control.registerParentEdge")(function* (input: {
     readonly edgeId?: ParentEdgeId;
     readonly parentThreadId: ThreadId;
@@ -957,68 +597,6 @@ const make = Effect.gen(function* () {
           });
         }
         return decoded.value;
-      }),
-    );
-  });
-
-  const recordReceipt = Effect.fn("Phase2Control.recordReceipt")(function* (
-    input: RecordOperationReceiptInput,
-  ) {
-    return yield* withControlTransaction(insertOrLoadReceipt(input.receipt));
-  });
-
-  const advanceLease = Effect.fn("Phase2Control.advanceLease")(function* (
-    input: AdvanceLeaseInput,
-  ) {
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    return yield* withControlTransaction(
-      Effect.gen(function* () {
-        const row = yield* findEdgeById(input.edgeId);
-        if (row === undefined) {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "Parent edge was not found.",
-          });
-        }
-        if (row.lease_generation !== input.expectedLeaseGeneration) {
-          return yield* new StaleLeaseError({
-            edgeId: input.edgeId,
-            expectedGeneration: input.expectedLeaseGeneration,
-            actualGeneration: LeaseGeneration.make(row.lease_generation),
-          });
-        }
-        if (row.state === "NEEDS_HUMAN_RECONCILE") {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "Edge requires human reconciliation before advancing lease.",
-          });
-        }
-        if (input.effectClass === "EXTERNAL_SIDE_EFFECT") {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "EXTERNAL_SIDE_EFFECT cannot auto-advance lease without human reconcile.",
-          });
-        }
-        const updated = yield* sql<{ readonly lease_generation: number }>`
-          UPDATE phase2_parent_edges
-          SET lease_generation = lease_generation + 1,
-              updated_at = ${nowIso}
-          WHERE edge_id = ${input.edgeId}
-            AND lease_generation = ${input.expectedLeaseGeneration}
-            AND state != 'NEEDS_HUMAN_RECONCILE'
-          RETURNING lease_generation
-        `;
-        const nextGeneration = updated[0]?.lease_generation;
-        if (nextGeneration === undefined) {
-          return yield* failWithStaleLease(input.edgeId, input.expectedLeaseGeneration);
-        }
-        return {
-          edgeId: input.edgeId,
-          leaseGeneration: LeaseGeneration.make(nextGeneration),
-        };
       }),
     );
   });
@@ -1696,496 +1274,11 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const execSecretMcp = Effect.fn("Phase2Control.execSecretMcp")(function* (
-    input: ExecSecretMcpInput,
-  ) {
-    if (!areSecretRefsValid(input.secretRefs)) {
-      return yield* new AuthorityDeniedError({
-        action: "execSecretMcp",
-        reason: "Invalid or empty secretRefs; only opaque 32-hex secret-ref handles are allowed.",
-        threadId: input.threadId,
-      });
-    }
-
-    const ownerOnlyAction = findOwnerOnlyAction([input.toolName, input.serverName]);
-    if (ownerOnlyAction !== undefined) {
-      return yield* new AuthorityDeniedError({
-        action: ownerOnlyAction,
-        reason: `Owner-only action ${ownerOnlyAction} cannot execute via secret MCP exec.`,
-        threadId: input.threadId,
-      });
-    }
-
-    const invocationOption = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-    if (Option.isSome(invocationOption)) {
-      const invocation = invocationOption.value;
-      if (invocation.client?.linked === true || invocation.client?.senderThread !== undefined) {
-        return yield* new AuthorityDeniedError({
-          action: "secrets_access",
-          reason: "Linked callers cannot execute host secret MCP tools.",
-          threadId: input.threadId,
-        });
-      }
-      if (invocation.runtimeModeCeiling === "approval-required") {
-        return yield* new AuthorityDeniedError({
-          action: "secrets_access",
-          reason: "Runtime mode ceiling approval-required prohibits secret MCP execution.",
-          threadId: input.threadId,
-        });
-      }
-    }
-
-    const executorOption = Option.orElse(
-      yield* Effect.serviceOption(SecretMcpExecutor),
-      () => makeSecretMcpExecutor,
-    );
-    const guardOption = Option.orElse(yield* Effect.serviceOption(Guard.Guard), () => makeGuard);
-    const secretRequestsOption = Option.orElse(
-      yield* Effect.serviceOption(SecretRequests.SecretRequests),
-      () => makeSecretRequests,
-    );
-
-    return yield* withOperationLock(
-      input.operationId,
-      Effect.gen(function* () {
-        const nowIso = DateTime.formatIso(yield* DateTime.now);
-        const precheck = yield* withControlTransaction(
-          Effect.gen(function* () {
-            const edgeRow = yield* findParentEdgeForChild(input.threadId);
-            if (edgeRow === undefined) {
-              return yield* new AuthorityDeniedError({
-                action: "execSecretMcp",
-                reason: "No parent edge authorizes this thread for secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            const edgeState = decodeEdgeState(edgeRow.state);
-            const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(edgeRow);
-            if (Option.isNone(edgeState) || Option.isNone(resolvedAuthority)) {
-              return yield* new AuthorityDeniedError({
-                action: "execSecretMcp",
-                reason: "Parent edge authority could not be verified.",
-                threadId: input.threadId,
-              });
-            }
-
-            const authorityError = assertCanExerciseAuthority({
-              action: "execSecretMcp",
-              threadId: input.threadId,
-              edgeState: edgeState.value,
-              authority: resolvedAuthority.value,
-            });
-            if (authorityError !== undefined) {
-              return yield* authorityError;
-            }
-
-            if (Option.isNone(executorOption)) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason:
-                  "No host stdio secret MCP executor is configured; refusing synthetic secret execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (Option.isNone(guardOption)) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Guard service is unavailable; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (Option.isNone(secretRequestsOption)) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason:
-                  "SecretRequests service is unavailable; refusing project-unbound secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-
-            const threadRows = yield* sql<{
-              readonly project_id: string;
-              readonly runtime_mode: string;
-              readonly interaction_mode: string;
-              readonly archived_at: string | null;
-              readonly deleted_at: string | null;
-              readonly payload_json: string;
-            }>`
-              SELECT
-                project_id,
-                runtime_mode,
-                interaction_mode,
-                archived_at,
-                deleted_at,
-                payload_json
-              FROM orchestration_v2_projection_threads
-              WHERE thread_id = ${input.threadId}
-              LIMIT 1
-            `;
-            const threadRow = threadRows[0];
-            if (threadRow === undefined) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Thread record is absent; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (threadRow.deleted_at !== null || threadRow.archived_at !== null) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Deleted or archived thread cannot execute secret MCP tools.",
-                threadId: input.threadId,
-              });
-            }
-            if (
-              typeof threadRow.project_id !== "string" ||
-              threadRow.project_id.trim().length === 0
-            ) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason:
-                  "Thread record is missing a valid projectId; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            const projectId = ProjectId.make(threadRow.project_id.trim());
-
-            if (!ALLOWED_SECRET_EXEC_RUNTIME_MODES.has(threadRow.runtime_mode)) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: `Thread runtime mode ${threadRow.runtime_mode} prohibits secret MCP execution.`,
-                threadId: input.threadId,
-              });
-            }
-            if (threadRow.interaction_mode !== "default") {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: `Thread interaction mode ${threadRow.interaction_mode} prohibits secret MCP execution.`,
-                threadId: input.threadId,
-              });
-            }
-
-            const decodedPayload = decodeUnknownJson(threadRow.payload_json);
-            if (Option.isNone(decodedPayload) || !isPlainRecord(decodedPayload.value)) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Thread record payload is malformed; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            const payload = decodedPayload.value;
-            if (
-              payload["projectId"] !== undefined &&
-              payload["projectId"] !== threadRow.project_id
-            ) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Thread record projectId is inconsistent; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (
-              payload["runtimeMode"] !== undefined &&
-              payload["runtimeMode"] !== threadRow.runtime_mode
-            ) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Thread record runtimeMode is inconsistent; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (
-              payload["interactionMode"] !== undefined &&
-              payload["interactionMode"] !== threadRow.interaction_mode
-            ) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason:
-                  "Thread record interactionMode is inconsistent; refusing secret MCP execution.",
-                threadId: input.threadId,
-              });
-            }
-            if (payload["linkOrigin"] !== undefined && payload["linkOrigin"] !== null) {
-              return yield* new AuthorityDeniedError({
-                action: "secrets_access",
-                reason: "Linked threads cannot execute host secret MCP tools.",
-                threadId: input.threadId,
-              });
-            }
-
-            let toolOverrides: ThreadToolOverrides | undefined;
-            if ("toolOverrides" in payload && payload["toolOverrides"] !== undefined) {
-              const rawOverrides = payload["toolOverrides"];
-              if (
-                !isPlainRecord(rawOverrides) ||
-                Object.keys(rawOverrides).some((key) => !ALLOWED_TOOL_OVERRIDE_KEYS.has(key))
-              ) {
-                return yield* new AuthorityDeniedError({
-                  action: "secrets_access",
-                  reason: "Thread toolOverrides are malformed; refusing secret MCP execution.",
-                  threadId: input.threadId,
-                });
-              }
-              const decodedOverrides = decodeThreadToolOverrides(rawOverrides);
-              if (Option.isNone(decodedOverrides)) {
-                return yield* new AuthorityDeniedError({
-                  action: "secrets_access",
-                  reason: "Thread toolOverrides are malformed; refusing secret MCP execution.",
-                  threadId: input.threadId,
-                });
-              }
-              toolOverrides = decodedOverrides.value;
-            }
-
-            const requestDigest = computeExecSecretMcpRequestDigest({
-              operationId: input.operationId,
-              threadId: input.threadId,
-              projectId,
-              serverName: input.serverName,
-              toolName: input.toolName,
-              effectClass: input.effectClass,
-              secretRefs: input.secretRefs,
-            });
-            const existingRow = yield* findReceiptByOperationId(input.operationId);
-
-            return {
-              leaseGeneration: LeaseGeneration.make(edgeRow.lease_generation),
-              existingRow,
-              requestDigest,
-              executor: executorOption.value,
-              guard: guardOption.value,
-              secretRequests: secretRequestsOption.value,
-              projectId,
-              toolOverrides,
-            };
-          }),
-        );
-
-        let verifiedExistingReceipt: OperationReceipt | undefined;
-        if (precheck.existingRow !== undefined) {
-          const verified = verifyExecSecretMcpReceiptRow(precheck.existingRow, {
-            operationId: input.operationId,
-            threadId: input.threadId,
-            effectClass: input.effectClass,
-            expectedRequestDigest: precheck.requestDigest,
-          });
-          if (!verified.ok) {
-            return yield* verified.error;
-          }
-          verifiedExistingReceipt = verified.receipt;
-        }
-
-        if (precheck.executor.validateTarget !== undefined) {
-          yield* precheck.executor
-            .validateTarget({
-              threadId: input.threadId,
-              projectId: precheck.projectId,
-              ...(precheck.toolOverrides === undefined
-                ? {}
-                : { toolOverrides: precheck.toolOverrides }),
-              serverName: input.serverName,
-              toolName: input.toolName,
-              secretRefs: input.secretRefs,
-            })
-            .pipe(
-              Effect.mapError((error) =>
-                containsSensitiveMaterial(error.reason, input.secretRefs, new Map()) ||
-                containsSensitiveMaterial(error.action, input.secretRefs, new Map())
-                  ? new AuthorityDeniedError({
-                      action: "secrets_access",
-                      reason: "Host stdio secret MCP target validation failed.",
-                      threadId: input.threadId,
-                    })
-                  : error,
-              ),
-            );
-        }
-
-        const target = {
-          threadId: input.threadId,
-          server: input.serverName,
-          tool: input.toolName,
-          args: {},
-        };
-        const checkReceipt =
-          verifiedExistingReceipt === undefined
-            ? precheck.guard.checkMcpForReceipt
-            : precheck.guard.checkMcpReceiptReplay;
-        const guardCheckEffect =
-          checkReceipt === undefined
-            ? precheck.guard.checkMcp(target)
-            : checkReceipt({ ...target, receiptKey: precheck.requestDigest });
-
-        const guardDecision = yield* guardCheckEffect.pipe(
-          Effect.catchDefect(() =>
-            Effect.succeed({
-              verdict: "deny" as const,
-              ruleId: "guard-error",
-              reason: "Guard check failed unexpectedly.",
-            }),
-          ),
-        );
-        if (guardDecision.verdict !== "allow") {
-          const rawReason =
-            "reason" in guardDecision &&
-            typeof guardDecision.reason === "string" &&
-            guardDecision.reason.trim().length > 0
-              ? guardDecision.reason.trim()
-              : "Guard denied target MCP tool execution.";
-          const safeReason = containsSensitiveMaterial(rawReason, input.secretRefs, new Map())
-            ? "Guard denied target MCP tool execution."
-            : rawReason;
-          return yield* new AuthorityDeniedError({
-            action: "secrets_access",
-            reason: safeReason,
-            threadId: input.threadId,
-          });
-        }
-
-        if (verifiedExistingReceipt !== undefined) {
-          return {
-            operationId: input.operationId,
-            receipt: verifiedExistingReceipt,
-          };
-        }
-
-        const uniqueSecretRefs = Array.from(new Set(input.secretRefs));
-        let resolvedSecrets: Map<SecretRef, string>;
-        if (precheck.secretRequests.consumeMany !== undefined) {
-          const consumedMap = yield* precheck.secretRequests
-            .consumeMany({ refs: uniqueSecretRefs, projectId: precheck.projectId })
-            .pipe(
-              Effect.tapError((cause) =>
-                Effect.logWarning("Failed to atomically consume project-bound secretRefs", {
-                  threadId: input.threadId,
-                  reason: cause.reason,
-                }),
-              ),
-              Effect.mapError(
-                () =>
-                  new AuthorityDeniedError({
-                    action: "secrets_access",
-                    reason: "Requested secret reference could not be resolved; refusing execution.",
-                    threadId: input.threadId,
-                  }),
-              ),
-            );
-          resolvedSecrets = new Map(consumedMap);
-        } else if (uniqueSecretRefs.length === 1) {
-          const singleRef = uniqueSecretRefs[0]!;
-          const consumed = yield* precheck.secretRequests
-            .consume({ ref: singleRef, projectId: precheck.projectId })
-            .pipe(
-              Effect.tapError((cause) =>
-                Effect.logWarning("Failed to consume project-bound secretRef", {
-                  threadId: input.threadId,
-                  reason: cause.reason,
-                }),
-              ),
-              Effect.mapError(
-                () =>
-                  new AuthorityDeniedError({
-                    action: "secrets_access",
-                    reason: "Requested secret reference could not be resolved; refusing execution.",
-                    threadId: input.threadId,
-                  }),
-              ),
-            );
-          resolvedSecrets = new Map([[singleRef, consumed]]);
-        } else {
-          return yield* new AuthorityDeniedError({
-            action: "secrets_access",
-            reason:
-              "Atomic multi-secret consumption is unavailable; only a single project-bound secret reference is allowed.",
-            threadId: input.threadId,
-          });
-        }
-
-        if (
-          uniqueSecretRefs.some((ref) => {
-            const value = resolvedSecrets.get(ref);
-            return typeof value !== "string" || value.length === 0;
-          })
-        ) {
-          return yield* new AuthorityDeniedError({
-            action: "secrets_access",
-            reason: "Requested secret reference could not be resolved; refusing execution.",
-            threadId: input.threadId,
-          });
-        }
-
-        const execution = yield* precheck.executor
-          .execute({
-            threadId: input.threadId,
-            projectId: precheck.projectId,
-            ...(precheck.toolOverrides === undefined
-              ? {}
-              : { toolOverrides: precheck.toolOverrides }),
-            serverName: input.serverName,
-            toolName: input.toolName,
-            operationId: input.operationId,
-            effectClass: input.effectClass,
-            secretRefs: input.secretRefs,
-            resolvedSecrets,
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              containsSensitiveMaterial(error.reason, input.secretRefs, resolvedSecrets) ||
-              containsSensitiveMaterial(error.action, input.secretRefs, resolvedSecrets)
-                ? new AuthorityDeniedError({
-                    action: "secrets_access",
-                    reason: "Host stdio secret MCP execution failed.",
-                    threadId: input.threadId,
-                  })
-                : error,
-            ),
-          );
-
-        const outcomeDigest = sha256HexSync(execution.output);
-        const defaultProvenance = `mcp-exec:${input.serverName}:${input.toolName}:refs=${input.secretRefs.length}`;
-        const candidateProvenance =
-          execution.provenance !== undefined && execution.provenance.trim().length > 0
-            ? execution.provenance.trim()
-            : defaultProvenance;
-        const safeProvenance = containsSensitiveMaterial(
-          candidateProvenance,
-          input.secretRefs,
-          resolvedSecrets,
-        )
-          ? defaultProvenance
-          : candidateProvenance;
-
-        const candidateReceipt: OperationReceipt = {
-          operationId: input.operationId,
-          threadId: input.threadId,
-          leaseGeneration: precheck.leaseGeneration,
-          effectClass: input.effectClass,
-          outcomeHash: TrimmedNonEmptyString.make(`sha256:${outcomeDigest}`),
-          receiptProvenance: TrimmedNonEmptyString.make(safeProvenance),
-          committedAt: nowIso,
-        };
-
-        const recorded = yield* withControlTransaction(
-          insertOrLoadReceipt(candidateReceipt, {
-            execSecretMcpRequestDigest: precheck.requestDigest,
-          }),
-        );
-        return {
-          operationId: input.operationId,
-          receipt: recorded.receipt,
-        };
-      }),
-    );
-  });
-
   return TaskControlService.of({
     registerParentEdge,
-    recordReceipt,
     reconcileEdge,
     listReviewEdges,
-    advanceLease,
     respondApproval,
-    execSecretMcp,
   });
 });
 

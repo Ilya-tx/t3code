@@ -12,7 +12,11 @@ import {
   updateClientSettings,
   useClientSettings,
 } from "../../hooks/useSettings";
-import { handsFreeArmedOwnerAtom, readAloudActiveAtom } from "../../readAloud/readAloud";
+import {
+  handsFreeArmedOwnerAtom,
+  readAloudActiveAtom,
+  startReadAloud,
+} from "../../readAloud/readAloud";
 import { useHandsFreeConversation } from "../../readAloud/useHandsFreeConversation";
 import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry";
 import { useDictationShortcut } from "../../speech/useDictationShortcut";
@@ -101,6 +105,7 @@ function Conversation({
   sendBusy = false,
   questionPending = false,
   forceInterrupt = false,
+  turnOn = false,
 }: {
   speech: FakeSpeech;
   threadRunning?: boolean;
@@ -113,6 +118,8 @@ function Conversation({
   questionPending?: boolean;
   /** Renders a control that calls `interrupt` directly, as a stale button or shortcut might. */
   forceInterrupt?: boolean;
+  /** Renders the press that turns live voice on and starts listening, as the composer's button does. */
+  turnOn?: boolean;
 }) {
   const liveVoiceOn = useClientSettings((settings) => settings.readAloudEnabled);
   const live = useSyncExternalStore(speech.subscribe, () => speech.snapshot);
@@ -167,8 +174,18 @@ function Conversation({
     terminalOpen: false,
     modelPickerOpen: false,
   });
-  return handsFree.phase === "off" && !handsFree.awaitingStart ? null : (
+  return handsFree.phase === "off" && !handsFree.awaitingStart && !turnOn ? null : (
     <>
+      {turnOn ? (
+        <button
+          type="button"
+          onClick={() => {
+            if (startReadAloud() === true) handsFree.begin();
+          }}
+        >
+          Turn on
+        </button>
+      ) : null}
       {forceInterrupt ? (
         <button type="button" onClick={handsFree.interrupt}>
           Force interrupt
@@ -595,6 +612,22 @@ it("never opens the microphone on load with live voice saved on, only after a pr
   await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
   expect(speech.starts).toBe(1);
   expect(appAtomRegistry.get(handsFreeArmedOwnerAtom)).toBe("thread-a");
+});
+
+it("starts listening in the press that turns live voice on", async () => {
+  setup(null);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    readAloudEnabled: false,
+    readAloud: { ...DEFAULT_CLIENT_SETTINGS.readAloud, provider: "system" },
+  });
+  const speech = fakeSpeech();
+  await using screen = await render(<Harness speech={speech} turnOn />);
+  expect(speech.starts).toBe(0);
+
+  await screen.getByRole("button", { name: "Turn on" }).click();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Listening");
+  expect(speech.starts).toBe(1);
 });
 
 it("keeps a press in one composer from opening another's microphone", async () => {

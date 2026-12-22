@@ -1,7 +1,23 @@
 const REDACTED = "[redacted]";
 
+// Text is cut before it is scrubbed, so a key may have lost its end.
 const PRIVATE_KEY_BLOCK =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+
+// A quoted value, also inside JSON that was itself written into a string, where the closing quote
+// has exactly as many backslashes as the opening one. The plain forms take over when none closes.
+const QUOTED = String.raw`(?<slashes>\\+)"[\s\S]*?(?<!\\)\k<slashes>"|\\+"[^"]*"|"(?:\\[\s\S]|[^"\\])*"|"[^"]*"|'[^']*'`;
+
+const ASSIGNED_SECRET = new RegExp(
+  String.raw`(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)=)(?!\$|\[redacted\])(?:${QUOTED}|[^\s"'&;|]+)`,
+  "gi",
+);
+
+/** The same names in lower case, as config files, JSON and tool inputs write them. */
+const NAMED_SECRET = new RegExp(
+  String.raw`(\b[\w-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key)\\*["']?\s*[:=]\s*)(?!\$|\[redacted\])(?:${QUOTED})`,
+  "gi",
+);
 
 const WEBHOOK_PATH_TOKEN =
   /(\\*\/(?:v1\\*\/hooks\\*\/[0-9a-f]{16}|api\\*\/hooks)\\*\/[^/\s"'\\]+\\*\/)(?:[A-Za-z0-9_-]|%[\da-fA-F]{2})+/g;
@@ -23,54 +39,22 @@ const API_KEY_PREFIX =
 const SENSITIVE_PATH =
   /(?:~|(?:\/[A-Za-z0-9._-]+)+)\/(?:\.t3\/userdata(?:\/[^\s"'`\\]*)?|\.ssh\/(?:id_[A-Za-z0-9_.-]+|authorized_keys|known_hosts|config)|\.aws\/credentials|\.gnupg(?:\/[^\s"'`\\]*)?)/g;
 
-const replaceAndCount = (
-  input: string,
-  pattern: RegExp,
-  replacer: string | ((...args: ReadonlyArray<string>) => string),
-): { readonly text: string; readonly count: number } => {
-  let count = 0;
-  const text =
-    typeof replacer === "string"
-      ? input.replace(pattern, (...args) => {
-          count += 1;
-          const match = args[0] as string;
-          if (replacer.includes("$1")) {
-            const group1 = args[1] as string;
-            return replacer.replace("$1", group1);
-          }
-          return match.length > 0 ? replacer : match;
-        })
-      : input.replace(pattern, (...args) => {
-          count += 1;
-          return replacer(...(args as ReadonlyArray<string>));
-        });
-  return { text, count };
-};
+const REPLACEMENTS = [
+  [PRIVATE_KEY_BLOCK, REDACTED],
+  [WEBHOOK_PATH_TOKEN, `$1${REDACTED}`],
+  [URL_QUERY_SECRET, `$1${REDACTED}`],
+  [URL_USERINFO_SECRET, `$1${REDACTED}@`],
+  [AUTH_HEADER_TOKEN, `$1${REDACTED}`],
+  [BEARER_TOKEN, `$1${REDACTED}`],
+  [ASSIGNED_SECRET, `$1${REDACTED}`],
+  [NAMED_SECRET, `$1${REDACTED}`],
+  [API_KEY_PREFIX, REDACTED],
+  [SENSITIVE_PATH, REDACTED],
+] as const;
 
-export interface ScrubResult {
-  readonly scrubbedText: string;
-  readonly scrubbedCount: number;
-}
-
-/** Redacts credentials, bearer tokens, webhook query secrets, and sensitive host paths at index time. */
-export function scrubSecrets(text: string): ScrubResult {
-  let current = text;
-  let total = 0;
-
-  for (const [pattern, replacement] of [
-    [PRIVATE_KEY_BLOCK, REDACTED],
-    [WEBHOOK_PATH_TOKEN, `$1${REDACTED}`],
-    [URL_QUERY_SECRET, `$1${REDACTED}`],
-    [URL_USERINFO_SECRET, `$1${REDACTED}@`],
-    [AUTH_HEADER_TOKEN, `$1${REDACTED}`],
-    [BEARER_TOKEN, `$1${REDACTED}`],
-    [API_KEY_PREFIX, REDACTED],
-    [SENSITIVE_PATH, REDACTED],
-  ] as const) {
-    const next = replaceAndCount(current, pattern, replacement);
-    current = next.text;
-    total += next.count;
-  }
-
-  return { scrubbedText: current, scrubbedCount: total };
-}
+/** Redacts credentials, bearer tokens, webhook secrets and sensitive host paths. */
+export const scrubSecrets = (text: string): string =>
+  REPLACEMENTS.reduce(
+    (current, [pattern, replacement]) => current.replace(pattern, replacement),
+    text,
+  );

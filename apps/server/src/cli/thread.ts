@@ -1,4 +1,4 @@
-import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
   ModelSelection,
@@ -13,7 +13,7 @@ import {
   ProjectTrackedFolders,
   RunId,
   RuntimeRequestId,
-  ScopedSearchResult,
+  SessionSearchResult,
   ThreadId,
   TrimmedNonEmptyString,
   type OrchestratorMcpThreadDetail,
@@ -43,6 +43,7 @@ import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
+import { searchOffline } from "../phase2/search/offline.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -938,20 +939,7 @@ const titleFromMessage = (message: string) => {
       .split(/[\r\n\u2028\u2029]/, 1)[0]
       ?.trim() ?? "";
   if (firstLine.length <= TITLE_MAX_CHARS) return firstLine;
-  const kept: string[] = [];
-  let length = 0;
-  let next = "";
-  for (const { segment } of graphemeSegmenter().segment(firstLine)) {
-    if (length + segment.length > TITLE_MAX_CHARS - 1) {
-      next = segment;
-      break;
-    }
-    kept.push(segment);
-    length += segment.length;
-  }
-  // Some marks, such as Myanmar vowel signs, start their own grapheme; never cut one off its letter.
-  while (kept.length > 0 && /^\p{M}/u.test(next)) next = kept.pop() ?? "";
-  return `${kept.join("").trimEnd()}…`;
+  return `${graphemePrefix(firstLine, TITLE_MAX_CHARS - 1).trimEnd()}…`;
 };
 
 /** A title read off a `/compact` message was not chosen, so the next real message names the thread. */
@@ -1255,6 +1243,7 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   tools: ThreadTools,
   threadId: ThreadId,
   message: string,
+  fresh: boolean,
 ) {
   const { requestIds } = yield* tools.call(
     "t3_pending_request",
@@ -1263,6 +1252,11 @@ const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(func
   );
   const [requestId, ...others] = requestIds;
   if (requestId === undefined) return null;
+  if (fresh) {
+    return yield* new ThreadUsageError({
+      detail: `Thread ${threadId} is waiting on a question, so --fresh can't start a new session. Answer the question first (send without --fresh, or in T3 Code).`,
+    });
+  }
   if (others.length > 0) {
     return yield* new ThreadUsageError({
       detail: `Thread ${threadId} is waiting on ${requestIds.length} questions. Answer them in T3 Code.`,
@@ -1296,6 +1290,12 @@ const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
   message: messageArgument,
+  fresh: Flag.Boolean("fresh").pipe(
+    Flag.withDescription(
+      "Start a new provider session without the thread's earlier context, like /clear in the composer.",
+    ),
+    Flag.withDefault(false),
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1313,7 +1313,7 @@ const threadSendCommand = Command.make("send", {
         Effect.fn("cli.thread.send")(function* (tools) {
           // Work already running when this is sent is not this message's to wait for.
           const followWakes = flags.wait ? yield* threadIsIdle(tools, threadId) : false;
-          const requestId = yield* answerPendingQuestion(tools, threadId, message);
+          const requestId = yield* answerPendingQuestion(tools, threadId, message, flags.fresh);
           if (requestId !== null) {
             if (flags.wait) {
               const { thread } = yield* tools.call(
@@ -1332,7 +1332,13 @@ const threadSendCommand = Command.make("send", {
           }
           const sent = yield* tools.call(
             "t3_thread_send",
-            { threadId, message, mode: "queue", ...output },
+            {
+              threadId,
+              message,
+              mode: "queue",
+              ...(flags.fresh ? { freshContext: true } : {}),
+              ...output,
+            },
             OrchestratorMcpThreadSendResult,
           );
           if (flags.wait) {
@@ -1475,7 +1481,7 @@ const threadConfigureCommand = Command.make("configure", {
 const threadSearchCommand = Command.make("search", {
   ...projectLocationFlags,
   query: Argument.String("query").pipe(
-    Argument.withDescription("FTS5 search query across indexed sessions (<=200 chars)."),
+    Argument.withDescription("Words that must all appear, the last one as a prefix (<=200 chars)."),
   ),
   project: Flag.String("project").pipe(
     Flag.withDescription(
@@ -1491,7 +1497,7 @@ const threadSearchCommand = Command.make("search", {
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Search indexed cross-provider session history within your granted project scope.",
+    "Search messages, commands, tool calls, files and subagents in active and archived threads.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -1504,7 +1510,8 @@ const threadSearchCommand = Command.make("search", {
             }),
         ),
       );
-      yield* withThreadTools(
+      const limit = Option.isSome(flags.limit) ? { limit: flags.limit.value } : {};
+      const result = yield* withThreadTools(
         flags,
         Effect.fn("cli.thread.search")(function* (tools) {
           const projectIds =
@@ -1513,33 +1520,36 @@ const threadSearchCommand = Command.make("search", {
               : yield* Effect.forEach(flags.project, (identifier) =>
                   Effect.map(resolveProject(tools, identifier), (project) => project.id),
                 );
-          const result = yield* tools.call(
+          return yield* tools.call(
             "t3_session_search",
             {
               query,
+              ...limit,
               ...(projectIds === undefined ? {} : { projectIds }),
-              ...Option.match(flags.limit, {
-                onNone: () => ({}),
-                onSome: (limit) => ({ limit }),
-              }),
             },
-            ScopedSearchResult,
+            SessionSearchResult,
           );
-          if (flags.json) {
-            return yield* printJson(result);
-          }
-          if (result.verificationState === "SUPPRESS_ALL") {
-            return yield* Console.log(
-              "Search results suppressed because the grant or provenance scope is restricted.",
-            );
-          }
-          for (const hit of result.hits) {
-            yield* Console.log(
-              `${hit.threadId}  ${hit.providerDriver.padEnd(11)}  ${hit.sourceKind.padEnd(9)}  ${hit.snippet}`,
-            );
-          }
+        }),
+      ).pipe(
+        Effect.catchTags({
+          ThreadServerNotRunningError: Effect.fn("cli.thread.searchOffline")(function* () {
+            const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+              quietLogs: flags.json,
+            });
+            return yield* searchOffline(config, { query, ...limit }, flags.project);
+          }),
         }),
       );
+      if (flags.json) return yield* printJson(result);
+      for (const hit of result.hits) {
+        yield* Console.log(
+          `${hit.threadId}  ${hit.kind.padEnd(8)}  ${hit.title}\n  ${hit.snippet}`,
+        );
+      }
+      if (result.indexing !== undefined) {
+        const { done, total } = result.indexing;
+        yield* Console.log(`Still indexing (${done} of ${total}); older results may be missing.`);
+      }
     }).pipe(reportThreadErrors),
   ),
 );

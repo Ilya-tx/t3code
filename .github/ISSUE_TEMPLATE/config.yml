@@ -1,8 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Releases
-    url: https://github.com/Ilya-tx/t3code/releases
-    about: Download the latest unofficial fork builds and read release notes.
-  - name: Upstream T3 Code
-    url: https://github.com/pingdotgg/t3code/issues
-    about: Report issues that reproduce on official upstream T3 Code releases.
+  - name: Feature request
+    url: https://github.com/pingdotgg/t3code/discussions/categories/ideas
+    about: Suggest an improvement or new capability in Discussions.

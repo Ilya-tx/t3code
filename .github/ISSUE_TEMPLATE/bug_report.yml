@@ -1,5 +1,5 @@
 name: Bug report
-description: Report broken behavior, regressions, crashes, or reliability issues in this fork.
+description: Report broken behavior, regressions, crashes, or reliability issues.
 title: "[Bug]: "
 labels:
   - bug
@@ -8,9 +8,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        `Ilya-tx/t3code` is an **unofficial fork** of T3 Code.
-        Use this form for broken behavior, regressions, crashes, or reliability problems in this fork.
-        For feature requests, use the Feature Request template instead.
+        Use this form for broken behavior, regressions, crashes, or reliability problems.
+        Feature requests belong in [Discussions](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
         Search existing issues first and keep the report focused on one problem.
 
   - type: checkboxes
@@ -18,7 +17,7 @@ body:
     attributes:
       label: Before submitting
       options:
-        - label: I searched existing issues in Ilya-tx/t3code and did not find a duplicate.
+        - label: I searched existing issues and did not find a duplicate.
           required: true
         - label: I included enough detail to reproduce or investigate the problem.
           required: true
@@ -40,32 +39,6 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: platform
-    attributes:
-      label: Platform
-      description: Where did you encounter the issue?
-      options:
-        - macOS (Apple Silicon)
-        - macOS (Intel)
-        - Linux (x64)
-        - Linux (arm64)
-        - Windows
-        - Web browser
-        - Mobile (iOS / Android)
-        - Multiple / Other
-    validations:
-      required: true
-
-  - type: input
-    id: version
-    attributes:
-      label: Version or commit
-      description: Release version/tag from Ilya-tx/t3code, commit SHA, or branch name.
-      placeholder: v0.1.16 or main @ abc1234
-    validations:
-      required: true
-
   - type: textarea
     id: steps
     attributes:
@@ -74,7 +47,8 @@ body:
       placeholder: |
         1. Start the app with ...
         2. Open ...
-        3. Trigger ...
+        3. Disconnect the network
+        4. Reconnect and send another prompt
     validations:
       required: true
 
@@ -98,7 +72,7 @@ body:
     id: impact
     attributes:
       label: Impact
-      description: How severe is this in practice?
+      description: How bad is this in practice?
       options:
         - Blocks work completely
         - Major degradation or frequent failure
@@ -108,17 +82,24 @@ body:
       required: true
 
   - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Release version, commit SHA, or branch name if known.
+      placeholder: main @ abc1234
+
+  - type: input
     id: environment
     attributes:
-      label: Environment details
-      description: OS version, browser or desktop app build, Node/pnpm version, and provider/model if relevant.
-      placeholder: macOS 15.3, Chrome 135, Node 22.14, ...
+      label: Environment
+      description: OS, browser or desktop app version, Node/Bun version, provider/model if relevant.
+      placeholder: macOS 15.3, Chrome 135, Bun 1.3.9, Codex app-server ...
 
   - type: textarea
     id: logs
     attributes:
       label: Logs or stack traces
-      description: Paste the most relevant output only. Redact secrets and local user paths.
+      description: Paste the most relevant output only. Redact secrets.
       render: shell
 
   - type: upload

@@ -1,16 +1,8 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import {
-  AccountHandleId,
-  CommandId,
-  MessageId,
-  ProviderInstanceId,
-  type OrchestrationV2DomainEvent,
-} from "@t3tools/contracts";
-import * as FailoverService from "../phase2/failover/service.ts";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -35,94 +27,9 @@ const makeSweep = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const layerFailover = yield* Effect.serviceOption(FailoverService.AccountFailoverService);
   const due = DueHint.make();
-  const tryFailoverCandidate = Effect.fn("UsageLimitRecoveryWorker.tryFailoverCandidate")(
-    function* (thread: ProjectionStore.ProjectionLimitRecoveryCandidate) {
-      if (thread.latestRunId === null) return false;
-      const failover = Option.orElse(
-        yield* Effect.serviceOption(FailoverService.AccountFailoverService),
-        () => layerFailover,
-      );
-      if (Option.isNone(failover)) return false;
-      const binding = yield* failover.value.getThreadBinding(thread.id);
-      if (
-        binding === undefined ||
-        binding.activeHandleId === null ||
-        binding.accountEpoch < binding.humanFloorEpoch ||
-        binding.activeHandleId !== AccountHandleId.make(thread.providerInstanceId)
-      ) {
-        return false;
-      }
-      const shell = yield* projections.getThreadShell(thread.id);
-      if (shell === null) return false;
-      const allowedHandleIds = yield* Effect.filter(binding.poolHandleIds, (handleId) =>
-        threads.isProviderInstanceEnabledForProject({
-          projectId: shell.projectId,
-          instanceId: ProviderInstanceId.make(handleId),
-        }),
-      );
-      const scopedBinding = yield* failover.value.getThreadBinding(thread.id, {
-        allowedHandleIds,
-      });
-      if (
-        scopedBinding === undefined ||
-        scopedBinding.activeHandleId === null ||
-        scopedBinding.nextReadyHandleId === null ||
-        !scopedBinding.hasSecondaryReady ||
-        scopedBinding.accountEpoch < scopedBinding.humanFloorEpoch ||
-        scopedBinding.activeHandleId !== AccountHandleId.make(thread.providerInstanceId)
-      ) {
-        return false;
-      }
-      const rotated = yield* failover.value
-        .failoverBetweenTurns({
-          threadId: thread.id,
-          runId: thread.latestRunId,
-          providerDriver: scopedBinding.providerDriver,
-          failedHandleId: scopedBinding.activeHandleId,
-          expectedEpoch: scopedBinding.accountEpoch,
-          resetsAt: thread.usageLimitResetAt ?? null,
-          allowedHandleIds,
-        })
-        .pipe(
-          Effect.catchTags({
-            FailoverExhaustedError: () => Effect.undefined,
-            HumanFloorBlockedError: () => Effect.undefined,
-            StaleAccountFencedError: () => Effect.undefined,
-          }),
-        );
-      if (rotated === undefined || rotated.state !== "ROTATED" || rotated.activeHandleId === null) {
-        return false;
-      }
-      const nextModelSelection = {
-        ...shell.modelSelection,
-        instanceId: ProviderInstanceId.make(rotated.activeHandleId),
-      };
-      const switchIdentity = `${thread.id}:${thread.latestRunId}:${rotated.accountEpoch}`;
-      yield* threads.dispatch({
-        type: "thread.model-selection.set",
-        commandId: CommandId.make(`failover-switch:${switchIdentity}`),
-        threadId: thread.id,
-        modelSelection: nextModelSelection,
-      });
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make(`failover-resume:${switchIdentity}`),
-        messageId: MessageId.make(`failover-resume:${switchIdentity}`),
-        threadId: thread.id,
-        modelSelection: nextModelSelection,
-        text: "Continue where you left off.",
-        attachments: [],
-        dispatchMode: { type: "start_immediately" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
-      return true;
-    },
-  );
   yield* forkParked(
-    Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
+    Stream.runForEach(orchestrator.streamReactorEvents("withTurnItems"), (event) =>
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
     ),
   );
@@ -149,9 +56,6 @@ const makeSweep = Effect.gen(function* () {
       if (command === null) continue;
       acted = true;
       yield* Effect.gen(function* () {
-        if (yield* tryFailoverCandidate(thread)) {
-          return;
-        }
         if (command.type === "thread.metadata.update" && command.limitRecovery != null) {
           yield* orchestrator.autoArmLimitRecovery({
             commandId: command.commandId,
