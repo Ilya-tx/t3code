@@ -31,7 +31,7 @@ count="$(git rev-list --count "$base..$upstream")"
 git checkout --quiet -B "$BRANCH" "$base"
 git config merge.ours.driver true
 if ! git merge --no-ff --no-commit "$upstream" >"$LOGS/merge.log" 2>&1; then
-  conflicts="$(git diff --name-only --diff-filter=U | grep -Ev "$GENERATED" || true)"
+  conflicts="$(git diff --name-only --diff-filter=U | grep -Ev "$GENERATED|^\.github/workflows/" || true)"
   if [ -n "$conflicts" ]; then
     git merge --abort
     git checkout --quiet --detach "$base"
@@ -39,10 +39,15 @@ if ! git merge --no-ff --no-commit "$upstream" >"$LOGS/merge.log" 2>&1; then
       "An agent has to merge these files by hand:" "$(printf '%s\n' "$conflicts" | sed 's/^/- /')"
   fi
   git diff --name-only --diff-filter=U | while read -r file; do
-    git checkout --theirs -- "$file"
-    git add -- "$file"
+    git checkout --theirs -- "$file" 2>/dev/null || true
+    git add -A -- "$file"
   done
 fi
+
+# This fork runs only its own workflows. Official ones stay as they are here, and new ones stay out.
+git rm -r --quiet --cached .github/workflows
+git clean -fdq .github/workflows
+git checkout --quiet "$base" -- .github/workflows
 
 version="$(node -p 'require("./apps/server/package.json").version')"
 sed -i.bak -E "s/(UPSTREAM_VERSION = \")[^\"]+/\1$version/" packages/shared/src/upstreamVersion.ts
