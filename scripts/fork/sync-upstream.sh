@@ -48,7 +48,8 @@ version="$(node -p 'require("./apps/server/package.json").version')"
 sed -i.bak -E "s/(UPSTREAM_VERSION = \")[^\"]+/\1$version/" packages/shared/src/upstreamVersion.ts
 rm packages/shared/src/upstreamVersion.ts.bak
 
-export PATH="$PWD/node_modules/.bin:$PATH" CI=1
+export PATH="$PWD/node_modules/.bin:$PATH" CI=1 NO_COLOR=1
+unset FORCE_COLOR
 failed=()
 step() { # name, command...
   local name="$1"
@@ -70,13 +71,53 @@ step "Types and lint" vp run check
 step "Build" vp run build:desktop:bundle
 step "Only the TX name shows" node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
 # The tests this fork adds or changes are the ones that prove its own features still work.
+# One `directory<TAB>files` line per package, so a failing file can run again on the old code.
 while read -r directory; do
   tests=()
   while read -r file; do [ -f "$file" ] && tests+=("${file#"$directory"/}"); done < <(
     git diff --name-only "$upstream...HEAD" -- "$directory" | grep -E '\.test\.tsx?$' | grep -v '\.browser\.' || true
   )
-  [ "${#tests[@]}" -eq 0 ] || step "TX features in $directory" sh -c "cd '$directory' && vp test run ${tests[*]}"
-done < <(printf '%s\n' apps/server apps/web apps/desktop packages/client-runtime packages/shared packages/contracts scripts)
+  [ "${#tests[@]}" -eq 0 ] || printf '%s\t%s\n' "$directory" "${tests[*]}"
+done >"$LOGS/tests" < <(printf '%s\n' apps/server apps/web apps/desktop packages/client-runtime packages/shared packages/contracts scripts)
+
+# Runs a list of test files and writes one `directory<TAB>file<TAB>test` line per failure.
+run_tests() { # list, result
+  : >"$2"
+  while IFS=$'\t' read -r directory files; do
+    printf 'Tests in %s\n' "$directory" >&2
+    rm -f "$LOGS/run.json"
+    # shellcheck disable=SC2086 # one argument per file
+    (cd "$directory" && vp test run $files --reporter=json --outputFile="$LOGS/run.json") >"$LOGS/run.log" 2>&1 </dev/null || true
+    node -e '
+      const [json, directory, root] = process.argv.slice(1);
+      const fs = require("node:fs"), path = require("node:path");
+      if (!fs.existsSync(json)) { console.log(`${directory}\t\tthe tests did not start`); process.exit(); }
+      for (const file of JSON.parse(fs.readFileSync(json, "utf8")).testResults) {
+        const name = path.relative(path.join(root, directory), file.name);
+        const failed = file.assertionResults.filter((test) => test.status === "failed");
+        for (const test of failed) console.log(`${directory}\t${name}\t${test.fullName}`);
+        if (failed.length === 0 && file.status === "failed") console.log(`${directory}\t${name}\tthe file did not load`);
+      }' "$LOGS/run.json" "$directory" "$PWD" >>"$2"
+  done <"$1"
+  sort -o "$2" "$2"
+}
+
+run_tests "$LOGS/tests" "$LOGS/failed-new"
+if [ -s "$LOGS/failed-new" ]; then
+  # A test that already fails without the official changes says nothing about the update.
+  awk -F'\t' '$2 != "" && !seen[$1 FS $2]++ { files[$1] = files[$1] " " $2 } END { for (d in files) print d "\t" files[d] }' \
+    "$LOGS/failed-new" >"$LOGS/again"
+  git checkout --quiet --detach "$base"
+  pnpm install --frozen-lockfile >"$LOGS/step.log" 2>&1
+  run_tests "$LOGS/again" "$LOGS/failed-old"
+  git checkout --quiet "$BRANCH"
+  pnpm install --frozen-lockfile >"$LOGS/step.log" 2>&1
+  comm -23 "$LOGS/failed-new" "$LOGS/failed-old" >"$LOGS/broken"
+  if [ -s "$LOGS/broken" ]; then
+    failed+=("Tests of TX features")
+    { printf '\n### Tests that worked before these changes\n\n' && awk -F'\t' '{ print "- `" $1 "/" $2 "`: " $3 }' "$LOGS/broken"; } >>"$LOGS/failures.md"
+  fi
+fi
 
 if [ "${#failed[@]}" -gt 0 ]; then
   finish 1 "Not ready: $count official changes merged, but these checks failed:" "" \
