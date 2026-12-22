@@ -8,7 +8,7 @@
 Run from a plain terminal, never from a chat: stopping T3 ends every chat.
 Settings come from switch.json beside this file; TX_SWITCH_CONFIG names another one (rehearsals).
 """
-import contextlib, hashlib, json, os, pathlib, platform, plistlib, re, shutil, sqlite3, subprocess, sys, time, urllib.request
+import contextlib, hashlib, json, os, pathlib, platform, plistlib, re, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 MAC = platform.system() == "Darwin"
@@ -24,7 +24,8 @@ LOG = None
 
 def say(text):
     line = f"[{time.strftime('%H:%M:%S')}] {text}"
-    print(line, flush=True)
+    with contextlib.suppress(OSError):
+        print(line, flush=True)
     if LOG:
         with open(LOG, "a") as f:
             f.write(line + "\n")
@@ -92,14 +93,25 @@ def links():
     """How many linked machines answer, or None when this version cannot say."""
     if not CFG.get("cli"):
         return None
-    p = subprocess.run([os.path.expanduser(CFG["cli"]), "environment", "list", "--base-dir", str(HOME)],
-                       capture_output=True, text=True, timeout=60)
+    try:
+        p = subprocess.run([os.path.expanduser(CFG["cli"]), "environment", "list", "--base-dir", str(HOME)],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     return None if p.returncode else len(re.findall(r"^\s+reachable\b", p.stdout, re.M))
 
 
 def held():
     tool = ["lsof", "-t", "--", DB] if MAC else ["fuser", DB]
     return bool(run(*tool, check=False))
+
+
+def only_readers():
+    """On the way back, a tool that merely has the file open must not keep the old app away."""
+    time.sleep(5)
+    if held():
+        say("another program still has the old database file open; going on, it keeps its own copy")
+    return True
 
 
 def clone(src, dst):
@@ -179,9 +191,9 @@ class Linux:
         # TX removes older versions once it runs, so the way back needs its own copy.
         clone(self.versions / self.old(), backup / "program" / self.old())
 
-    def stop(self):
+    def stop(self, force=False):  # systemd ends a program that does not close
         self.ctl("stop", self.unit, check=False)
-        wait("T3 did not close its chats", lambda: self.ctl("show", "-p", "MainPID", "--value", self.unit) == "0" and not held(), 90)
+        wait("T3 did not close its chats", lambda: self.ctl("show", "-p", "MainPID", "--value", self.unit) == "0" and (not held() or (force and only_readers())), 90)
 
     def place(self, backup):
         old = self.old()
@@ -263,11 +275,29 @@ class Mac:
         if self.info(app)["CFBundleShortVersionString"] != NEW:
             raise Stop("the unpacked app is another version")
 
-    def stop(self):
-        app = self.old_app if self.old_app.exists() else self.new_app
-        if self.pids(app):
-            run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', check=False, timeout=60)
-        wait("the app did not close", lambda: not self.pids(app) and not held(), 120)
+    def stop(self, force=False):
+        # A switch cut off half way can leave either app, both or none in its place.
+        apps = [a for a in (self.old_app, self.new_app) if (a / "Contents/Info.plist").exists()]
+        for app in apps:
+            if self.pids(app):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', check=False, timeout=60)
+        gone = lambda: not any(self.pids(a) for a in apps)
+        closed = lambda: gone() and (not held() or (force and only_readers()))
+        try:
+            wait("the app did not close", closed, CFG.get("quit_patience", 120))
+        except Stop:
+            if not force or not self.new_app.exists():
+                raise
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                for pid in self.pids(self.new_app):  # matched by the full path of TX's own program
+                    say(f"TX did not close by itself; ending it (process {pid})")
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int(pid), sig)
+                with contextlib.suppress(Stop):
+                    wait("TX", closed, 15)
+                    return
+            wait("the app did not close", closed, 5)
 
     def place(self, backup):
         os.rename(self.old_app, backup / self.old_app.name)
@@ -315,22 +345,52 @@ def check():
     return names
 
 
+def undo(backup):
+    return f"python3 {pathlib.Path(__file__).resolve()} back {backup}"
+
+
 def put_back(backup):
+    # Nothing may cut this short: half a way back is the one state without a working app.
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
     was = json.loads((backup / "before.json").read_text())
     say("going back to the old app")
-    BOX.stop()
-    move_database(DB, backup / f"database-from-tx-{int(time.time())}" / DB.name)
-    copy_database(backup / DB.name, DB)
+    BOX.stop(force=True)
+    if not was.get("changed"):
+        BOX.start()
+        say("nothing had been changed; the old app was started again")
+        return
+    aside = backup / f"from-tx-{time.strftime('%H%M%S')}"
+    move_database(DB, aside / DB.name)
     for name in SMALL:
         saved = backup / "settings" / name
         if saved.is_file():
+            if (DATA / name).exists():
+                clone(DATA / name, aside / "settings" / name)
             shutil.copy2(saved, DATA / name)
+    copy_database(backup / DB.name, DB)
     BOX.unplace(backup)
     BOX.start()
     got = wait("the old app did not answer", lambda: (s := served()) and s[0] == was["version"] and s, CFG.get("patience", 300))
     if got[1] != was["step"] or counts() != was["counts"]:
         say(f"WARNING: the old app runs, but counts differ: {counts()} instead of {was['counts']}")
-    say(f"the old app {got[0]} is running again, on the chats from before the switch")
+    say(f"the old app {got[0]} is running again, with the chats and settings from before the switch")
+    if (aside / DB.name).exists():
+        say(f"what was done in TX is kept in {aside}")
+
+
+def ask_back(backup):
+    """Say what going back costs, and get a yes."""
+    was, now = json.loads((backup / "before.json").read_text()), counts() if DB.exists() else {}
+    if was.get("changed") and now:
+        more = {k: now[k] - v for k, v in was["counts"].items() if v is not None and now.get(k) is not None and now[k] > v}
+        say("Going back restores everything as it was at the switch.")
+        say("Set aside, not deleted, but the old app cannot open it: " + (", ".join(f"{v} new {k}" for k, v in more.items()) or "nothing new") + ", and settings changed in TX.")
+    if "--yes" not in sys.argv:
+        with contextlib.suppress(EOFError):
+            if input("Type yes to go back: ").strip().lower() == "yes":
+                return
+        raise Stop("nothing was changed")
 
 
 def go():
@@ -346,8 +406,20 @@ def go():
     backup.mkdir(parents=True, mode=0o700)
     LOG = backup / "switch.log"
     say(f"backup folder: {backup}")
+    say(f"to undo at any time: {undo(backup)}")
     BOX.prepare(backup)
     # Everything slow is done. From here T3 is away.
+    if MAC:
+        say("If macOS asks about \"t3code Safe Storage\": type your Mac password and choose Always Allow. It holds your saved connections.")
+
+    def cut_off(number, frame):
+        raise Stop("the window was closed or the script was told to stop")
+
+    signal.signal(signal.SIGHUP, cut_off)
+    signal.signal(signal.SIGTERM, cut_off)
+    note = lambda **kw: (backup / "before.json").write_text(json.dumps(kw, indent=2))
+    was = {"version": BOX.old(), "step": step(), "counts": counts()}
+    note(**was, changed=False)
     began = time.time()
     changed = False
     try:
@@ -359,11 +431,9 @@ def go():
             if (DATA / name).exists():
                 clone(DATA / name, backup / "settings" / name)
         was = {"version": BOX.old(), "step": step(backup / DB.name), "counts": counts(backup / DB.name)}
-        (backup / "before.json").write_text(json.dumps(was, indent=2))
         if None in (was["counts"]["chats"], was["counts"]["projects"]):
             raise Stop("the backup cannot be read")
-        # An old address must not answer for the new app.
-        (DATA / "server-runtime.json").unlink(missing_ok=True)
+        note(**was, changed=True)
         changed = True
         BOX.place(backup)
         if CFG.get("board"):
@@ -372,6 +442,8 @@ def go():
             (DATA / "board/location").write_text(os.path.expanduser(CFG["board"]) + "\n")
         if os.environ.get("TX_SWITCH_BREAK") == "place":
             raise Stop("rehearsed failure")
+        # An old address must not answer for the new app.
+        (DATA / "server-runtime.json").unlink(missing_ok=True)
         BOX.start()
         got = wait("TX did not answer", lambda: (s := served()) and s[0] == NEW and s, CFG.get("patience", 300))
         if os.environ.get("TX_SWITCH_BREAK") == "prove":
@@ -387,7 +459,9 @@ def go():
         if not served():
             raise Stop("TX stopped answering")
     except BaseException as error:
-        say(f"FAILED: {error}")
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        say(f"FAILED: {error or type(error).__name__}")
         if changed:
             put_back(backup)
         else:
@@ -404,7 +478,7 @@ def go():
         say("testing the backup (about two minutes; TX is already usable)")
         say(f"backup test: {query('pragma quick_check', backup / DB.name)[0][0]}")
     BOX.tidy(backup)
-    say(f"DONE. To undo: python3 {pathlib.Path(__file__).resolve()} back {backup}")
+    say(f"DONE. To undo: {undo(backup)}")
 
 
 if __name__ == "__main__":
@@ -414,11 +488,12 @@ if __name__ == "__main__":
             check()
         elif mode == "go":
             go()
-        elif mode == "back" and len(sys.argv) == 3:
+        elif mode == "back" and len(sys.argv) >= 3:
             folder = pathlib.Path(sys.argv[2]).resolve()
             LOG = folder / "switch.log"
             if BOX.inside():
                 raise Stop("run this from a plain terminal window")
+            ask_back(folder)
             put_back(folder)
         else:
             print(__doc__)
