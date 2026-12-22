@@ -142,6 +142,12 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     from: "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
     to: "The official T3 Code policy, for the services TX still uses. TX sends no usage data unless you turn it on.",
   },
+  {
+    // Our releases have one track, so nothing is a beta.
+    file: "/apps/web/src/branding.logic.ts",
+    from: 'input.stageLabel.trim().toLowerCase() === "latest"',
+    to: '["latest", "beta"].includes(input.stageLabel.trim().toLowerCase())',
+  },
 ];
 
 /** Phrases rewritten besides the full name. A bare "T3" is never touched. */

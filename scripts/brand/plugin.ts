@@ -1,4 +1,4 @@
-import { FILE_PATCHES, KEPT_FILES } from "./brand.ts";
+import { BRAND, FILE_PATCHES, KEPT_FILES } from "./brand.ts";
 import { renameText } from "./rename.ts";
 
 const modulePath = (id: string) => id.replace(/[?#].*$/, "").replaceAll("\\", "/");
@@ -28,7 +28,10 @@ export function brandPlugins() {
           return code === source ? null : { code, map: null };
         },
       },
-      transformIndexHtml: { order: "post" as const, handler: (html: string) => renameText(html) },
+      transformIndexHtml: {
+        order: "post" as const,
+        handler: (html: string) => renameText(html).replace(`${BRAND.name} (Beta)`, BRAND.name),
+      },
     },
     {
       name: "tx:brand-name",
