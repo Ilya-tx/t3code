@@ -20890,7 +20890,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // Before releasing the thread lock, an accepted Stop must invalidate waiting retries, and a
   // committed move must drop the launch failure of the workspace it left.
-  // Stop and a move away also end work the thread started outside its provider.
+  // Stop, a move away and a deletion also end work the thread started outside its provider.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
     const dispatch = dispatchCommandWithReceipt(...args);
@@ -20901,12 +20901,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
-    if (command.type !== "thread.stop" && command.type !== "thread.workspace.move") return dispatch;
+    if (
+      command.type !== "thread.stop" &&
+      command.type !== "thread.delete" &&
+      command.type !== "thread.workspace.move"
+    ) {
+      return dispatch;
+    }
     return dispatch.pipe(
       Effect.tap((result) => {
         if (result.replayed) return Effect.void;
         if (command.type === "thread.workspace.move") {
           return worktreeSetupTracker.clearWorkspaceFailure(command.threadId);
+        }
+        if (command.type === "thread.delete") {
+          // Its side chats go with it.
+          return Effect.forEach(
+            result.storedEvents.filter(({ event }) => event.type === "thread.deleted"),
+            ({ event }) => threadStopHooks.stopped(event.threadId),
+            { discard: true },
+          );
         }
         rewindStarts.delete(command.threadId);
         return worktreeSetupTracker
