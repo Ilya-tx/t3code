@@ -38,6 +38,24 @@ import { mSource, msg, type M } from "gt-i18n";
 const WARM_INTERVAL_MS = 4 * 60_000;
 
 /**
+ * Scales playback speed above 1× for Apple WebKit (`0.5 + (rate - 1) * 0.5`) and `expo-speech` on
+ * iOS (`0.5 * rate`), which both map `rate` straight onto `AVSpeechUtterance.rate` (~3× steeper
+ * than linear above 0.5, matching Chromium's `1..4 -> 0.5..1.0` `tts_mac` curve).
+ */
+export function appleSystemSpeechRate(speed: number): number {
+  return speed > 1 ? 1 + (Math.min(speed, 4) - 1) / 3 : speed;
+}
+
+/** Whether `userAgent` is Apple WebKit (Safari, WKWebView, or iOS browsers), excluding Blink/GTK. */
+export function isAppleWebKit(userAgent: string): boolean {
+  return (
+    /AppleWebKit\//i.test(userAgent) &&
+    !/Chrome\/|Chromium\/|Edg\/|OPR\/|Android/i.test(userAgent) &&
+    /iPhone|iPad|iPod|Macintosh|Mac OS X/i.test(userAgent)
+  );
+}
+
+/**
  * Asks an environment to load its local model before playback, at most once per interval for each
  * environment and model. A failed request is retried the next time.
  */
@@ -411,6 +429,14 @@ function spokenPlace(
   return rewrite && at !== undefined ? rewrite.map.rewriteAt(at) : at;
 }
 
+/** What a reply's host does that changes how the reply shows, and so how it is read. */
+export interface ReadAloudHost {
+  /** The host's `windowsDrivePaths` capability; on `false` a `C:\x` in prose is read as written. */
+  readonly windowsDrivePaths?: boolean | undefined;
+  /** Origins whose thread routes the reply shows as the thread's title, not as an address. */
+  readonly appOrigins?: ReadonlyArray<string> | undefined;
+}
+
 /** Whether a reading is idle, making speech, playing, paused, or failed, and for which message. */
 export type ReadAloudState = {
   readonly id: string | null;
@@ -512,15 +538,23 @@ export function createReadAloudController(
     readonly words: ReadAloudWords;
     readonly part: ReadAloudPart | undefined;
     readonly rewrite: ReadAloudRewrite | null;
+    readonly speech: ReadAloudSpeech;
   } | null = null;
   // Only replies with formulas or emoji wait for their words, so others start in the same turn.
-  const wordsFor = (markdown: string): ReadAloudWords | Promise<ReadAloudWords> => {
+  const wordsFor = (
+    markdown: string,
+    host: ReadAloudHost,
+  ): ReadAloudWords | Promise<ReadAloudWords> => {
+    const { windowsDrivePaths, appOrigins } = host;
     const pendingMath = prepareMath(markdown);
     const pendingEmoji = prepareReadAloudEmoji(markdown);
-    if (!(pendingMath instanceof Promise) && !pendingEmoji) return { math: pendingMath };
+    if (!(pendingMath instanceof Promise) && !pendingEmoji)
+      return { math: pendingMath, windowsDrivePaths, appOrigins };
     return (async () => ({
       math: pendingMath instanceof Promise ? await pendingMath.catch(() => undefined) : pendingMath,
       emoji: pendingEmoji && (await pendingEmoji.catch(() => undefined)),
+      windowsDrivePaths,
+      appOrigins,
     }))();
   };
   const stopListeners = new Set<() => void>();
@@ -556,11 +590,12 @@ export function createReadAloudController(
     from?: number,
     fromWord = false,
     resumeAt?: number,
+    host: ReadAloudHost = {},
     part?: ReadAloudPart,
   ) => {
     const request = ++requests;
-    const pendingWords = wordsFor(markdown);
-    const pendingShown = part?.shown === undefined ? undefined : wordsFor(part.shown);
+    const pendingWords = wordsFor(markdown, host);
+    const pendingShown = part?.shown === undefined ? undefined : wordsFor(part.shown, host);
     const words = pendingWords instanceof Promise ? await pendingWords : pendingWords;
     const shownWords = pendingShown instanceof Promise ? await pendingShown : pendingShown;
     if (request !== requests) return;
@@ -581,7 +616,7 @@ export function createReadAloudController(
     const startPaused = resumeAt !== undefined && paused;
     release();
     if (settings.provider === "off") return;
-    reading = { id, markdown, settings, words, part, rewrite };
+    reading = { id, markdown, settings, words, speech, part, rewrite };
     // Environments make speech picked up mid-sentence from the sentence's start, for context.
     // Platform engines cannot start partway into their audio, so they start at the word.
     const leadIn =
@@ -746,11 +781,11 @@ export function createReadAloudController(
     },
     start,
     /** What message `id`'s read-aloud button does; see `readAloudButtonAction`. */
-    async toggle(id: string, markdown: string, settings: ReadAloudSettings) {
+    async toggle(id: string, markdown: string, settings: ReadAloudSettings, host?: ReadAloudHost) {
       const action = readAloudButtonAction(state, id);
       if (action === "stop" || action === "cancel") stop();
       else if (action === "resume") await controller.resume();
-      else await start(id, markdown, settings);
+      else await start(id, markdown, settings, undefined, false, undefined, host);
     },
     /** Whether message `id` is being read, paused, or made into speech. */
     isReading,
@@ -760,7 +795,16 @@ export function createReadAloudController(
      */
     jump(id: string, from: number) {
       return reading && isReading(id)
-        ? start(id, reading.markdown, reading.settings, from, false, undefined, reading.part)
+        ? start(
+            id,
+            reading.markdown,
+            reading.settings,
+            from,
+            false,
+            undefined,
+            reading.words,
+            reading.part,
+          )
         : null;
     },
     /**
@@ -770,16 +814,20 @@ export function createReadAloudController(
      */
     seek(id: string, from: number) {
       if (!reading || !isReading(id)) return null;
-      const speech = readAloudSpeech(
-        reading.markdown,
-        reading.settings.skipCodeBlocks,
-        reading.words,
-      );
-      const at = spokenPlace(speech, reading.rewrite, from, true);
+      const at = spokenPlace(reading.speech, reading.rewrite, from, true);
       if (at === undefined) return null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
         return Promise.resolve();
-      return start(id, reading.markdown, reading.settings, from, true, undefined, reading.part);
+      return start(
+        id,
+        reading.markdown,
+        reading.settings,
+        from,
+        true,
+        undefined,
+        reading.words,
+        reading.part,
+      );
     },
     /** Reads on at `speed`; players that cannot change rate read again from the current word. */
     setSpeed(speed: number) {
@@ -790,19 +838,23 @@ export function createReadAloudController(
         playback.setSpeed(speed);
         return Promise.resolve();
       }
-      const speech = readAloudSpeech(
-        current.markdown,
-        current.settings.skipCodeBlocks,
-        current.words,
-      );
       // A rewrite reads again from the reply's word, as offsets to read from are in the reply.
       const shownWord = current.rewrite?.map.shownFrom(spokenAt);
       const from = current.rewrite
         ? shownWord && current.rewrite.speech.sources.slice(shownWord.start).find((at) => at >= 0)
-        : speech.sources.slice(spokenAt).find((source) => source >= 0);
+        : current.speech.sources.slice(spokenAt).find((source) => source >= 0);
       return from === undefined || from === null
         ? null
-        : start(current.id, current.markdown, reading.settings, from, true, spokenAt, current.part);
+        : start(
+            current.id,
+            current.markdown,
+            reading.settings,
+            from,
+            true,
+            spokenAt,
+            current.words,
+            current.part,
+          );
     },
     /** How loud the reply being read is, from 0 to 1, while it plays. */
     subscribeLevel(listener: (level: number) => void) {

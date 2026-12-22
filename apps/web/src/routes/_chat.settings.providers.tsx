@@ -9,6 +9,10 @@ import {
   type AccountPoolThread,
   ProviderSettingsPanel,
 } from "../components/settings/ProviderSettingsPanel";
+import {
+  SettingsLoadingNotice,
+  SettingsPageContainer,
+} from "../components/settings/settingsLayout";
 import { useSettingsScope } from "../components/settings/SettingsScopeContext";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 import { useThreadShell } from "../state/entities";
@@ -18,7 +22,7 @@ const decodeProviderInstanceId = Schema.decodeUnknownOption(ProviderInstanceId);
 
 function SettingsProvidersRoute() {
   const target = Route.useSearch();
-  const { environment, scope } = useSettingsScope();
+  const { environment, scope, configPending } = useSettingsScope();
   const gt = useGT();
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
   // Only the saved server thread Settings opened over, in this environment; never a draft.
@@ -29,6 +33,13 @@ function SettingsProvidersRoute() {
       ? shownTarget.threadRef
       : null;
   const shell = useThreadShell(shownRef);
+  if (!environment && configPending) {
+    return (
+      <SettingsPageContainer>
+        <SettingsLoadingNotice />
+      </SettingsPageContainer>
+    );
+  }
   if (!environment) {
     return (
       <p className="p-8 text-sm text-muted-foreground">
