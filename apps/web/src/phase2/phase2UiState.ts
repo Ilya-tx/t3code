@@ -11,8 +11,6 @@ import type {
   ProviderDriverKind,
   RunId,
   ScheduledTaskId,
-  ScopedSearchHit,
-  ScopedSearchResult,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -27,23 +25,6 @@ export interface Phase2Command<Input, Success> extends AtomCommand<
 > {
   readonly permissionAtom: (environmentId: EnvironmentId | null) => Atom.Atom<boolean>;
 }
-
-export interface Phase2PastSessionHit extends ScopedSearchHit {
-  readonly title: string;
-  readonly projectName: string;
-}
-
-export interface Phase2PastSessions extends Omit<ScopedSearchResult, "hits"> {
-  readonly query: string;
-  /** The environment that answered; hits from any other environment never render. */
-  readonly environmentId?: EnvironmentId;
-  readonly hits: readonly Phase2PastSessionHit[];
-}
-
-export const phase2SearchResultsAtom = Atom.make<Phase2PastSessions | null>(null).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("phase2:search-results"),
-);
 
 export interface Phase2PoolAccount {
   readonly handleId: AccountHandleId;

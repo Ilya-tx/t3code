@@ -2,7 +2,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
-import { Phase2CommandPaletteSlot } from "../phase2/Phase2UiSlots";
+import { usePastSessionGroups } from "../phase2/search/usePastSessions";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -3155,7 +3155,12 @@ function OpenCommandPaletteDialog(props: {
         ]
       : [];
 
-  let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
+  const pastSessionGroups = usePastSessionGroups(
+    activeThread?.environmentId ?? primaryEnvironmentId,
+    isLinkedThreadSearch ? "" : threadSearchQuery,
+    filteredGroups,
+  );
+  let displayedGroups: CommandPaletteView["groups"] = [...filteredGroups, ...pastSessionGroups];
   if (newProjectFlow !== null) {
     displayedGroups = [
       ...(newProjectMachineGroup ? [newProjectMachineGroup] : []),
@@ -3921,12 +3926,6 @@ function OpenCommandPaletteDialog(props: {
                         ? { emptyStateMessage: gt`Couldn't search thread messages.` }
                         : {})}
         />
-        {paletteMode === "root" && threadSearchQuery.length > 0 ? (
-          <Phase2CommandPaletteSlot
-            query={threadSearchQuery}
-            environmentId={activeThread?.environmentId ?? primaryEnvironmentId}
-          />
-        ) : null}
       </CommandPaletteThreadQueryContext>
     </CommandPaletteContent>
   );

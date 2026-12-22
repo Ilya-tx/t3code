@@ -1,14 +1,12 @@
 import { createPhase2AutomationCommands } from "@t3tools/client-runtime/phase2/automation";
 import { createPhase2ControlCommands } from "@t3tools/client-runtime/phase2/control";
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
-import { createPhase2SearchCommands } from "@t3tools/client-runtime/phase2/search";
 import type { EnvironmentId, RunId, ScheduledTask, ThreadId } from "@t3tools/contracts";
 import { lazy, Suspense, type ReactNode } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
 import type { AccountPoolInstance } from "./failover/AccountPoolSlot";
-import { PaletteSearchSlot } from "./search/PaletteSearchSlot";
 
 // The palette loads at startup; these slots load with the settings and chat chunks they sit in.
 const AccountPoolSlot = lazy(() =>
@@ -22,16 +20,9 @@ const FailoverReconcileBannerSlot = lazy(() =>
 
 const phase2Commands = {
   control: createPhase2ControlCommands(connectionAtomRuntime),
-  search: createPhase2SearchCommands(connectionAtomRuntime),
   failover: createPhase2FailoverCommands(connectionAtomRuntime),
   automation: createPhase2AutomationCommands(connectionAtomRuntime),
 };
-
-export interface Phase2CommandPaletteSlotProps {
-  readonly query: string;
-  /** Past sessions search runs live only with an environment to ask. */
-  readonly environmentId?: EnvironmentId | null;
-}
 
 export interface Phase2ProviderSettingsSlotProps {
   readonly environmentId: EnvironmentId;
@@ -52,11 +43,6 @@ export interface Phase2UsageLimitBannerSlotProps {
 }
 
 interface Phase2SlotRenderers {
-  readonly commandPalette?: (
-    props: Phase2CommandPaletteSlotProps & {
-      readonly commands: typeof phase2Commands.search;
-    },
-  ) => ReactNode;
   readonly providerSettings?: (
     props: Phase2ProviderSettingsSlotProps & {
       readonly commands: typeof phase2Commands.failover;
@@ -77,9 +63,6 @@ interface Phase2SlotRenderers {
 
 // Pods plug inline renderers into these slots without adding top-level tabs or touching hubs.
 const phase2SlotRenderers: Phase2SlotRenderers = {
-  commandPalette: ({ query, environmentId, commands }) => (
-    <PaletteSearchSlot query={query} environmentId={environmentId ?? null} commands={commands} />
-  ),
   providerSettings: ({ environmentId, readOnly, instances, threadId, commands }) => (
     <Suspense fallback={null}>
       <AccountPoolSlot
@@ -100,15 +83,6 @@ const phase2SlotRenderers: Phase2SlotRenderers = {
     </Suspense>
   ),
 };
-
-export function Phase2CommandPaletteSlot(props: Phase2CommandPaletteSlotProps): ReactNode {
-  return (
-    phase2SlotRenderers.commandPalette?.({
-      ...props,
-      commands: phase2Commands.search,
-    }) ?? null
-  );
-}
 
 export function Phase2ProviderSettingsSlot(props: Phase2ProviderSettingsSlotProps): ReactNode {
   return (

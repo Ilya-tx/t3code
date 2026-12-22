@@ -2,10 +2,8 @@ import {
   AccountEpoch,
   AccountHandleId,
   EnvironmentId,
-  GrantEpoch,
   LeaseGeneration,
   ParentEdgeId,
-  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
@@ -26,9 +24,7 @@ import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import { ScheduledTaskMemoryBadge, TriggerBadgeSlot } from "./automation/TriggerBadgeSlot";
 import { FailoverReconcileBannerSlot } from "./control/FailoverReconcileBannerSlot";
 import { AccountPoolSlot, type AccountPoolInstance } from "./failover/AccountPoolSlot";
-import { PaletteSearchSlot } from "./search/PaletteSearchSlot";
 import {
-  Phase2CommandPaletteSlot,
   Phase2ProviderSettingsSlot,
   Phase2ScheduledTasksSlot,
   renderPhase2UsageLimitBannerSlot,
@@ -38,21 +34,16 @@ import {
   phase2AutomationEventsAtom,
   phase2BannerNoticesAtom,
   phase2FailoverPoolsAtom,
-  phase2SearchResultsAtom,
   type Phase2AccountPool,
   type Phase2BannerNotice,
   type Phase2Command,
-  type Phase2PastSessionHit,
-  type Phase2PastSessions,
   type Phase2TaskTrigger,
 } from "./phase2UiState";
 
 const environmentId = EnvironmentId.make("environment:phase2-ui");
 const runId = RunId.make("run:phase2-ui");
-const query = "redirect";
 
 interface Phase2Seed {
-  readonly search?: Phase2PastSessions;
   readonly pools?: readonly Phase2AccountPool[];
   readonly triggers?: readonly Phase2TaskTrigger[];
   readonly notices?: readonly Phase2BannerNotice[];
@@ -60,13 +51,11 @@ interface Phase2Seed {
 
 /** Seeds the shared registry for one test and restores the default-off state on dispose. */
 function seedPhase2(seed: Phase2Seed): Disposable {
-  appAtomRegistry.set(phase2SearchResultsAtom, seed.search ?? null);
   appAtomRegistry.set(phase2FailoverPoolsAtom, seed.pools ?? []);
   appAtomRegistry.set(phase2AutomationEventsAtom, seed.triggers ?? []);
   appAtomRegistry.set(phase2BannerNoticesAtom, seed.notices ?? []);
   return {
     [Symbol.dispose]() {
-      appAtomRegistry.set(phase2SearchResultsAtom, null);
       appAtomRegistry.set(phase2FailoverPoolsAtom, []);
       appAtomRegistry.set(phase2AutomationEventsAtom, []);
       appAtomRegistry.set(phase2BannerNoticesAtom, []);
@@ -106,66 +95,6 @@ function UsageLimitBannerSlot(props: Phase2UsageLimitBannerSlotProps) {
 const renderSlot = (ui: ReactNode) =>
   render(<AppAtomRegistryProvider>{ui}</AppAtomRegistryProvider>, { router: false });
 
-function pastSessionHit(
-  overrides: Pick<Phase2PastSessionHit, "title" | "snippet" | "projectName" | "providerDriver"> & {
-    readonly id: string;
-  },
-): Phase2PastSessionHit {
-  const projectId = ProjectId.make(`project:${overrides.projectName}`);
-  return {
-    threadId: ThreadId.make(`thread:${overrides.id}`),
-    projectId,
-    providerDriver: overrides.providerDriver,
-    sourceKind: "message",
-    title: overrides.title,
-    snippet: overrides.snippet,
-    projectName: overrides.projectName,
-    rank: 0.5,
-    createdAt: "2026-12-01T10:00:00.000Z",
-    provenance: {
-      projectId,
-      sensitivityScope: "internal_engineering",
-      provenanceState: "clean",
-      grantEpoch: GrantEpoch.make(7),
-    },
-  };
-}
-
-const providerHits = [
-  pastSessionHit({
-    id: "claude",
-    providerDriver: ProviderDriverKind.make("claudeAgent"),
-    title: "Fix login redirect",
-    snippet: "the redirect loop came from a stale session cookie",
-    projectName: "Storefront",
-  }),
-  pastSessionHit({
-    id: "codex",
-    providerDriver: ProviderDriverKind.make("codex"),
-    title: "Checkout cleanup",
-    snippet: "moved the redirect after payment into the router",
-    projectName: "Payments",
-  }),
-  pastSessionHit({
-    id: "antigravity",
-    providerDriver: ProviderDriverKind.make("antigravity"),
-    title: "Docs migration",
-    snippet: "old links now redirect to the new handbook",
-    projectName: "Handbook",
-  }),
-];
-
-function pastSessions(overrides: Partial<Phase2PastSessions> = {}): Phase2PastSessions {
-  return {
-    query,
-    grantEpoch: GrantEpoch.make(7),
-    verificationState: "EMIT",
-    totalCount: 37,
-    hits: providerHits,
-    ...overrides,
-  };
-}
-
 function textOf(screen: { readonly container: HTMLElement }) {
   return screen.container.textContent ?? "";
 }
@@ -202,7 +131,6 @@ describe("phase 2 inline slots", () => {
     using _state = seedPhase2({});
     await using screen = await renderSlot(
       <>
-        <Phase2CommandPaletteSlot query={query} />
         <Phase2ProviderSettingsSlot environmentId={environmentId} readOnly={false} />
         <Phase2ScheduledTasksSlot environmentIds={[environmentId]} />
         <UsageLimitBannerSlot runId={runId} errorCode="usage_limit" />
@@ -210,87 +138,6 @@ describe("phase 2 inline slots", () => {
     );
 
     expect(screen.container.innerHTML).toBe("");
-  });
-
-  describe("command palette past sessions", () => {
-    it("lists hits across providers with a provider badge, project and title · snippet", async () => {
-      using _state = seedPhase2({ search: pastSessions() });
-      await using screen = await renderSlot(<Phase2CommandPaletteSlot query={query} />);
-
-      await expect.element(screen.getByText("Past sessions")).toBeVisible();
-      for (const [hit, provider] of [
-        [providerHits[0]!, /\bClaude\b/],
-        [providerHits[1]!, /\bCodex\b/],
-        [providerHits[2]!, /\bAntigravity\b/],
-      ] as const) {
-        await expect.element(screen.getByText(`${hit.title} · ${hit.snippet}`)).toBeVisible();
-        await expect.element(screen.getByText(provider)).toBeVisible();
-        expect(textOf(screen)).toContain(hit.projectName);
-      }
-      // Neither the total count nor a rank leaks into the palette.
-      expect(textOf(screen)).not.toContain("37");
-      expect(textOf(screen)).not.toContain("0.5");
-    });
-
-    it("shows at most eight rows however many hits arrive", async () => {
-      const titles = [
-        "Alpha",
-        "Bravo",
-        "Charlie",
-        "Delta",
-        "Echo",
-        "Foxtrot",
-        "Golf",
-        "Hotel",
-        "India",
-        "Juliet",
-        "Kilo",
-        "Lima",
-      ].map((word) => `Session ${word}`);
-      const hits = titles.map((title) =>
-        pastSessionHit({
-          id: title,
-          providerDriver: ProviderDriverKind.make("codex"),
-          title,
-          snippet: "a redirect note",
-          projectName: "Storefront",
-        }),
-      );
-      using _state = seedPhase2({ search: pastSessions({ hits, totalCount: hits.length }) });
-      await using screen = await renderSlot(<Phase2CommandPaletteSlot query={query} />);
-
-      await expect.element(screen.getByText("Past sessions")).toBeVisible();
-      const shown = titles.filter((title) => textOf(screen).includes(title));
-      expect(shown.length).toBeGreaterThan(0);
-      expect(shown.length).toBeLessThanOrEqual(8);
-      expect(textOf(screen)).not.toContain(String(hits.length));
-    });
-
-    it.each([
-      [
-        "a revoked grant epoch suppresses every hit",
-        pastSessions({ verificationState: "SUPPRESS_ALL" }),
-      ],
-      [
-        "unknown provenance on a hit",
-        pastSessions({
-          hits: providerHits.map((hit) => ({
-            ...hit,
-            provenance: { ...hit.provenance, provenanceState: "unknown" as const },
-          })),
-        }),
-      ],
-    ])("collapses to one muted row when %s", async (_name, search) => {
-      using _state = seedPhase2({ search });
-      await using screen = await renderSlot(<Phase2CommandPaletteSlot query={query} />);
-
-      await expect.element(screen.getByText("Search unavailable for this scope")).toBeVisible();
-      for (const hit of providerHits) {
-        expect(textOf(screen)).not.toContain(hit.snippet);
-        expect(textOf(screen)).not.toContain(hit.title);
-      }
-      expect(textOf(screen)).not.toMatch(/\d/);
-    });
   });
 
   describe("provider settings accounts pool", () => {
@@ -428,192 +275,6 @@ describe("phase 2 inline slots", () => {
     });
   });
   describe("live commands", () => {
-    it("searches past sessions live as the palette query changes", async () => {
-      using _state = seedPhase2({});
-      const search = fakeCommand((input: { readonly query: string }) =>
-        Effect.succeed({
-          grantEpoch: GrantEpoch.make(7),
-          verificationState: "EMIT" as const,
-          totalCount: 1,
-          hits: [providerHits[0]!].filter(() => input.query === query),
-        }),
-      );
-      await using screen = await renderSlot(
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />,
-      );
-
-      await expect.element(screen.getByText("Past sessions")).toBeVisible();
-      await expect.element(screen.getByText(providerHits[0]!.snippet)).toBeVisible();
-      await expect.element(screen.getByText(/\bClaude\b/)).toBeVisible();
-      expect(search.calls).toHaveLength(1);
-      expect(search.calls[0]).toMatchObject({ environmentId, input: { query } });
-    });
-
-    it("hides hits cached for another environment and re-asks the active one", async () => {
-      const otherEnvironmentId = EnvironmentId.make("environment:phase2-other");
-      using _state = seedPhase2({
-        search: pastSessions({ environmentId: otherEnvironmentId }),
-      });
-      const search = fakeCommand(() =>
-        Effect.succeed({
-          grantEpoch: GrantEpoch.make(9),
-          verificationState: "EMIT" as const,
-          totalCount: 1,
-          hits: [providerHits[1]!],
-        }),
-      );
-      await using screen = await renderSlot(
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />,
-      );
-
-      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
-      await expect.element(screen.getByText(providerHits[1]!.snippet)).toBeVisible();
-      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
-      expect(search.calls).toEqual([{ environmentId, input: { query, limit: 8 } }]);
-      expect(appAtomRegistry.get(phase2SearchResultsAtom)?.environmentId).toBe(environmentId);
-    });
-
-    it("re-asks on reopen even when the same query is cached, so a revoked grant collapses", async () => {
-      using _state = seedPhase2({});
-      let grantRevoked = false;
-      const search = fakeCommand(() =>
-        Effect.succeed({
-          grantEpoch: GrantEpoch.make(grantRevoked ? 10 : 7),
-          verificationState: grantRevoked ? ("SUPPRESS_ALL" as const) : ("EMIT" as const),
-          totalCount: grantRevoked ? 0 : 1,
-          hits: grantRevoked ? [] : [providerHits[0]!],
-        }),
-      );
-      const slot = (
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />
-      );
-      {
-        await using first = await renderSlot(slot);
-        await expect.element(first.getByText(providerHits[0]!.snippet)).toBeVisible();
-      }
-
-      grantRevoked = true;
-      await using reopened = await renderSlot(slot);
-
-      await expect.element(reopened.getByText("Search unavailable for this scope")).toBeVisible();
-      expect(textOf(reopened)).not.toContain(providerHits[0]!.snippet);
-      expect(search.calls).toHaveLength(2);
-    });
-
-    it("shows no cached hits on reopen until this open's live search answers", async () => {
-      using _state = seedPhase2({ search: pastSessions({ environmentId }) });
-      let answer: (() => void) | undefined;
-      const search = fakeCommand(() =>
-        Effect.callback<{
-          grantEpoch: GrantEpoch;
-          verificationState: "SUPPRESS_ALL";
-          totalCount: number;
-          hits: never[];
-        }>((resume) => {
-          answer = () =>
-            resume(
-              Effect.succeed({
-                grantEpoch: GrantEpoch.make(10),
-                verificationState: "SUPPRESS_ALL" as const,
-                totalCount: 0,
-                hits: [],
-              }),
-            );
-        }),
-      );
-      await using screen = await renderSlot(
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />,
-      );
-
-      expect(textOf(screen)).toBe("");
-      await expect.poll(() => search.calls.length).toBe(1);
-      expect(textOf(screen)).toBe("");
-      answer!();
-      await expect.element(screen.getByText("Search unavailable for this scope")).toBeVisible();
-      expect(textOf(screen)).not.toContain(providerHits[0]!.snippet);
-    });
-
-    it("hides verified hits as soon as search permission is revoked", async () => {
-      using _state = seedPhase2({});
-      const permission = Atom.make(true);
-      const search = fakeCommand(
-        () =>
-          Effect.succeed({
-            grantEpoch: GrantEpoch.make(7),
-            verificationState: "EMIT" as const,
-            totalCount: 1,
-            hits: [providerHits[0]!],
-          }),
-        permission,
-      );
-      await using screen = await renderSlot(
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />,
-      );
-      await expect.element(screen.getByText(providerHits[0]!.snippet)).toBeVisible();
-
-      appAtomRegistry.set(permission, false);
-
-      await expect.poll(() => textOf(screen)).toBe("");
-      expect(search.calls).toHaveLength(1);
-    });
-
-    it("never renders unstamped cached hits for an active environment", async () => {
-      using _state = seedPhase2({ search: pastSessions() });
-      await using screen = await renderSlot(
-        <PaletteSearchSlot query={query} environmentId={environmentId} />,
-      );
-
-      expect(textOf(screen)).toBe("");
-    });
-
-    it.each([
-      [
-        "the scope is suppressed",
-        () =>
-          Effect.succeed({
-            grantEpoch: GrantEpoch.make(8),
-            verificationState: "SUPPRESS_ALL" as const,
-            totalCount: 3,
-            hits: providerHits,
-          }),
-      ],
-      ["the request fails", () => Effect.fail(new FakeRpcError({ reason: "socket closed" }))],
-    ])("collapses a live search when %s", async (_name, respond) => {
-      using _state = seedPhase2({});
-      const search = fakeCommand(respond);
-      await using screen = await renderSlot(
-        <PaletteSearchSlot
-          query={query}
-          environmentId={environmentId}
-          commands={{ queryScoped: search.command }}
-        />,
-      );
-
-      await expect.element(screen.getByText("Search unavailable for this scope")).toBeVisible();
-      expect(search.calls).toHaveLength(1);
-      expect(textOf(screen)).not.toMatch(/\d|socket/);
-    });
-
     it("releases a pinned account by switching the thread to a ready one", async () => {
       const threadId = ThreadId.make("thread:pinned");
       using _state = seedPhase2({ pools: [accountPool({ threadId })] });
