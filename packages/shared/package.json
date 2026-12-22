@@ -42,6 +42,7 @@
     "./releaseResource": "./src/releaseResource.ts",
     "./routineSpan": "./src/routineSpan.ts",
     "./observability": "./src/observability.ts",
+    "./makersServices": "./src/makersServices.ts",
     "./otelEnvironment": "./src/otelEnvironment.ts",
     "./httpObservability": "./src/httpObservability.ts",
     "./editor": "./src/editor.ts",

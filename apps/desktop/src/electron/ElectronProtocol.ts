@@ -9,6 +9,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Electron from "electron";
 
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
@@ -79,7 +80,7 @@ function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInpu
     "'unsafe-inline'",
     "'wasm-unsafe-eval'",
     ...(clerkOrigin ? [clerkOrigin] : []),
-    "https://challenges.cloudflare.com",
+    ...(MAKERS_SERVICES ? ["https://challenges.cloudflare.com"] : []),
   ];
 
   // User-configured environment origins are unknown here, so allow supported network schemes.

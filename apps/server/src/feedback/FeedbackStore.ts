@@ -13,6 +13,7 @@ import {
   type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -94,7 +95,7 @@ export const allowedBy = (
   userRequested: boolean,
   source: FeedbackSource,
 ): Effect.Effect<void, FeedbackOffError | FeedbackNotRequestedError> =>
-  mode === "off"
+  !MAKERS_SERVICES || mode === "off"
     ? Effect.fail(new FeedbackOffError({}))
     : mode === "on-request" && !userRequested
       ? Effect.fail(new FeedbackNotRequestedError({ source }))

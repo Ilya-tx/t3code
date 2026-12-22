@@ -9,6 +9,7 @@ import type {
   DesktopSnapShotEvent,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
@@ -33,7 +34,9 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
   );
 }
 
-exposeClerkBridge({ passkeys: true });
+if (MAKERS_SERVICES) {
+  exposeClerkBridge({ passkeys: true });
+}
 
 // Runs before any app script reads localStorage. See DesktopLegacyLocalStorage.
 try {
@@ -109,7 +112,7 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
 let cachedLocalEnvironmentEnabled: boolean | undefined;
 
 contextBridge.exposeInMainWorld("desktopBridge", {
-  connectConfig: __T3CODE_BUILD_CONNECT_CONFIG__,
+  connectConfig: MAKERS_SERVICES ? __T3CODE_BUILD_CONNECT_CONFIG__ : null,
   isCustomFrontend: () => ipcRenderer.sendSync(IpcChannels.IS_CUSTOM_FRONTEND_CHANNEL) === true,
   restoreBundledFrontend: () => ipcRenderer.invoke(IpcChannels.RESTORE_BUNDLED_FRONTEND_CHANNEL),
   chooseCustomFrontend: () => ipcRenderer.invoke(IpcChannels.CHOOSE_CUSTOM_FRONTEND_CHANNEL),

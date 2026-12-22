@@ -1,3 +1,4 @@
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 
 declare const __T3CODE_BUILD_RELAY_URL__: string | undefined;
@@ -25,8 +26,10 @@ export const buildTimeClerkCliOAuthClientId = readBuildTimeValue(
     : __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__,
 );
 
-export const hasCloudPublicConfig = Boolean(
-  (normalizeSecureRelayUrl(process.env.T3CODE_RELAY_URL ?? "") ?? buildTimeRelayUrl) &&
-  (process.env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() || buildTimeClerkPublishableKey) &&
-  (process.env.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || buildTimeClerkCliOAuthClientId),
-);
+export const hasCloudPublicConfig =
+  MAKERS_SERVICES &&
+  Boolean(
+    (normalizeSecureRelayUrl(process.env.T3CODE_RELAY_URL ?? "") ?? buildTimeRelayUrl) &&
+    (process.env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() || buildTimeClerkPublishableKey) &&
+    (process.env.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || buildTimeClerkCliOAuthClientId),
+  );

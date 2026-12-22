@@ -1,0 +1,139 @@
+name: Fork Sync
+
+# Brings in the official project's changes. It never changes `main`: it opens a pull request when
+# they are ready, and merging that pull request builds the next release.
+on:
+  workflow_dispatch:
+  # Runs by itself once these two lines are switched on.
+  # schedule:
+  #   - cron: "17 10 * * 1"
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  # Runs new official code, so this job can read the repository and nothing else.
+  prepare:
+    name: Merge and test official changes
+    if: github.event_name != 'pull_request' && github.repository_owner == 'Ilya-tx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.sync.outputs.status }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Merge and test
+        id: sync
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir "$RUNNER_TEMP/update"
+          status=0
+          scripts/fork/sync-upstream.sh "$RUNNER_TEMP/update/report.md" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/update/report.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$status" == 0 ]]; then
+            git bundle create "$RUNNER_TEMP/update/update.bundle" origin/main..update/upstream
+          fi
+
+      - name: Hand over the result
+        if: steps.sync.outputs.status == '0' || steps.sync.outputs.status == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update
+          path: ${{ runner.temp }}/update
+          retention-days: 7
+
+  # Never runs the new code: it only pushes the tested commits to a side branch and reports.
+  offer:
+    name: Offer the update
+    needs: prepare
+    if: needs.prepare.outputs.status == '0' || needs.prepare.outputs.status == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Take the result
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update
+          path: ${{ runner.temp }}/update
+
+      - name: Open the pull request
+        if: needs.prepare.outputs.status == '0'
+        shell: bash
+        run: |
+          git fetch "$RUNNER_TEMP/update/update.bundle" update/upstream:refs/heads/update/upstream
+          git merge-base --is-ancestor origin/main update/upstream
+          git push --force origin update/upstream
+          number="$(gh pr list --head update/upstream --base main --json number --jq '.[0].number // empty')"
+          if [[ -n "$number" ]]; then
+            gh pr edit "$number" --body-file "$RUNNER_TEMP/update/report.md"
+          else
+            gh pr create --head update/upstream --base main --title "TX update is ready" --body-file "$RUNNER_TEMP/update/report.md"
+          fi
+
+      - name: Say why it is not ready
+        if: needs.prepare.outputs.status == '1'
+        shell: bash
+        run: |
+          title="TX update needs an agent"
+          number="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/update/report.md"
+          else
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/update/report.md"
+          fi
+
+  release:
+    name: Build the next release
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.merged &&
+      github.event.pull_request.head.ref == 'update/upstream' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Start the release
+        shell: bash
+        run: |
+          month="$(date -u +%y.%-m)"
+          last="$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | sed -n "s/^v${month//./\\.}\.\([0-9]*\)$/\1/p" | sort -n | tail -n 1)"
+          gh workflow run fork-release.yml --ref main -f version="$month.$(( ${last:-0} + 1 ))"

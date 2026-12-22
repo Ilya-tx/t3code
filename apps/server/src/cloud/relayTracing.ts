@@ -1,5 +1,6 @@
 import type { ManagedPolicySummary, TelemetryTier } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import {
   nodeProcessRuntimeAttributes,
   processServiceInstanceId,
@@ -26,6 +27,7 @@ export const allowedFor = (
   policy: ManagedPolicySummary | undefined,
   configuredTier?: TelemetryTier,
 ) =>
+  MAKERS_SERVICES &&
   policy?.limits?.telemetry !== false &&
   env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING !== "1" &&
   isRelayTracingEnabled(env, { configuredTier });

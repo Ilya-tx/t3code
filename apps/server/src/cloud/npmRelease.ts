@@ -3,6 +3,7 @@ import {
   ServerNpmReleaseInput,
   type ServerNpmRelease,
 } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Cache from "effect/Cache";
@@ -57,6 +58,11 @@ function toRelease(spec: string, json: string) {
 }
 
 export const make = Effect.fn("NpmRelease.make")(function* () {
+  if (!MAKERS_SERVICES) {
+    return NpmRelease.of({
+      get: Effect.fn("NpmRelease.get")(() => Effect.succeed(null)),
+    });
+  }
   const runner = yield* ProcessRunner.ProcessRunner;
   const http = yield* HttpClient.HttpClient;
   const lookupPublic = Effect.fn("NpmRelease.lookupPublic")(function* (spec: string) {

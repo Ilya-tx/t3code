@@ -5,6 +5,7 @@ import {
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import { findVoiceDecoder } from "@t3tools/shared/m4a";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { MAX_SOCKET_ACK_WINDOW } from "@t3tools/shared/socketFrameParts";
 import * as Context from "effect/Context";
@@ -296,13 +297,13 @@ export const make = Effect.gen(function* () {
       ignoredFileListing: true,
       ignoredFileSearch: true,
       windowsDrivePaths,
-      triage: true,
+      triage: MAKERS_SERVICES,
       oneTimeSchedules: true,
       freshContext: true,
       scheduledTaskThreadModes: true,
       scheduledTaskSendMode: true,
       scheduledTaskGateScripts: true,
-      npmReleaseLookup: true,
+      npmReleaseLookup: MAKERS_SERVICES,
       voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),
       cloudVoiceTranscription: true,
       voicePcm16: true,
@@ -331,9 +332,9 @@ export const make = Effect.gen(function* () {
       shellThreadFamilies: true,
       shellOlderSettled: true,
       htmlPreviewTheme: true,
-      agentFeedback: true,
-      cloudMintKeyManifests: true,
-      telemetryTiers: true,
+      agentFeedback: MAKERS_SERVICES,
+      cloudMintKeyManifests: MAKERS_SERVICES,
+      telemetryTiers: MAKERS_SERVICES,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };

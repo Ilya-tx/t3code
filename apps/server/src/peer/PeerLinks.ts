@@ -43,6 +43,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { withoutMakersAddresses } from "./makersAddresses.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
@@ -323,7 +324,7 @@ const make = Effect.gen(function* () {
     return {
       environmentId: EnvironmentId.make(row.environment_id),
       label: row.label,
-      urls: yield* decodeUrls(row.urls_json),
+      urls: withoutMakersAddresses(yield* decodeUrls(row.urls_json)),
       access: yield* decodeAccess(row.access),
       linkedAt: DateTime.makeUnsafe(row.linked_at),
       // Its token predates link fencing, so the peer would not fence its work:
@@ -707,7 +708,7 @@ const make = Effect.gen(function* () {
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
     function* (environmentId: EnvironmentId, urlsJson: string, token: string) {
-      const urls = yield* decodeUrls(urlsJson);
+      const urls = withoutMakersAddresses(yield* decodeUrls(urlsJson));
       // A race over no addresses never settles.
       if (urls.length === 0) return false;
       yield* Effect.raceAll(

@@ -4,6 +4,7 @@ import {
   type ServerPrepareTriageInput,
   type ServerPrepareTriageResult,
 } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -70,6 +71,18 @@ export const pickSourceRef = (lsRemoteOutput: string, version: string) => {
 };
 
 const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    return TriageService.of({
+      prepare: Effect.fn("TriageService.prepare")(() =>
+        Effect.fail(
+          new ServerPrepareTriageError({
+            cause: "Triage is disabled in this build.",
+          }),
+        ),
+      ),
+      drain: Effect.void,
+    });
+  }
   const config = yield* ServerConfig.ServerConfig;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const fs = yield* FileSystem.FileSystem;

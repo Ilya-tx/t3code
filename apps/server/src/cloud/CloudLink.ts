@@ -25,6 +25,7 @@ import {
   type RelayManagedEndpointRuntimeConfig,
   RelayOkResponse,
 } from "@t3tools/contracts/relay";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import {
   decodeRelayJwt,
@@ -1544,6 +1545,7 @@ const make = Effect.fn("CloudLink.make")(function* (options?: {
         }),
       );
       if (
+        MAKERS_SERVICES &&
         result.hostRequest !== null &&
         HostEnrollment.isActiveHostRequestStatus(result.hostRequest.status)
       ) {

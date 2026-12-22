@@ -6,6 +6,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { CLOUD_LINKED_USER_ID } from "../cloud/config.ts";
@@ -136,18 +137,22 @@ const upsertAnonymousId = Effect.gen(function* () {
  * The install ID is the hash of a random ID in the state directory. Identity never
  * comes from a provider's sign-in files or account. Null disables telemetry.
  */
-export const getTelemetryIdentity = upsertAnonymousId.pipe(
-  Effect.map(hashTelemetryId),
-  Effect.catch((error) => logTelemetryIdentityError(error).pipe(Effect.as(null))),
-  Effect.map((installId) => ({ distinctId: installId, installId })),
-  Effect.withSpan("getTelemetryIdentity"),
-);
+export const getTelemetryIdentity = Effect.suspend(() =>
+  MAKERS_SERVICES
+    ? upsertAnonymousId.pipe(
+        Effect.map(hashTelemetryId),
+        Effect.catch((error) => logTelemetryIdentityError(error).pipe(Effect.as(null))),
+        Effect.map((installId) => ({ distinctId: installId, installId })),
+      )
+    : Effect.succeed({ distinctId: null, installId: null }),
+).pipe(Effect.withSpan("getTelemetryIdentity"));
 
 /**
  * The owner the server can read without a client: the linked T3 Connect
  * account. Clients add `connect` and `device` owners when they connect.
  */
 export const getServerOwners = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) return [];
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const connectUser = yield* secrets.get(CLOUD_LINKED_USER_ID).pipe(
     Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes))),

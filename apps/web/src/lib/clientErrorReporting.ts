@@ -1,5 +1,6 @@
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { type ClientErrorSource, sendingTelemetryTier } from "@t3tools/contracts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { extractAppStackFrames, scrubErrorTag } from "@t3tools/shared/telemetryScrub";
 
 import { getClientTelemetryTier } from "~/cloud/publicConfig";
@@ -16,6 +17,7 @@ const MAX_REPORTED = 50;
  * only when this device and that host are both at Full, so a Minimal host never receives it.
  */
 export function reportClientError(source: ClientErrorSource, error: unknown): void {
+  if (!MAKERS_SERVICES) return;
   if (getClientTelemetryTier() !== "full") return;
   const environmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
   const status = appAtomRegistry.get(primaryServerConfigAtom)?.observability.telemetry;
@@ -40,6 +42,7 @@ export function reportClientError(source: ClientErrorSource, error: unknown): vo
 
 /** Reports uncaught errors and unhandled rejections of this window. */
 export function startClientErrorReporting(): void {
+  if (!MAKERS_SERVICES) return;
   window.addEventListener("error", (event) => reportClientError("window.error", event.error));
   window.addEventListener("unhandledrejection", (event) =>
     reportClientError("window.unhandledrejection", event.reason),

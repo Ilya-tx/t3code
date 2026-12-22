@@ -10,6 +10,7 @@ import * as Scope from "effect/Scope";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { OtlpExporter, OtlpSerialization, OtlpTracer } from "effect/observability";
+import { MAKERS_SERVICES } from "./makersServices.ts";
 import { scrubErrorTag } from "./telemetryScrub.ts";
 
 export interface RelayClientTracingConfig {
@@ -242,7 +243,7 @@ export function layer(
   resource: RelayClientTracingResource,
   options?: { readonly consent?: RelayTracingConsent },
 ): Layer.Layer<never, never, HttpClient.HttpClient> {
-  if (config === null) {
+  if (!MAKERS_SERVICES || config === null) {
     return Layer.succeed(RelayClientTracer, Option.none());
   }
   const consent = options?.consent ?? { current: () => 0, update: () => {} };

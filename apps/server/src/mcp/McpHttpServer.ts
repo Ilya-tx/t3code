@@ -43,6 +43,7 @@ import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as Guard from "../guard/Guard.ts";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -361,7 +362,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   );
   const settingsFlags = serverSettings.getSettings.pipe(
     Effect.map((settings) => ({
-      agentFeedback: settings.agentFeedback.mode,
+      agentFeedback: MAKERS_SERVICES ? settings.agentFeedback.mode : ("off" as const),
       workflows: settings.workflowsEnabled,
       threadGroups: settings.threadGroupsEnabled,
     })),

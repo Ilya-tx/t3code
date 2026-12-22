@@ -14,6 +14,7 @@ import {
   type TelemetryTier,
 } from "@t3tools/contracts";
 
+import { MAKERS_SERVICES } from "./makersServices.ts";
 import { OtlpHeadersFromString, OtlpProtocol, type SignalExport } from "./observability.ts";
 
 type OtlpSignalName = "TRACES" | "METRICS" | "LOGS";
@@ -374,6 +375,9 @@ export function resolveTelemetryStatus(input: {
     ...(lockDetail === "" ? {} : { lockDetail }),
   });
 
+  if (!MAKERS_SERVICES) {
+    return { effectiveTier: "off", configuredTier: "off", lockedBy: "environment" };
+  }
   if (input.deniedByPolicy !== undefined) {
     return locked("off", input.deniedByPolicy.trim(), "managed_policy");
   }
@@ -398,6 +402,7 @@ export const isRelayTracingEnabled = (
   env: Readonly<Record<string, string | undefined>>,
   telemetry?: Omit<Parameters<typeof resolveTelemetryStatus>[0], "env">,
 ) =>
+  MAKERS_SERVICES &&
   Config.all(sdkFlags).pipe(
     Effect.map(
       ({ t3, spec }) =>

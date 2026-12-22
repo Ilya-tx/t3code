@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import * as NetService from "@t3tools/shared/Net";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -239,12 +240,16 @@ function makeSubcommandEntries(
       description: "Read usage and subscription limits as JSON from the running local server.",
       load: () => import("./cli/usage.ts").then((m) => m.usageCommand),
     },
-    {
-      name: "feedback",
-      description:
-        "Send feedback about T3 Code to the T3 team. Set Agent feedback to Automatic in Settings > Maintenance to send from the CLI. To review a report first, ask your agent in a thread.",
-      load: () => import("./cli/feedback.ts").then((m) => m.feedbackCommand),
-    },
+    ...(MAKERS_SERVICES
+      ? [
+          {
+            name: "feedback",
+            description:
+              "Send feedback about T3 Code to the T3 team. Set Agent feedback to Automatic in Settings > Maintenance to send from the CLI. To review a report first, ask your agent in a thread.",
+            load: () => import("./cli/feedback.ts").then((m) => m.feedbackCommand),
+          },
+        ]
+      : []),
     {
       name: "workflow",
       description: "Start, inspect and steer durable workflow runs on the running server.",
@@ -326,12 +331,16 @@ function makeSubcommandEntries(
       description: "Inspect the administrator's managed policy.",
       load: () => import("./cli/policy.ts").then((m) => m.policyCommand),
     },
-    {
-      name: "triage",
-      description:
-        "Investigate a T3 Code problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue.",
-      load: () => import("./cli/triage.ts").then((m) => m.triageCommand),
-    },
+    ...(MAKERS_SERVICES
+      ? [
+          {
+            name: "triage",
+            description:
+              "Investigate a T3 Code problem on this machine with Claude Code, Codex, or Antigravity, and help file a good issue.",
+            load: () => import("./cli/triage.ts").then((m) => m.triageCommand),
+          },
+        ]
+      : []),
     cloudEnabled
       ? {
           name: "connect",

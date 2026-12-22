@@ -1,5 +1,6 @@
 // T3 ingest retains events and deduplicates retries by UUID.
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { resolveTelemetryStatus } from "@t3tools/shared/otelEnvironment";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import { scrubErrorTag, scrubModelId } from "@t3tools/shared/telemetryScrub";
@@ -216,6 +217,30 @@ function serverOsFromNodePlatform(platform: string): ClientOs {
 
 /** @public */
 export const make = Effect.gen(function* () {
+  if (!MAKERS_SERVICES) {
+    const offStatus: ServerTelemetryStatus = {
+      effectiveTier: "off",
+      configuredTier: "off",
+      lockedBy: "environment",
+    };
+    return AnalyticsService.of({
+      status: Effect.succeed(offStatus),
+      statusChanges: Stream.empty,
+      record: Effect.fn("AnalyticsService.record")(() => Effect.succeed(false)),
+      recordError: Effect.fn("AnalyticsService.recordError")(() => Effect.succeed(false)),
+      setTier: Effect.fn("AnalyticsService.setTier")(() =>
+        Effect.fail(
+          new TelemetryLockedError({
+            lockedBy: "environment",
+            effectiveTier: "off",
+          }),
+        ),
+      ),
+      flush: Effect.void,
+      recordOwners: Effect.fn("AnalyticsService.recordOwners")(() => Effect.void),
+      watchOwners: Effect.fn("AnalyticsService.watchOwners")(() => Effect.void),
+    });
+  }
   const telemetryConfig = yield* TelemetryEnvConfig;
   // Desktop shell discovery updates this record in place, so it is read again for each status.
   const hostEnvironment = yield* HostProcess.Environment;

@@ -9,3 +9,5 @@ packages/issue-tracker-linear/schema/** linguist-generated
 apps/server/schema/** linguist-generated
 **/*.graphql.ts linguist-generated
 packages/shared/src/htmlRender/assets.generated.ts linguist-generated
+# Ours replaces upstream's; `scripts/fork/sync-upstream.sh` keeps it through merges.
+README.md merge=ours
