@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   LeaseGeneration,
   OperationId,
+  type OperationReceipt,
   type OwnerOnlyAction,
   ParentEdgeId,
   ProjectId,
@@ -86,6 +87,21 @@ const makeTestLayer = (options?: {
 
   return handlerLayer;
 };
+
+const seedReceipt = Effect.fnUntraced(function* (receipt: OperationReceipt) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO phase2_operation_receipts ${sql.insert({
+      operation_id: receipt.operationId,
+      thread_id: receipt.threadId,
+      lease_generation: receipt.leaseGeneration,
+      effect_class: receipt.effectClass,
+      outcome_hash: receipt.outcomeHash,
+      provenance_json: JSON.stringify(receipt.receiptProvenance),
+      committed_at: receipt.committedAt,
+    })}
+  `;
+});
 
 const seedEdge = Effect.fnUntraced(function* (overrides?: {
   readonly edgeId?: ParentEdgeId;
@@ -223,20 +239,17 @@ describe("Phase2ControlToolkit handlers", () => {
     () =>
       Effect.gen(function* () {
         yield* seedEdge({ state: "UNKNOWN", leaseGeneration: 2 });
-        const control = yield* ControlService.TaskControlService;
         const opAdopted = OperationId.make("op-mcp-reconcile-adopted");
         const opMissing = OperationId.make("op-mcp-reconcile-missing");
 
-        yield* control.recordReceipt({
-          receipt: {
-            operationId: opAdopted,
-            threadId: childThreadId,
-            leaseGeneration: LeaseGeneration.make(2),
-            effectClass: "EXTERNAL_SIDE_EFFECT",
-            outcomeHash: "sha256:mcp-adopted-outcome",
-            receiptProvenance: "mcp:confirmed",
-            committedAt: DateTime.formatIso(yield* DateTime.now),
-          },
+        yield* seedReceipt({
+          operationId: opAdopted,
+          threadId: childThreadId,
+          leaseGeneration: LeaseGeneration.make(2),
+          effectClass: "EXTERNAL_SIDE_EFFECT",
+          outcomeHash: "sha256:mcp-adopted-outcome",
+          receiptProvenance: "mcp:confirmed",
+          committedAt: DateTime.formatIso(yield* DateTime.now),
         });
 
         const adopted = yield* callTool("t3_edge_reconcile", {

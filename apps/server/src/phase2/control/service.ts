@@ -1,6 +1,4 @@
 import {
-  type AdvanceLeaseInput,
-  type AdvanceLeaseResult,
   type ApprovalDecisionState,
   type ApprovalResponseInput,
   type ApprovalResponseResult,
@@ -20,8 +18,6 @@ import {
   type ProviderApprovalDecision,
   type ReconcileEdgeInput,
   type ReconcileEdgeResult,
-  type RecordOperationReceiptInput,
-  type RecordOperationReceiptResult,
   ReviewEdgeSummary,
   type RuntimeRequestId,
   StaleLeaseError,
@@ -62,9 +58,6 @@ export class TaskControlService extends Context.Service<
       readonly childCeiling: string;
       readonly activeGuardPolicy?: "allow" | "ask" | "deny";
     }) => Effect.Effect<ParentEdge, TaskControlError>;
-    readonly recordReceipt: (
-      input: RecordOperationReceiptInput,
-    ) => Effect.Effect<RecordOperationReceiptResult, TaskControlError>;
     readonly reconcileEdge: (
       input: ReconcileEdgeInput,
       options?: { readonly expectedParentThreadId?: ThreadId },
@@ -72,9 +65,6 @@ export class TaskControlService extends Context.Service<
     readonly listReviewEdges: (
       input: ListReviewEdgesInput,
     ) => Effect.Effect<ListReviewEdgesResult, TaskControlError>;
-    readonly advanceLease: (
-      input: AdvanceLeaseInput,
-    ) => Effect.Effect<AdvanceLeaseResult, TaskControlError>;
     readonly respondApproval: (
       input: ApprovalResponseInput,
     ) => Effect.Effect<ApprovalResponseResult, TaskControlError>;
@@ -106,7 +96,6 @@ const encodeAuthorityJson = Schema.encodeSync(Schema.fromJsonString(EffectiveAut
 const decodeEdgeState = Schema.decodeUnknownOption(ParentEdgeState);
 const decodeReviewEdgeSummary = Schema.decodeUnknownOption(ReviewEdgeSummary);
 const decodeEffectClass = Schema.decodeUnknownOption(EffectClass);
-const encodeProvenanceJson = Schema.encodeSync(Schema.fromJsonString(TrimmedNonEmptyString));
 const decodeRuntimeRequestCapability = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -466,50 +455,6 @@ const make = Effect.gen(function* () {
     return LeaseGeneration.make(leaseGeneration);
   });
 
-  const insertOrLoadReceipt = Effect.fnUntraced(function* (receipt: OperationReceipt) {
-    const inserted = yield* sql<{ readonly operation_id: string }>`
-      INSERT INTO phase2_operation_receipts (
-        operation_id,
-        thread_id,
-        lease_generation,
-        effect_class,
-        outcome_hash,
-        provenance_json,
-        committed_at
-      ) VALUES (
-        ${receipt.operationId},
-        ${receipt.threadId},
-        ${receipt.leaseGeneration},
-        ${receipt.effectClass},
-        ${receipt.outcomeHash},
-        ${encodeProvenanceJson(receipt.receiptProvenance)},
-        ${receipt.committedAt}
-      )
-      ON CONFLICT(operation_id) DO NOTHING
-      RETURNING operation_id
-    `;
-    if (inserted.length > 0) {
-      return { recorded: true, receipt };
-    }
-    const existingRow = yield* findReceiptByOperationId(receipt.operationId);
-    if (existingRow !== undefined && existingRow.thread_id !== receipt.threadId) {
-      return yield* new AuthorityDeniedError({
-        action: "recordReceipt",
-        reason: "Operation receipt id is already bound to a different thread.",
-        threadId: receipt.threadId,
-      });
-    }
-    const decoded = existingRow === undefined ? Option.none() : decodeReceiptRow(existingRow);
-    if (Option.isNone(decoded)) {
-      return yield* new AuthorityDeniedError({
-        action: "recordReceipt",
-        reason: "Existing operation receipt could not be decoded.",
-        threadId: receipt.threadId,
-      });
-    }
-    return { recorded: false, receipt: decoded.value };
-  });
-
   const registerParentEdge = Effect.fn("Phase2Control.registerParentEdge")(function* (input: {
     readonly edgeId?: ParentEdgeId;
     readonly parentThreadId: ThreadId;
@@ -652,68 +597,6 @@ const make = Effect.gen(function* () {
           });
         }
         return decoded.value;
-      }),
-    );
-  });
-
-  const recordReceipt = Effect.fn("Phase2Control.recordReceipt")(function* (
-    input: RecordOperationReceiptInput,
-  ) {
-    return yield* withControlTransaction(insertOrLoadReceipt(input.receipt));
-  });
-
-  const advanceLease = Effect.fn("Phase2Control.advanceLease")(function* (
-    input: AdvanceLeaseInput,
-  ) {
-    const nowIso = DateTime.formatIso(yield* DateTime.now);
-    return yield* withControlTransaction(
-      Effect.gen(function* () {
-        const row = yield* findEdgeById(input.edgeId);
-        if (row === undefined) {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "Parent edge was not found.",
-          });
-        }
-        if (row.lease_generation !== input.expectedLeaseGeneration) {
-          return yield* new StaleLeaseError({
-            edgeId: input.edgeId,
-            expectedGeneration: input.expectedLeaseGeneration,
-            actualGeneration: LeaseGeneration.make(row.lease_generation),
-          });
-        }
-        if (row.state === "NEEDS_HUMAN_RECONCILE") {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "Edge requires human reconciliation before advancing lease.",
-          });
-        }
-        if (input.effectClass === "EXTERNAL_SIDE_EFFECT") {
-          return yield* new NeedsHumanReconcileError({
-            edgeId: input.edgeId,
-            effectClass: input.effectClass,
-            reason: "EXTERNAL_SIDE_EFFECT cannot auto-advance lease without human reconcile.",
-          });
-        }
-        const updated = yield* sql<{ readonly lease_generation: number }>`
-          UPDATE phase2_parent_edges
-          SET lease_generation = lease_generation + 1,
-              updated_at = ${nowIso}
-          WHERE edge_id = ${input.edgeId}
-            AND lease_generation = ${input.expectedLeaseGeneration}
-            AND state != 'NEEDS_HUMAN_RECONCILE'
-          RETURNING lease_generation
-        `;
-        const nextGeneration = updated[0]?.lease_generation;
-        if (nextGeneration === undefined) {
-          return yield* failWithStaleLease(input.edgeId, input.expectedLeaseGeneration);
-        }
-        return {
-          edgeId: input.edgeId,
-          leaseGeneration: LeaseGeneration.make(nextGeneration),
-        };
       }),
     );
   });
@@ -1393,10 +1276,8 @@ const make = Effect.gen(function* () {
 
   return TaskControlService.of({
     registerParentEdge,
-    recordReceipt,
     reconcileEdge,
     listReviewEdges,
-    advanceLease,
     respondApproval,
   });
 });
