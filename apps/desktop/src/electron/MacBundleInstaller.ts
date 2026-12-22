@@ -11,7 +11,7 @@ const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
  * permissions such as the microphone and screen recording to the signature, so signing every
  * update with one certificate keeps them. Without it, updates install with their ad-hoc signature.
  */
-export const LOCAL_SIGNING_IDENTITY = "TX Local Signing";
+const LOCAL_SIGNING_IDENTITY = "TX Local Signing";
 
 /** Waits for the app to exit, swaps the bundles, keeps the old one, and opens the app again. */
 const SWAP_SCRIPT = `
