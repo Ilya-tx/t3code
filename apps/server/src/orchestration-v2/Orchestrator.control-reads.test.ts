@@ -2041,8 +2041,8 @@ it.effect(
         (message) => message.id === startedWakes[0]!.userMessageId,
       );
       assert.isDefined(consolidated);
-      for (const { taskId } of spawnedTasks) {
-        assert.include(consolidated.text, taskId);
+      for (const index of spawnedTasks.keys()) {
+        assert.include(consolidated.text, `"Worker ${index}" [completed]`);
       }
     }).pipe(
       Effect.provide(
@@ -7250,8 +7250,8 @@ it.effect(
 
       const afterPromote = yield* projections.getThreadRecords(compactThreadId, ["runs"]);
       assert.equal(runByMsg(afterPromote.runs, oldCompactWakeMsgId).status, "cancelled");
-      assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).status, "queued");
-      assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).queuePosition, 1);
+      // The compaction had not reached its provider, so stopping it lets the message start at once.
+      assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).status, "starting");
       assert.equal(runByMsg(afterPromote.runs, newCompactWakeMsgId).status, "queued");
 
       const compactEndedAt = yield* DateTime.now;
