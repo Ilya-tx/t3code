@@ -16,6 +16,7 @@ export const LOCAL_SIGNING_IDENTITY = "TX Local Signing";
 /** Waits for the app to exit, swaps the bundles, keeps the old one, and opens the app again. */
 const SWAP_SCRIPT = `
 pid=$1 app=$2 staged=$3 previous=$4 work=$5
+mkdir -p "$(dirname "$previous")"
 exec >>"$previous.log" 2>&1
 i=0
 while kill -0 "$pid" 2>/dev/null; do
@@ -24,7 +25,6 @@ while kill -0 "$pid" 2>/dev/null; do
   sleep 0.2
 done
 rm -rf "$previous"
-mkdir -p "$(dirname "$previous")"
 if ! mv "$app" "$previous"; then echo "Could not move the old app."; open "$app"; exit 1; fi
 if ! mv "$staged" "$app"; then echo "Could not place the new app; restoring."; mv "$previous" "$app"; fi
 rm -rf "$work"
