@@ -5,6 +5,12 @@ import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contract
 import * as Option from "effect/Option";
 import type { DraftId } from "./composerDraftStore";
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    openArchived?: boolean;
+  }
+}
+
 export type ThreadRouteTarget =
   | {
       kind: "server";
@@ -35,6 +41,8 @@ export function resolveThreadRouteRenderState(input: {
   serverThreadDeleted: boolean;
   unlistedThreadDetail: EnvironmentThreadState;
   draftThreadExists: boolean;
+  /** The route was opened to read an archived thread, so its archive does not close it. */
+  openArchived?: boolean;
   /** The app has no enabled connection to the thread's environment, so its shell never goes live. */
   environmentUnreachable?: boolean;
 }): ThreadRouteRenderState {
@@ -55,7 +63,8 @@ export function resolveThreadRouteRenderState(input: {
   if (projection === null) {
     return Option.isSome(input.unlistedThreadDetail.error) ? "failed" : "loading";
   }
-  return projection.thread.deletedAt !== null || projection.thread.archivedAt !== null
+  return projection.thread.deletedAt !== null ||
+    (projection.thread.archivedAt !== null && input.openArchived !== true)
     ? "missing"
     : "ready";
 }

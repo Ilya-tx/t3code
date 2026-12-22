@@ -93,6 +93,9 @@ export function ThreadRouteView({
   const navigate = useNavigate();
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
+  const openArchived = useRouterState({
+    select: (state) => state.location.state.openArchived === true,
+  });
   const draftId = target.kind === "draft" ? target.draftId : null;
   const draftSession = useComposerDraftStore((store) =>
     draftId === null ? null : store.getDraftSession(draftId),
@@ -172,6 +175,7 @@ export function ThreadRouteView({
     serverThreadDeleted: serverThreadShell?.deletedAt != null,
     unlistedThreadDetail,
     draftThreadExists: draftThread !== null,
+    openArchived,
     environmentUnreachable,
   });
   const loadFailure = useThreadLoadFailure(
