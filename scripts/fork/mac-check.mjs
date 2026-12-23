@@ -108,16 +108,23 @@ function codeHash(app) {
   if (!hash) throw new Error(`no signature on ${app}: ${shown.stderr.slice(0, 300)}`);
   return hash;
 }
-/** A new key that these apps may use without a question. What was locked with the old one is lost. */
-function allowAlways(apps) {
-  const service = "t3code Safe Storage";
-  const account = /"acct"<blob>="([^"]+)"/.exec(
-    security("find-generic-password", "-s", service, keychain),
-  )?.[1];
+const service = "t3code Safe Storage";
+const keyAccount = () => {
+  const found = security("find-generic-password", "-s", service, keychain);
+  const account = /"acct"<blob>="([^"]+)"/.exec(found)?.[1];
   if (!account) throw new Error("the key has no account name");
+  return account;
+};
+/** A new key, as macOS would ask about the old one. What was locked with the old one is lost. */
+function newKey() {
+  const account = keyAccount();
   security("delete-generic-password", "-s", service, keychain);
   const key = NodeCrypto.randomBytes(16).toString("base64");
   security("add-generic-password", "-s", service, "-a", account, "-w", key, "-A", keychain);
+}
+/** The key as it is, for these signatures and no other, as after "Always Allow" for each of them. */
+function allowAlways(apps) {
+  const account = keyAccount();
   const allowed = ["apple-tool:", "apple:", ...apps.map((app) => `cdhash:${codeHash(app)}`)];
   security(
     "set-generic-password-partition-list",
@@ -310,7 +317,8 @@ try {
     NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, folder]);
     return NodePath.join(folder, "TX.app");
   });
-  allowAlways([oldApp, ...versions]);
+  newKey();
+  allowAlways([oldApp, versions[0]]);
   NodeFS.rmSync(unpacked, { recursive: true });
   NodeFS.rmSync(NodePath.join(home, ".t3/userdata/connection-catalog.json"), { force: true });
   NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]); // the open question
@@ -375,9 +383,12 @@ try {
   }
   await sleep(10_000);
   expect("app starts again by itself", relaunched);
-  if (dialogOpen()) say("a macOS password dialog is open after the update");
   screen("after-update");
-  quit("io.github.ilya-tx.tx");
+  // The update has a signature that macOS does not know yet, so it may ask again. This is the answer.
+  say("macOS asks for the password after the update:", dialogOpen() ? "yes" : "no");
+  allowAlways([oldApp, newApp]);
+  NodeChildProcess.spawnSync("pkill", ["-9", "-f", `${newApp}/Contents/`]);
+  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]);
   await sleep(6000);
   NodeChildProcess.execFileSync("open", [newApp, ...debug]);
   ({ browser, page } = await connect("updated"));

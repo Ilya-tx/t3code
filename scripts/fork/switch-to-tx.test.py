@@ -592,13 +592,30 @@ def T3_Code_installed_by_hand_that_opens_the_chats_keeps_them(w):
     assert w.run("back", answers=[]) == 0 and w.messages == 3 and w.now()[0] == "0.1.19", w.last
 
 @test
-def cut_off_on_the_way_back_still_puts_the_backup_in_place(w):
-    # T3 Code is in its place, but the chats it would open are not sure to be its own yet.
-    assert w.run() == 0 and w.run("back") == 0
-    w.note(finished=None, undone=None, restored=None)
-    w.write("insert into orchestration_v2_projection_messages values(7)")
+def a_way_back_that_was_cut_off_is_noticed_and_finished(w):
+    assert w.run() == 0
+    w.stub("cp", f"""case "$*" in *tx-switch-*/statev2.sqlite\\ *) kill -9 $PPID; exit 1;; esac; exec {shutil.which("cp")} "$@" """)
+    assert w.run("back") != 0
+    (w.bin / "cp").unlink()
+    assert w.run() == 1 and "in the middle" in w.last and "switch-to-tx.sh back" in w.last, w.last
     assert w.run("back") == 0 and w.old and w.messages == 2, w.last
-    assert len(list(w.kit.glob("*/from-tx-*"))) == 2
+    assert len(list(w.kit.glob("*/from-tx-*/statev2.sqlite"))) == 1 and w.last.count("/from-tx-") == 1
+
+@test
+def T3_Code_used_after_a_way_back_that_was_cut_off_keeps_its_chats(w):
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=False, undone=None, restored=False)
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 3 and "stay as they are now" in w.last, w.last
+    w.note(finished=False, undone=None, restored=False)
+    w.write("delete from orchestration_v2_projection_messages")  # it opened without the chats
+    assert w.run("back") == 0 and w.old and w.messages == 2, w.last
+
+@test
+def TX_with_the_backup_in_it_is_not_called_complete(w):
+    assert w.run() == 0
+    w.note(finished=None, restored=True)
+    assert w.run() == 1 and "in the middle" in w.last and w.new, w.last
 
 @test
 def T3_Code_in_its_place_that_stays_silent_can_get_the_backup(w):

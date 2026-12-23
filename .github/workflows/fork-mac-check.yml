@@ -62,11 +62,11 @@ jobs:
         with:
           install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
           save-pnpm-store: true
-      # Everything an app is built from: all files except the switch, this test and the workflows.
+      # Everything an app is built from: all files except the switch and this test.
       - name: Note what the apps are built from
         run: |
           mkdir -p builds
-          git ls-tree -r HEAD | grep -vE $'\t(scripts/fork/|\.github/)' | shasum -a 256 > "$RUNNER_TEMP/source"
+          git ls-tree -r HEAD | grep -vF $'\tscripts/fork/' | shasum -a 256 > "$RUNNER_TEMP/source"
           cat "$RUNNER_TEMP/source"
       - name: Use the apps of an earlier run
         if: inputs.builds_from != ''
@@ -76,6 +76,9 @@ jobs:
           MAC: ${{ matrix.mac }}
         run: |
           set -euo pipefail
+          # Only a run that somebody started here, not one of a pull request from another copy.
+          from="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM" --jq '[.event, .path, .head_repository.full_name] | join(" ")')"
+          [ "$from" = "workflow_dispatch .github/workflows/fork-mac-check.yml $GITHUB_REPOSITORY" ]
           gh run download "$FROM" --name "builds-$MAC" --dir builds
           cmp builds/source "$RUNNER_TEMP/source"
           ditto -x -k builds/old/*.zip /Applications

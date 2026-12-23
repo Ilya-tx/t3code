@@ -259,7 +259,7 @@ main() {
   if [ "$box" = mac ]; then
     say "macOS may ask three things:"
     say "  - Whether this window may control T3 Code. Allow it, that is how T3 Code is closed."
-    say "  - Your password for \"t3code Safe Storage\". Type it and choose Always Allow. TX waits for it."
+    say "  - Your password for \"t3code Safe Storage\". Type it and choose Always Allow. TX waits up to 15 minutes for it."
     say "  - Whether TX may find devices on your network. Allow it, for your other machine and your phone."
   fi
   say "Found: $where"

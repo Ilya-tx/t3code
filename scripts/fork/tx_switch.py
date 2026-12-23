@@ -596,13 +596,17 @@ def free_reserve(backup):
         (backup / "reserve").unlink()
 
 
-def never_left(was):
+def never_left(backup, was):
     """After a cut-off switch T3 Code can still be in its place, by now with newer chats than the backup.
     Once TX has had the chats, T3 Code may refuse them, and only the backup is sure to open in it."""
-    if "--backup" in sys.argv or BOX.tx_here() or (was.get("returning") and not was.get("restored")):
+    if "--backup" in sys.argv or BOX.tx_here():
         return False
+    halfway = was.get("returning") and not was.get("restored")  # the chats may be in neither place
     if (s := served()) and not is_tx(s[0]):
-        return True  # it runs, so the chats it has are the ones in use
+        with contextlib.suppress(sqlite3.Error):
+            return not halfway or not gone(backup)  # it runs with them, so the chats it has are the ones in use
+    if halfway:
+        return False
     try:
         now = step()
     except sqlite3.DatabaseError:
@@ -655,7 +659,7 @@ def put_back(backup, agreed=True):
         signal.signal(sig, signal.SIG_IGN)
     free_reserve(backup)
     was = read_note(backup)
-    if never_left(was):
+    if never_left(backup, was):
         BOX.mend(backup)
         if not start_old(backup):
             raise SystemExit(1)
@@ -667,7 +671,7 @@ def put_back(backup, agreed=True):
         raise Stop("T3 Code answered a moment ago and does not now. Nothing was changed")
     say("going back to the old app")
     BOX.stop(force=True)
-    was.update(returning=True, restored=False)
+    was.update(returning=True, restored=False, finished=False)
     write_note(backup, was)
     while (aside := backup / f"from-tx-{time.strftime('%Y%m%d-%H%M%S')}").exists():
         time.sleep(0.2)
@@ -705,8 +709,8 @@ def put_back(backup, agreed=True):
     if got[1] != was["step"] or lost:
         say(f"WARNING: the old app runs at database step {got[1]}, but something is missing: {lost}")
     say(f"the old app {got[0]} is running again, with the chats and settings from before the switch")
-    if (aside / DB.name).exists():
-        say(f"what was done in TX is kept in {aside}")
+    if kept := sorted(str(f.parent) for f in backup.glob(f"from-tx-*/{DB.name}")):  # one for each try
+        say(f"what was done in TX is kept in {' and '.join(kept)}")
 
 
 def ask_back(backup):
@@ -716,7 +720,7 @@ def ask_back(backup):
         raise Stop(f"this switch was already undone. If T3 Code is not running, start it: {BOX.start_by_hand}")
     if not was.get("changed"):
         raise Stop("that switch stopped before it changed anything, so there is nothing to undo")
-    if never_left(was):
+    if never_left(backup, was):
         return False  # nothing is taken back, so there is nothing to ask
     try:
         now = counts() if DB.exists() else {}
@@ -748,7 +752,7 @@ def accept():
     try:
         if not BOX.tx_here() or (MAC and BOX.old_app.exists()):
             raise Stop("TX is not in its place")
-        if was.get("returning"):
+        if was.get("returning") or was.get("restored"):
             raise Stop("the way back stopped in the middle")
         if not served():
             say("the last switch was cut off; starting TX to see whether it is complete")
