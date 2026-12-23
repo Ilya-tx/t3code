@@ -12,7 +12,7 @@ on:
         default: '["xcode-27","macos-26","macos-15"]'
 
 concurrency:
-  group: fork-mac-check
+  group: fork-mac-check-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
