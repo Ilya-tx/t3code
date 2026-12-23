@@ -438,4 +438,110 @@ describe("account rotation on a usage limit", () => {
       }).pipe(Effect.scoped, Effect.provide(after.layer));
     }),
   );
+
+  it.effect("keeps a thread pinned after restart repair from an interrupted first rotation", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(START));
+      const dbPath = `${yield* checkpointWorkspace("rotation-pin-after-repair-db")}/state.sqlite`;
+      const before = yield* makeHarness({ name: "rotation-pin-after-repair-1", dbPath });
+      yield* Effect.gen(function* () {
+        yield* startThread(before);
+        yield* hitLimit(before, 60);
+        yield* before.sweeps.get("usage-limit-recovery")!;
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO phase2_account_epochs
+            (thread_id, provider_driver, active_handle_id, account_epoch, human_floor_epoch, active_run_id, updated_at)
+          VALUES (${THREAD}, ${DRIVER}, NULL, 0, 0, NULL, ${START})
+        `;
+      }).pipe(Effect.scoped, Effect.provide(before.layer));
+
+      const after = yield* makeHarness({
+        name: "rotation-pin-after-repair-2",
+        dbPath,
+        recoverOnStartup: true,
+      });
+      yield* Effect.gen(function* () {
+        const status = yield* setPin(true);
+        assert.isTrue(status.pinned);
+        assert.isAtLeast(status.accountEpoch, 1);
+        yield* tick(after);
+        yield* tick(after);
+        assert.deepStrictEqual(startedOn(after), []);
+        assert.strictEqual(yield* currentAccount, A);
+      }).pipe(Effect.scoped, Effect.provide(after.layer));
+    }),
+  );
+
+  it.effect(
+    "restores provider driver in status after restart repair from an interrupted cross-driver switch",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(START));
+        const dbPath = `${yield* checkpointWorkspace("rotation-driver-repair-db")}/state.sqlite`;
+        const before = yield* makeHarness({ name: "rotation-driver-repair-1", dbPath });
+        yield* Effect.gen(function* () {
+          yield* startThread(before);
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO phase2_account_epochs
+              (thread_id, provider_driver, active_handle_id, account_epoch, human_floor_epoch, active_run_id, updated_at)
+            VALUES (${THREAD}, ${ProviderDriverKind.make("codex")}, NULL, 1, 1, NULL, ${START})
+          `;
+        }).pipe(Effect.scoped, Effect.provide(before.layer));
+
+        const after = yield* makeHarness({ name: "rotation-driver-repair-2", dbPath });
+        yield* Effect.gen(function* () {
+          const failover = yield* FailoverService.AccountFailoverService;
+          const status = yield* failover.getStatus({ threadId: THREAD, providerDriver: DRIVER });
+          assert.isTrue(status.pinned);
+          assert.strictEqual(status.activeHandleId, AccountHandleId.make(A));
+        }).pipe(Effect.scoped, Effect.provide(after.layer));
+      }),
+  );
+
+  it.effect("keeps a longer active cooldown when another thread reports an earlier reset", () =>
+    run({ name: "rotation-longer-cooldown" }, (harness) =>
+      Effect.gen(function* () {
+        const failover = yield* FailoverService.AccountFailoverService;
+        yield* startThread(harness);
+        const laterReset = yield* hitLimit(harness, 60);
+        yield* tick(harness);
+        yield* tick(harness);
+        assert.strictEqual(yield* currentAccount, B);
+
+        const earlierReset = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 20 }));
+        yield* failover.recordCooldown({
+          handleId: AccountHandleId.make(A),
+          providerDriver: DRIVER,
+          resetsAt: earlierReset,
+        });
+        const cooldowns = yield* failover.activeCooldowns(DRIVER);
+        assert.strictEqual(
+          cooldowns.find((c) => c.handleId === AccountHandleId.make(A))?.resetsAt,
+          laterReset,
+        );
+
+        yield* hitLimit(harness, 120);
+        yield* tick(harness);
+        yield* tick(harness, "21 minutes");
+        yield* tick(harness);
+        assert.strictEqual(yield* currentAccount, B);
+
+        // Once the stored cooldown is over, a new cooldown replaces it.
+        yield* TestClock.adjust("45 minutes");
+        const nextReset = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 15 }));
+        yield* failover.recordCooldown({
+          handleId: AccountHandleId.make(A),
+          providerDriver: DRIVER,
+          resetsAt: nextReset,
+        });
+        const refreshed = yield* failover.activeCooldowns(DRIVER);
+        assert.strictEqual(
+          refreshed.find((c) => c.handleId === AccountHandleId.make(A))?.resetsAt,
+          nextReset,
+        );
+      }),
+    ),
+  );
 });

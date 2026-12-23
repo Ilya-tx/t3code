@@ -7,7 +7,7 @@ import {
   type FailoverStatusInput,
   NonNegativeInt,
   ProviderDriverKind,
-  type ProviderInstanceId,
+  ProviderInstanceId,
   RunId,
   type SetAccountPinInput,
   type ThreadId,
@@ -96,16 +96,40 @@ const make = Effect.gen(function* () {
   const stoppers = new Set<SessionStopper>();
   const limitDue = DueHint.make();
 
+  const driverOf = (instanceId: ProviderInstanceId) =>
+    Option.isNone(providerInstances)
+      ? Effect.undefined
+      : Effect.map(
+          providerInstances.value.getInstance(instanceId),
+          (instance) => instance?.driverKind,
+        );
+
   // A stop in the middle of a switch can leave the row revoked or ahead of the thread. No session
   // is live yet, so the account the thread is on is the one bound.
-  yield* sql`
-    UPDATE phase2_account_epochs AS binding
-    SET active_run_id = NULL,
-        active_handle_id = thread.provider_instance_id
-    FROM orchestration_v2_projection_threads AS thread
-    WHERE thread.thread_id = binding.thread_id
-      AND binding.active_handle_id IS NOT thread.provider_instance_id
+  const staleBindings = yield* sql<{
+    readonly thread_id: string;
+    readonly provider_instance_id: string;
+    readonly default_provider: string;
+  }>`
+    SELECT binding.thread_id, thread.provider_instance_id, thread.default_provider
+    FROM phase2_account_epochs AS binding
+    INNER JOIN orchestration_v2_projection_threads AS thread
+      ON thread.thread_id = binding.thread_id
+    WHERE binding.active_handle_id IS NOT thread.provider_instance_id
   `.pipe(Effect.orDie);
+  for (const stale of staleBindings) {
+    const provider_driver =
+      (yield* driverOf(ProviderInstanceId.make(stale.provider_instance_id))) ??
+      stale.default_provider;
+    yield* sql`
+      UPDATE phase2_account_epochs
+      SET active_run_id = NULL,
+          active_handle_id = ${stale.provider_instance_id},
+          provider_driver = ${provider_driver},
+          account_epoch = MAX(account_epoch, 1)
+      WHERE thread_id = ${stale.thread_id}
+    `.pipe(Effect.orDie);
+  }
 
   const readRow = (threadId: ThreadId) =>
     sql<EpochRow>`SELECT * FROM phase2_account_epochs WHERE thread_id = ${threadId}`.pipe(
@@ -124,14 +148,6 @@ const make = Effect.gen(function* () {
         active_run_id = excluded.active_run_id,
         updated_at = excluded.updated_at
     `.pipe(Effect.asVoid, Effect.orDie);
-
-  const driverOf = (instanceId: ProviderInstanceId) =>
-    Option.isNone(providerInstances)
-      ? Effect.undefined
-      : Effect.map(
-          providerInstances.value.getInstance(instanceId),
-          (instance) => instance?.driverKind,
-        );
 
   const activeCooldowns = Effect.fn("Phase2Failover.activeCooldowns")(function* (
     providerDriver: ProviderDriverKind,
@@ -170,7 +186,9 @@ const make = Effect.gen(function* () {
           provider_driver = excluded.provider_driver,
           resets_at = excluded.resets_at,
           exhausted_until = excluded.exhausted_until
-        WHERE resets_at IS NOT excluded.resets_at
+        WHERE resets_at IS NULL
+           OR julianday(resets_at) <= julianday(${now})
+           OR julianday(excluded.resets_at) > julianday(resets_at)
       `;
   }, Effect.orDie);
 
@@ -229,7 +247,7 @@ const make = Effect.gen(function* () {
         const row = yield* readRow(input.threadId);
         const updated_at = DateTime.formatIso(yield* DateTime.now);
         if (input.pinned) {
-          const account_epoch = row?.account_epoch ?? 1;
+          const account_epoch = Math.max(row?.account_epoch ?? 0, 1);
           yield* writeRow({
             thread_id: input.threadId,
             provider_driver: input.providerDriver,
