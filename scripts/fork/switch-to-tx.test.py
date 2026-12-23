@@ -482,7 +482,7 @@ def TX_without_a_window_brings_T3_Code_back(w):
 def a_way_back_that_fails_says_what_to_do(w):
     # The program that copies files refuses its work on the way back, as on a full disk.
     real = shutil.which("cp")
-    w.stub("cp", f"""case "$*" in *tx-switch-*statev2.sqlite*.t3/userdata/statev2.sqlite) [ -f "{w.root}/full" ] && echo "No space left" >&2 && exit 1;; esac; exec {real} "$@" """)
+    w.stub("cp", f"""case "$*" in *tx-switch-*statev2.sqlite*.t3/userdata/statev2.sqlite.part) [ -f "{w.root}/full" ] && echo "No space left" >&2 && exit 1;; esac; exec {real} "$@" """)
     (w.root / "full").touch()
     assert w.run(TX_SWITCH_BREAK="prove") == 1 and "T3 Code is not running yet" in w.last and "Then run: " in w.last
     (w.root / "full").unlink()
@@ -600,6 +600,50 @@ def a_way_back_that_was_cut_off_is_noticed_and_finished(w):
     assert w.run() == 1 and "in the middle" in w.last and "switch-to-tx.sh back" in w.last, w.last
     assert w.run("back") == 0 and w.old and w.messages == 2, w.last
     assert len(list(w.kit.glob("*/from-tx-*/statev2.sqlite"))) == 1 and w.last.count("/from-tx-") == 1
+
+@test
+def the_last_edits_in_a_file_of_their_own_come_back(w):
+    # A program that is killed leaves its last edits in statev2.sqlite-wal.
+    edit = lambda n: subprocess.run([sys.executable, "-c", f"import os, sqlite3\nc = sqlite3.connect({str(w.data / 'statev2.sqlite')!r}, isolation_level=None)\nc.execute('pragma journal_mode=wal')\nc.execute('insert into orchestration_v2_projection_messages values({n})')\nos._exit(0)"], check=True)
+    edit(3)
+    assert (w.data / "statev2.sqlite-wal").stat().st_size
+    assert w.run() == 0 and w.new and w.messages == 3
+    folder = next(w.kit.glob("tx-switch-*"))
+    # The backup in two files, and TX's chats cut off between their two files.
+    with contextlib.closing(sqlite3.connect(folder / "statev2.sqlite")) as c:
+        c.execute("delete from orchestration_v2_projection_messages where x = 3")
+        c.commit()
+    w.stop()
+    subprocess.run([sys.executable, "-c", f"import os, sqlite3\nc = sqlite3.connect({str(folder / 'statev2.sqlite')!r}, isolation_level=None)\nc.execute('pragma journal_mode=wal')\nc.execute('insert into orchestration_v2_projection_messages values(3)')\nos._exit(0)"], check=True)
+    edit(4)
+    first = folder / "from-tx-20260101-000000"
+    first.mkdir()
+    os.rename(w.data / "statev2.sqlite", first / "statev2.sqlite")
+    w.note(finished=False, returning=True, restored=False)
+    assert (folder / "statev2.sqlite-wal").stat().st_size and (w.data / "statev2.sqlite-wal").stat().st_size
+    assert w.run("back") == 0 and w.old and w.messages == 3, w.last
+    with contextlib.closing(sqlite3.connect(first / "statev2.sqlite")) as c:
+        assert c.execute("select count(*) from orchestration_v2_projection_messages").fetchone()[0] == 4
+    assert len(list(folder.glob("from-tx-*"))) == 1 and not list(w.data.glob("*.part*"))
+
+@test
+def cut_off_while_TX_closes_or_T3_Code_starts(w):
+    # Killed by the first thing the way back does, and by the last.
+    assert w.run() == 0
+    if MAC:  # the stand-in ended with the window it was started from
+        subprocess.run(["open", w.root / "Applications/TX.app"], env=w.env, check=True)
+    tool, word = ("osascript", "") if MAC else ("systemctl", "stop")
+    real = (w.bin / tool).read_text().split("\n", 1)[1]
+    w.stub(tool, f"""{real if MAC else ''}\ncase "$*" in *{word}*) rm -f "{w.running}"; kill -9 $PPID; exit 1;; esac\n{'' if MAC else real}""")
+    assert w.run("back") != 0
+    w.stub(tool, real)
+    assert w.run() == 1 and "in the middle" in w.last, w.last
+    tool, word = ("open", "") if MAC else ("systemctl", "start")
+    real = (w.bin / tool).read_text().split("\n", 1)[1]
+    w.stub(tool, f"""case "$*" in *{word}*) kill -9 $PPID; exit 1;; esac\n{real}""")
+    assert w.run("back") != 0
+    w.stub(tool, real)
+    assert w.run("back") == 0 and w.old and w.messages == 2, w.last
 
 @test
 def T3_Code_used_after_a_way_back_that_was_cut_off_keeps_its_chats(w):

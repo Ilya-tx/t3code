@@ -236,6 +236,21 @@ def copy_database(src, dst):
             clone(pathlib.Path(f"{src}{tail}"), pathlib.Path(f"{dst}{tail}"))
 
 
+def put_database(src, dst):
+    """The backup in its place, in one step: after a cut there is all of it or nothing."""
+    part = dst.with_name(f"{dst.name}.part")
+    for tail in ("", "-wal", "-shm"):
+        pathlib.Path(f"{part}{tail}").unlink(missing_ok=True)
+    copy_database(src, part)
+    if pathlib.Path(f"{part}-wal").exists():  # the last edits are in a file of their own; take them in
+        with contextlib.closing(sqlite3.connect(part, timeout=20)) as c:
+            c.execute("pragma wal_checkpoint(truncate)")
+    if pathlib.Path(f"{part}-wal").exists():
+        raise Stop("the last edits of the backup could not be taken in")
+    pathlib.Path(f"{part}-shm").unlink(missing_ok=True)
+    os.replace(part, dst)
+
+
 def move_database(src, dst):
     dst.parent.mkdir(parents=True, exist_ok=True)
     for tail in ("", "-wal", "-shm"):
@@ -670,11 +685,13 @@ def put_back(backup, agreed=True):
     if not agreed:
         raise Stop("T3 Code answered a moment ago and does not now. Nothing was changed")
     say("going back to the old app")
-    BOX.stop(force=True)
     was.update(returning=True, restored=False, finished=False)
-    write_note(backup, was)
-    while (aside := backup / f"from-tx-{time.strftime('%Y%m%d-%H%M%S')}").exists():
-        time.sleep(0.2)
+    write_note(backup, was)  # first, because from here nothing may be running
+    BOX.stop(force=True)
+    aside = max(backup.glob("from-tx-*"), default=None)
+    if not aside or DB.exists() or not pathlib.Path(f"{DB}-wal").exists():  # else a cut left the second file of its chats here
+        while (aside := backup / f"from-tx-{time.strftime('%Y%m%d-%H%M%S')}").exists():
+            time.sleep(0.2)
     move_database(DB, aside / DB.name)
     # The search list belongs to the database it was read from; the next TX builds its own.
     move_database(DB.with_name("search-v3.sqlite"), aside / "search-v3.sqlite")
@@ -695,15 +712,15 @@ def put_back(backup, agreed=True):
                 (aside / "settings").mkdir(parents=True, exist_ok=True)
                 os.rename(DATA / name, aside / "settings" / name)
             clone(saved, DATA / name)
-    copy_database(backup / DB.name, DB)
+    put_database(backup / DB.name, DB)
     os.sync()
     # Chats made from here on belong to the old app, so this backup never goes back again.
     was["restored"] = True
     write_note(backup, was)
     BOX.unplace(backup)
     os.sync()
-    write_note(backup, was, undone=True)
     BOX.start()
+    write_note(backup, was, undone=True)
     got = wait("the old app did not answer", lambda: (s := served()) and s[0] == was["version"] and s, CFG.get("patience", 300), asking=900)
     lost = fewer(was["counts"], counts())
     if got[1] != was["step"] or lost:

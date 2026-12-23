@@ -115,6 +115,9 @@ const keyAccount = () => {
   if (!account) throw new Error("the key has no account name");
   return account;
 };
+/** Takes the password question of macOS away. It can hold up a change of the key. */
+const closeQuestion = () =>
+  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]);
 /** A new key, as macOS would ask about the old one. What was locked with the old one is lost. */
 function newKey() {
   const account = keyAccount();
@@ -317,11 +320,11 @@ try {
     NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, folder]);
     return NodePath.join(folder, "TX.app");
   });
+  closeQuestion();
   newKey();
   allowAlways([oldApp, versions[0]]);
   NodeFS.rmSync(unpacked, { recursive: true });
   NodeFS.rmSync(NodePath.join(home, ".t3/userdata/connection-catalog.json"), { force: true });
-  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]); // the open question
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
   ({ browser, page } = await connect("old-allowed"));
   await sleep(4000);
@@ -329,7 +332,11 @@ try {
   await page.reload();
   await look(page, "old-allowed");
   const allowed = await signIn(page);
-  expect("the old app saves a sign-in with the new key", holds(allowed), allowed.slice(0, 80));
+  expect(
+    "the old app saves a sign-in with the new key",
+    holds(allowed),
+    String(allowed).slice(0, 80),
+  );
   await browser.close();
 
   const code = await runSwitch("switch");
@@ -372,9 +379,15 @@ try {
   await look(page, "update-ready");
   await page.evaluate((v) => void window.desktopBridge.installUpdate(v), second).catch(() => {});
   await browser.close().catch(() => {});
-  for (let i = 0; i < 60 && plist(newApp, "CFBundleShortVersionString") !== second; i++)
-    await sleep(1000);
-  expect("update installs", plist(newApp, "CFBundleShortVersionString") === second);
+  const installed = () => {
+    try {
+      return plist(newApp, "CFBundleShortVersionString");
+    } catch {
+      return "none"; // between the old app and the new one
+    }
+  };
+  for (let i = 0; i < 60 && installed() !== second; i++) await sleep(1000);
+  expect("update installs", installed() === second, installed());
   let relaunched = false;
   for (let i = 0; i < 40 && !relaunched; i++) {
     relaunched =
@@ -386,9 +399,9 @@ try {
   screen("after-update");
   // The update has a signature that macOS does not know yet, so it may ask again. This is the answer.
   say("macOS asks for the password after the update:", dialogOpen() ? "yes" : "no");
-  allowAlways([oldApp, newApp]);
   NodeChildProcess.spawnSync("pkill", ["-9", "-f", `${newApp}/Contents/`]);
-  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]);
+  closeQuestion();
+  allowAlways([newApp]);
   await sleep(6000);
   NodeChildProcess.execFileSync("open", [newApp, ...debug]);
   ({ browser, page } = await connect("updated"));
