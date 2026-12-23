@@ -3,7 +3,7 @@ import * as NodePath from "node:path";
 
 import type { GuardFile, GuardMatch, GuardRule, GuardSeat } from "@t3tools/contracts";
 import {
-  guardCommandMaybeWrites,
+  guardCommandWrites,
   guardCommandSegments,
   type GuardCall,
   type GuardDecision,
@@ -233,8 +233,9 @@ function seatLock(
   ) {
     return { what: "command", detail: "This seat may not run that command." };
   }
-  const maybe = guardCommandMaybeWrites(call.command ?? "");
-  const writePaths = (call.writePaths ?? []).filter((path) => !maybe.has(path));
+  // A patch sent through the shell is a file edit. A redirect is a command, for `commands.allow`.
+  const redirected = new Set(guardCommandWrites(call.command ?? ""));
+  const writePaths = (call.writePaths ?? []).filter((path) => !redirected.has(path));
   if (
     seat.write === "deny" &&
     writePaths.length > 0 &&
