@@ -518,7 +518,10 @@ class Mac:
 
     def start(self):
         app = self.new_app if self.new_app.exists() else self.old_app
-        run("open", app, *CFG.get("open_args", []))
+        # An app takes over the settings of the window it is opened from. An agent's window has some that
+        # would send TX to another home or chat, so it starts as from the Dock.
+        own = {k: v for k, v in os.environ.items() if not k.startswith(("T3CODE_", "T3_", "TX_", "CLAUDE"))}
+        run("open", app, *CFG.get("open_args", []), env=own)
 
     def window(self, since):
         """A server that answers is not enough: the window has to reach the chats, which the server notes."""
