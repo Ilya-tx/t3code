@@ -215,12 +215,12 @@ class Linux:
         part.mkdir(parents=True, mode=0o700)
         run("tar", "-xzf", self.archive, "-C", part, "--strip-components=1")
         (part / ".install-complete").write_text(NEW + "\n")
+        got = run(part / "t3", "--version", env={**os.environ, "NO_COLOR": "1", "FORCE_COLOR": ""})
+        if not re.search(rf"(?:^|[\sv]){re.escape(NEW)}$", got):
+            raise Stop(f"the unpacked program says {got}")
         if target.exists():  # left by an earlier try, so perhaps not from this archive
             os.rename(target, backup / f"earlier-{NEW}")
         part.rename(target)
-        got = run(target / "t3", "--version")
-        if got.split()[-1].removeprefix("v") != NEW:
-            raise Stop(f"the unpacked program says {got}")
         for f in (self.unit_file, self.state, self.launcher):
             shutil.copy2(f, backup / f.name)
         # TX removes older versions once it runs, so the way back needs its own copy.
