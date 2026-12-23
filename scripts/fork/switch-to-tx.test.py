@@ -857,7 +857,7 @@ def TX_takes_no_settings_from_an_agents_window(w):
     if not MAC:
         return "SKIP  on Linux the service has its own settings"
     w.stub("open", f"""env > "{w.root}/env-$(basename "$1")"\n{(w.bin / 'open').read_text().split(chr(10), 1)[1]}""")
-    agent = {"T3CODE_HOME": "/nowhere", "T3CODE_THREAD_ID": "a", "T3_BOARD_PATH": "/nowhere", "CLAUDECODE": "1"}
+    agent = {"T3CODE_HOME": "/nowhere", "T3CODE_THREAD_ID": "a", "ELECTRON_RUN_AS_NODE": "1", "VITE_DEV_SERVER_URL": "http://x", "ANTHROPIC_API_KEY": "x", "CLAUDECODE": "1"}
     assert w.run(**agent) == 0 and w.new and w.run("back", **agent) == 0 and w.old, w.last
     for app in ("TX.app", "T3 Code (Beta).app"):
         names = {line.split("=")[0] for line in (w.root / f"env-{app}").read_text().splitlines()}

@@ -518,9 +518,10 @@ class Mac:
 
     def start(self):
         app = self.new_app if self.new_app.exists() else self.old_app
-        # An app takes over the settings of the window it is opened from. An agent's window has some that
-        # would send TX to another home or chat, so it starts as from the Dock.
-        own = {k: v for k, v in os.environ.items() if not k.startswith(("T3CODE_", "T3_", "TX_", "CLAUDE"))}
+        # An app takes over the settings of the window it is opened from. An agent's window has some that send
+        # TX to another home, or keep its window from opening. It gets what it would have from the Dock.
+        basics = ("HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "LANG", "SSH_AUTH_SOCK")
+        own = {k: v for k, v in os.environ.items() if k in basics}
         run("open", app, *CFG.get("open_args", []), env=own)
 
     def window(self, since):
