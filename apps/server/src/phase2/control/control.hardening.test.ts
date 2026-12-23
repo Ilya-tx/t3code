@@ -1617,21 +1617,144 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
   );
 
   it.effect(
-    "concurrent approve_scoped and broader narrow cannot widen back a concurrent narrow, and stale post-dispatch CAS fails closed",
+    "resolving edge authority always intersects with live ancestor edges, rejects inactive ancestors, and bounds cycles",
+    () =>
+      Effect.gen(function* () {
+        const control = yield* ControlService.TaskControlService;
+        const sql = yield* SqlClient.SqlClient;
+        const grandparentId = ThreadId.make("thread-chain-gp");
+        const parentId = ThreadId.make("thread-chain-p");
+        const grandchildId = ThreadId.make("thread-chain-gc");
+        const newChildId = ThreadId.make("thread-chain-gc-new");
+
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-chain-gp-p"),
+          parentThreadId: grandparentId,
+          childThreadId: parentId,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        });
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-chain-p-gc"),
+          parentThreadId: parentId,
+          childThreadId: grandchildId,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        });
+
+        // Narrowing A->B after B->C is registered must immediately constrain B->C.
+        yield* control.respondApproval({
+          parentThreadId: grandparentId,
+          childThreadId: parentId,
+          requestId: RuntimeRequestId.make("req-chain-narrow-parent"),
+          decision: "narrow",
+          narrowedScope: "/repo/safe",
+        });
+        const escapeErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: grandchildId,
+            requestId: RuntimeRequestId.make("req-chain-gc-escape"),
+            decision: "narrow",
+            narrowedScope: "/repo/outside-safe",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(escapeErr._tag, "AuthorityDeniedError");
+
+        const insideOk = yield* control.respondApproval({
+          parentThreadId: parentId,
+          childThreadId: grandchildId,
+          requestId: RuntimeRequestId.make("req-chain-gc-inside"),
+          decision: "narrow",
+          narrowedScope: "/repo/safe/sub",
+        });
+        assert.deepStrictEqual(insideOk.effectiveAuthority.explicitWorkspaceGrants, [
+          "/repo/safe/sub",
+        ]);
+
+        // Parking A->B in NEEDS_HUMAN_RECONCILE must block both B->C approval and new B->D registration.
+        const parked = yield* control.reconcileEdge({
+          edgeId: ParentEdgeId.make("edge-chain-gp-p"),
+          expectedLeaseGeneration: LeaseGeneration.make(1),
+          effectClass: "EXTERNAL_SIDE_EFFECT",
+        });
+        assert.strictEqual(parked.state, "NEEDS_HUMAN_RECONCILE");
+
+        const inactiveApproveErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: grandchildId,
+            requestId: RuntimeRequestId.make("req-chain-inactive-approve"),
+            decision: "approve_scoped",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(inactiveApproveErr._tag, "AuthorityDeniedError");
+
+        const inactiveRegisterErr = yield* control
+          .registerParentEdge({
+            edgeId: ParentEdgeId.make("edge-chain-p-new"),
+            parentThreadId: parentId,
+            childThreadId: newChildId,
+            explicitWorkspaceGrants: ["/repo/safe"],
+            worktreeLease: "/repo",
+            childCeiling: "auto",
+            activeGuardPolicy: "allow",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(inactiveRegisterErr._tag, "AuthorityDeniedError");
+
+        // A cycle in stored parent edges fails closed instead of recursing forever.
+        const cycA = ThreadId.make("thread-chain-cyc-a");
+        const cycB = ThreadId.make("thread-chain-cyc-b");
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const cycAuthority = encodeAuthority({
+          explicitWorkspaceGrants: ["/repo"],
+          activeGuardPolicy: "allow",
+          childCeiling: "auto",
+          worktreeLease: "/repo",
+          leaseGeneration: LeaseGeneration.make(1),
+          fullAccessNeverGrantsApproval: true,
+          deniedOwnerOnlyActions: [...ALL_OWNER_ONLY_ACTIONS],
+        });
+        yield* sql`
+          INSERT INTO phase2_parent_edges (
+            edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
+          ) VALUES
+            ('edge-cyc-ab', ${cycA}, ${cycB}, 1, 'ACTIVE', ${cycAuthority}, ${nowIso}),
+            ('edge-cyc-ba', ${cycB}, ${cycA}, 1, 'ACTIVE', ${cycAuthority}, ${nowIso})
+        `;
+        const cycleErr = yield* control
+          .respondApproval({
+            parentThreadId: cycA,
+            childThreadId: cycB,
+            requestId: RuntimeRequestId.make("req-chain-cycle"),
+            decision: "approve_scoped",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(cycleErr._tag, "AuthorityDeniedError");
+      }).pipe(Effect.provide(makeControlLayer())),
+  );
+
+  it.effect(
+    "persists lease CAS and narrowed authority before live dispatch, keeps narrowed grants on dispatch failure, and never widens back concurrent narrows",
     () =>
       Effect.gen(function* () {
         const approveEntered = yield* Deferred.make<void>();
         const releaseApprove = yield* Deferred.make<void>();
         const broadNarrowEntered = yield* Deferred.make<void>();
         const releaseBroadNarrow = yield* Deferred.make<void>();
-        const staleEntered = yield* Deferred.make<void>();
-        const releaseStale = yield* Deferred.make<void>();
+        const dispatchedRequestIds: Array<RuntimeRequestId> = [];
 
         const reqApprove = RuntimeRequestId.make("req-race-approve");
         const reqNarrowFirst = RuntimeRequestId.make("req-race-narrow-1");
         const reqBroadNarrow = RuntimeRequestId.make("req-race-broad-narrow");
         const reqDeeperNarrow = RuntimeRequestId.make("req-race-deeper-narrow");
-        const reqStaleCas = RuntimeRequestId.make("req-race-stale-cas");
+        const reqFailedDispatch = RuntimeRequestId.make("req-race-failed-dispatch");
+        const reqParkedBeforeDispatch = RuntimeRequestId.make("req-race-parked");
 
         const dbLayer = SqlitePersistence.layerMemory;
         const instanceId = ProviderInstanceId.make("codex");
@@ -1655,6 +1778,16 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
               ...real,
               dispatch: (command) =>
                 Effect.gen(function* () {
+                  if (command.type === "runtime-request.respond") {
+                    dispatchedRequestIds.push(command.requestId);
+                    if (command.requestId === reqFailedDispatch) {
+                      return yield* new Orchestrator.OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        cause: "simulated dispatch failure",
+                      });
+                    }
+                  }
                   const res = yield* real.dispatch(command);
                   if (command.type === "runtime-request.respond") {
                     if (command.requestId === reqApprove) {
@@ -1663,9 +1796,6 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
                     } else if (command.requestId === reqBroadNarrow) {
                       yield* Deferred.succeed(broadNarrowEntered, undefined);
                       yield* Deferred.await(releaseBroadNarrow);
-                    } else if (command.requestId === reqStaleCas) {
-                      yield* Deferred.succeed(staleEntered, undefined);
-                      yield* Deferred.await(releaseStale);
                     }
                   }
                   return res;
@@ -1728,7 +1858,8 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
             reqNarrowFirst,
             reqBroadNarrow,
             reqDeeperNarrow,
-            reqStaleCas,
+            reqFailedDispatch,
+            reqParkedBeforeDispatch,
           ]) {
             yield* projections.apply({
               id: EventId.make(`evt-race-${id}`),
@@ -1766,7 +1897,7 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
               WHERE edge_id = ${edgeId}
             `.pipe(Effect.map((rows) => decodeAuthority(rows[0]!.authority_json)));
 
-          // 1) Concurrent approve_scoped suspended mid-dispatch must NOT widen back a concurrent narrow.
+          // 1) Concurrent approve_scoped suspended mid-dispatch must NOT overwrite a concurrent narrow.
           const approveFiber = yield* control
             .respondApproval({
               parentThreadId: parentId,
@@ -1792,14 +1923,11 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           yield* Deferred.succeed(releaseApprove, undefined);
           const approvedResult = yield* Fiber.join(approveFiber);
           assert.strictEqual(approvedResult.state, "APPROVED_SCOPED");
-          assert.deepStrictEqual(approvedResult.effectiveAuthority.explicitWorkspaceGrants, [
-            "/repo/apps/server/src",
-          ]);
           assert.deepStrictEqual((yield* readStoredGrants()).explicitWorkspaceGrants, [
             "/repo/apps/server/src",
           ]);
 
-          // 2) Concurrent broader narrow suspended mid-dispatch must stay monotonically narrowed.
+          // 2) Concurrent broader narrow suspended mid-dispatch must NOT overwrite a concurrent deeper narrow.
           const broadNarrowFiber = yield* control
             .respondApproval({
               parentThreadId: parentId,
@@ -1824,36 +1952,42 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
           ]);
 
           yield* Deferred.succeed(releaseBroadNarrow, undefined);
-          const broadResult = yield* Fiber.join(broadNarrowFiber);
-          assert.deepStrictEqual(broadResult.effectiveAuthority.explicitWorkspaceGrants, [
-            "/repo/apps/server/src/phase2",
-          ]);
+          yield* Fiber.join(broadNarrowFiber);
           assert.deepStrictEqual((yield* readStoredGrants()).explicitWorkspaceGrants, [
             "/repo/apps/server/src/phase2",
           ]);
 
-          // 3) Lease generation bump during live dispatch causes post-dispatch CAS to fail with StaleLeaseError.
-          const staleFiber = yield* control
+          // 3) Narrowed authority is persisted before live dispatch and stays persisted if dispatch fails.
+          const dispatchFailErr = yield* control
             .respondApproval({
               parentThreadId: parentId,
               childThreadId: childId,
-              requestId: reqStaleCas,
+              requestId: reqFailedDispatch,
               decision: "narrow",
               narrowedScope: "/repo/apps/server/src/phase2/control",
             })
-            .pipe(Effect.flip, Effect.forkScoped);
-
-          yield* Deferred.await(staleEntered);
-          yield* sql`
-            UPDATE phase2_parent_edges SET lease_generation = 2 WHERE edge_id = ${edgeId}
-          `;
-
-          yield* Deferred.succeed(releaseStale, undefined);
-          const staleErr = yield* Fiber.join(staleFiber);
-          assert.strictEqual(staleErr._tag, "StaleLeaseError");
+            .pipe(Effect.flip);
+          assert.strictEqual(dispatchFailErr._tag, "AuthorityDeniedError");
           assert.deepStrictEqual((yield* readStoredGrants()).explicitWorkspaceGrants, [
-            "/repo/apps/server/src/phase2",
+            "/repo/apps/server/src/phase2/control",
           ]);
+
+          // 4) An inactive edge fails in TX 1 before dispatching any live approval.
+          yield* control.reconcileEdge({
+            edgeId,
+            expectedLeaseGeneration: LeaseGeneration.make(1),
+            effectClass: "EXTERNAL_SIDE_EFFECT",
+          });
+          const parkedErr = yield* control
+            .respondApproval({
+              parentThreadId: parentId,
+              childThreadId: childId,
+              requestId: reqParkedBeforeDispatch,
+              decision: "approve_scoped",
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(parkedErr._tag, "AuthorityDeniedError");
+          assert.isFalse(dispatchedRequestIds.includes(reqParkedBeforeDispatch));
         }).pipe(Effect.scoped, Effect.provide(fullLayer));
       }),
   );
