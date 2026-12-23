@@ -8190,9 +8190,15 @@ it.effect(
         targetRunId: compactRun.id,
       });
 
-      const afterPromote = yield* projections.getThreadRecords(compactThreadId, ["runs"]);
+      // The compaction had not reached its provider, so its end lets the message start by itself.
+      const afterPromote = yield* Effect.yieldNow.pipe(
+        Effect.andThen(projections.getThreadRecords(compactThreadId, ["runs"])),
+        Effect.repeat({
+          until: ({ runs }) => runByMsg(runs, promotedHumanMsgId).status !== "queued",
+          times: 1_000,
+        }),
+      );
       assert.equal(runByMsg(afterPromote.runs, oldCompactWakeMsgId).status, "cancelled");
-      // The compaction had not reached its provider, so stopping it lets the message start at once.
       assert.equal(runByMsg(afterPromote.runs, promotedHumanMsgId).status, "starting");
       assert.equal(runByMsg(afterPromote.runs, newCompactWakeMsgId).status, "queued");
 
