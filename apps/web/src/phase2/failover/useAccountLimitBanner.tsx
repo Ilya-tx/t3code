@@ -3,19 +3,19 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createPhase2ControlCommands } from "@t3tools/client-runtime/phase2/control";
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import {
-  type EnvironmentId,
-  type FailoverStatus,
-  type FailoverStatusInput,
-  type ListReviewEdgesInput,
-  type ListReviewEdgesResult,
-  type OrchestrationV2Run,
-  type RunId,
-  type SetAccountPinInput,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  FailoverStatus,
+  FailoverStatusInput,
+  SetAccountPinInput,
+} from "@t3tools/contracts/phase2/failover";
+import type {
+  ListReviewEdgesInput,
+  ListReviewEdgesResult,
+} from "@t3tools/contracts/phase2/control";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { useNavigate } from "@tanstack/react-router";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { msg, T, useMessages } from "gt-react";
 import { ArrowRightLeftIcon, PinIcon, TriangleAlertIcon } from "lucide-react";
 import { useContext, useEffect, useState } from "react";

@@ -1,9 +1,6 @@
-import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentId,
-  type SwarmPhase,
-  type SwarmScaleMode,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SwarmPhase, SwarmScaleMode } from "@t3tools/contracts/agentChat";
 import { part, plural, useGT } from "gt-react";
 import { BellIcon, ChevronDownIcon, LockIcon, OctagonAlertIcon } from "lucide-react";
 

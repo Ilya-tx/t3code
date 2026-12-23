@@ -1,4 +1,4 @@
-import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 

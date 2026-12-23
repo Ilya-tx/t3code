@@ -1,12 +1,13 @@
+import { FailoverStatus } from "@t3tools/contracts/phase2/failover";
 import {
-  FailoverStatus,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
-  ProviderDriverKind,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
 import * as FailoverService from "../../../phase2/failover/service.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";

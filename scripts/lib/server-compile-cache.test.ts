@@ -56,8 +56,16 @@ it.each([
     const helper = NodePath.join(archive, "apps/desktop/dist-electron/serverCompileCache.cjs");
     NodeFS.mkdirSync(dist, { recursive: true });
     NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(dist, "binCli-fixture.mjs"), "export const answer = 42;");
-    NodeFS.writeFileSync(NodePath.join(dist, "server-fixture.mjs"), "export const answer = 43;");
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "binCli-fixture.mjs"),
+      "export const load = () => import(`./server-fixture.mjs`);",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "server-fixture.mjs"),
+      'import "./server-shared.mjs"; export const answer = 43;',
+    );
+    // Shared modules in a file named like the server must not be taken for it.
+    NodeFS.writeFileSync(NodePath.join(dist, "server-shared.mjs"), "export const shared = 1;");
     NodeFS.writeFileSync(
       helper,
       `module.exports = require(${JSON.stringify(NodeURL.fileURLToPath(new URL("./server-compile-cache.ts", import.meta.url)))});`,
@@ -102,6 +110,10 @@ it.each([
       },
       {
         module: "app.asar/apps/server/dist/server-fixture.mjs",
+        file: expect.stringMatching(/^[a-f0-9]{8}$/),
+      },
+      {
+        module: "app.asar/apps/server/dist/server-shared.mjs",
         file: expect.stringMatching(/^[a-f0-9]{8}$/),
       },
     ]);

@@ -7,9 +7,10 @@ import {
 import { createSessionSearchQuery } from "@t3tools/client-runtime/phase2/search";
 import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useNavigate } from "@tanstack/react-router";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useGT, useMessages } from "gt-react";
 import { ArchiveIcon, MessageSquareIcon } from "lucide-react";
 

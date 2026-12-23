@@ -1,15 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AutomationEventId,
-  EnvironmentId,
   type IngestAutomationEventInput,
   PHASE2_JOB_MEMORY_MAX_BYTES,
-  ProviderInstanceId,
-  type ProviderInteractionMode,
-  type RuntimeMode,
-  ScheduledTaskId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/automation";
+import { EnvironmentId, ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

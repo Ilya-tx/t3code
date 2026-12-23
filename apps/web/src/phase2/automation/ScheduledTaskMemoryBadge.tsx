@@ -1,13 +1,9 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  JobMemorySpec,
-  ReadJobMemoryInput,
-  ScheduledTask,
-  ScheduledTaskId,
-} from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import type { JobMemorySpec, ReadJobMemoryInput } from "@t3tools/contracts/phase2/automation";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT } from "gt-react";
 import { useContext, useEffect, useState } from "react";
 

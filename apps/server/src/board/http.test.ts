@@ -5,16 +5,14 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
+import { AuthSessionId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import { BoardMcpReadInput, type BoardSnapshotResponse } from "@t3tools/contracts/agentChat";
 import {
-  AuthSessionId,
-  type AuthEnvironmentScope,
-  BoardMcpReadInput,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
-  EnvironmentId,
-  type BoardSnapshotResponse,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/environmentHttp";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

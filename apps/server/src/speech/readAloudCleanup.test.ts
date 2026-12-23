@@ -3,15 +3,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
-  ProviderInstanceId,
   type ReadAloudPrepareRequest,
-  TextGenerationError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/liveVoiceReadAloud";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { TextGenerationError } from "@t3tools/contracts/git";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import { TestClock } from "effect/testing";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";

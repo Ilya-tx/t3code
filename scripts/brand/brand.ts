@@ -167,6 +167,11 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/workflows.md`,
   },
   {
+    file: "/packages/provider-cursor/src/server/adapter.ts",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-grok.md",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/providers-grok.md`,
+  },
+  {
     file: "/apps/web/src/components/cloud/TunnelUsage.tsx",
     from: 'T3CHAT_SUBSCRIPTION_URL = "https://t3.chat/settings/subscription"',
     to: 'T3CHAT_SUBSCRIPTION_URL = "https://t3chat.invalid/settings/subscription"',

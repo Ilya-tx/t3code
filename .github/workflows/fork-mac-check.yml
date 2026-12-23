@@ -1,27 +1,48 @@
 name: Fork Mac Check
 
-# Installs the last app under the old name on a clean Mac, switches it to TX, then presses the
-# update button. Pictures of every step are kept as an artifact. Publishes nothing.
+# Installs the app the owner runs now on a clean Mac, switches it to TX, then presses the update
+# button. Pictures of every step are kept as an artifact. Publishes nothing. Started by hand only.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - "mac-check/**"
+    inputs:
+      macs:
+        description: >-
+          Which free Macs to ask for, as a JSON list. Apple silicon: xcode-27, macos-26, macos-15.
+          Intel: macos-26-intel, macos-15-intel.
+        default: '["xcode-27","macos-26","macos-15"]'
+      builds_from:
+        description: >-
+          Number of an earlier run whose apps to use again, when only the switch or this test
+          changed since. Empty builds them.
+        default: ""
 
 concurrency:
   group: fork-mac-check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
-  # One job on purpose: free Macs are rare, so it waits for one of them once.
+  # The whole test is one job per Mac: free Macs are rare, and a job without one ends after 15 minutes.
   check:
-    name: Build, switch and update
+    name: Build, switch and update (${{ matrix.mac }})
     if: github.repository_owner == 'Ilya-tx'
-    runs-on: macos-15
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: ${{ fromJSON(inputs.macs) }}
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 150
+    env:
+      # The version on the owner's Mac today, built from its own commit.
+      OLD_COMMIT: f968a4c06a245e4a5d3c434f99ad9f0043aa53c3
+      OLD_VERSION: 0.1.16
+      T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+      T3CODE_TELEMETRY_CHANNEL: dev
+      ARCH: ${{ endsWith(matrix.mac, '-intel') && 'x64' || 'arm64' }}
+      RUST_TARGET: ${{ endsWith(matrix.mac, '-intel') && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -31,61 +52,134 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Select Xcode 26 or newer
         run: |
-          xcode_app="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "$xcode_app" ]]; then sudo xcode-select -s "$xcode_app/Contents/Developer"; fi
+          sw_vers; uname -m; df -h /
+          if [[ "$(xcodebuild -version | sed -nE 's/^Xcode ([0-9]+).*/\1/p')" -lt 26 ]]; then
+            xcode_app="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -n 1)"
+            sudo xcode-select -s "$xcode_app/Contents/Developer"
+          fi
+          xcodebuild -version
       - uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
           save-pnpm-store: true
+      # Everything an app is built from: all files except the switch and this test.
+      - name: Note what the apps are built from
+        run: |
+          mkdir -p builds
+          git ls-tree -r HEAD | grep -vF $'\tscripts/fork/' | shasum -a 256 > "$RUNNER_TEMP/source"
+          cat "$RUNNER_TEMP/source"
+      - name: Use the apps of an earlier run
+        if: inputs.builds_from != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ inputs.builds_from }}
+          MAC: ${{ matrix.mac }}
+        run: |
+          set -euo pipefail
+          # Only a run that somebody started here, not one of a pull request from another copy.
+          from="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM" --jq '[.event, .path, .head_repository.full_name] | join(" ")')"
+          [ "$from" = "workflow_dispatch .github/workflows/fork-mac-check.yml $GITHUB_REPOSITORY" ]
+          gh run download "$FROM" --name "builds-$MAC" --dir builds
+          cmp builds/source "$RUNNER_TEMP/source"
+          ditto -x -k builds/old/*.zip /Applications
+          ls -d /Applications/T3*.app
       - name: Cache resource monitor
+        if: inputs.builds_from == ''
         id: resource_monitor_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor
-          key: resource-monitor-aarch64-apple-darwin-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+          path: native/resource-monitor/target/${{ env.RUST_TARGET }}/release/t3-resource-monitor
+          key: resource-monitor-${{ env.RUST_TARGET }}-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
       - name: Build resource monitor
-        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        if: inputs.builds_from == '' && steps.resource_monitor_cache.outputs.cache-hit != 'true'
         run: |
-          rustup target add aarch64-apple-darwin
-          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+          rustup target add "$RUST_TARGET"
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
       - name: Test the update installer
+        if: inputs.builds_from == ''
         run: cd apps/desktop && vp test run src/electron/MacBundleInstaller.test.ts
-      - name: Build two versions of the app
+      - name: Build the app the owner runs now
+        if: inputs.builds_from == ''
         env:
-          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
-          T3CODE_TELEMETRY_CHANNEL: dev
+          # As in the installed app, so an official update can be waiting during the switch.
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: pingdotgg/t3code
         run: |
           set -euo pipefail
+          old="$RUNNER_TEMP/old-source"
+          git init -q "$old"
+          cd "$old"
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git fetch -q --depth 1 origin "$OLD_COMMIT"
+          git checkout -q FETCH_HEAD
+          vp install --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+          # Same source in both versions, so one build of the monitor serves both.
+          diff -r -x target native/resource-monitor "$GITHUB_WORKSPACE/native/resource-monitor"
+          monitor="native/resource-monitor/target/$RUST_TARGET/release"
+          mkdir -p "$monitor"
+          cp "$GITHUB_WORKSPACE/$monitor/t3-resource-monitor" "$monitor/"
+          vp run build:desktop:bundle
+          node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch "$ARCH" \
+            --build-version "$OLD_VERSION" --skip-build --output-dir "$RUNNER_TEMP/old-app"
+          ditto -x -k "$RUNNER_TEMP"/old-app/*.zip /Applications
+          ls -d /Applications/T3*.app
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p builds/old
+          cp "$RUNNER_TEMP"/old-app/*.zip builds/old/
+          rm -rf "$old" "$RUNNER_TEMP/old-app"
+          df -h /
+      - name: Build two versions of TX
+        if: inputs.builds_from == ''
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/source" builds/source
           for version in 26.12.90 26.12.91; do
             out="builds/app-$version"
             node scripts/update-release-package-versions.ts "$version"
             vp run build:desktop:bundle
             node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
-            node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
+            node apps/desktop/scripts/verify-preload-bundle.mjs
+            node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch "$ARCH" \
               --build-version "$version" --skip-build --mock-updates --mock-update-server-port 3000 --output-dir "$out"
             rm -f "$out"/*.dmg "$out"/*.dmg.blockmap
             (cd "$out" && shasum -a 256 *.zip > SHA256SUMS && ls -la)
           done
-      - name: Install the last app under the old name
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh release download v0.1.17 --repo "$GITHUB_REPOSITORY" --pattern '*arm64.zip' --dir old
-          ditto -x -k old/*.zip /Applications
-          ls -d /Applications/T3*.app
+          df -h /
       - name: Switch, compare, update
         run: node scripts/fork/mac-check.mjs builds shots
+      - name: Test the switch with the Python of macOS
+        if: always()
+        run: /usr/bin/python3 scripts/fork/switch-to-tx.test.py
+      # An Intel Mac cannot open this one. It is kept for a supervised first start elsewhere.
+      - name: Build the Apple silicon app on an Intel Mac
+        if: runner.arch == 'X64' && inputs.builds_from == ''
+        env:
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          target=aarch64-apple-darwin
+          rustup target add "$target"
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$target"
+          version=26.12.1
+          out="builds/app-$version"
+          node scripts/update-release-package-versions.ts "$version"
+          vp run build:desktop:bundle
+          node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
+          node apps/desktop/scripts/verify-preload-bundle.mjs
+          node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
+            --build-version "$version" --skip-build --output-dir "$out"
+          rm -f "$out"/*.dmg "$out"/*.dmg.blockmap
+          (cd "$out" && shasum -a 256 *.zip > SHA256SUMS && ls -la)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: builds
+          name: builds-${{ matrix.mac }}
           path: builds
           compression-level: 0
           retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: shots
+          name: shots-${{ matrix.mac }}
           path: shots
           retention-days: 7

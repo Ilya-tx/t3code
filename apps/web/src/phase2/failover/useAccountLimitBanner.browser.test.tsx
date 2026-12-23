@@ -1,20 +1,18 @@
 import {
   AccountEpoch,
   AccountHandleId,
-  EnvironmentId,
-  LeaseGeneration,
-  MessageId,
-  ParentEdgeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
   type FailoverStatus,
-  type ReviewEdgeSummary,
   type SetAccountPinInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/failover";
+import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  LeaseGeneration,
+  ParentEdgeId,
+  type ReviewEdgeSummary,
+} from "@t3tools/contracts/phase2/control";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

@@ -1,14 +1,8 @@
 import { assert, expect, it } from "@effect/vitest";
-import {
-  AccountEpoch,
-  AccountHandleId,
-  EnvironmentId,
-  OrchestratorMcpFailure,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { AccountEpoch, AccountHandleId } from "@t3tools/contracts/phase2/failover";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

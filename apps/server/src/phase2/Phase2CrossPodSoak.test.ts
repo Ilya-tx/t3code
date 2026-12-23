@@ -3,29 +3,36 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   AccountEpoch,
   AccountHandleId,
+  type SetAccountPinInput,
+} from "@t3tools/contracts/phase2/failover";
+import {
   type AuthEnvironmentScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
+} from "@t3tools/contracts/auth";
+import {
   CommandId,
-  EffectiveAuthority,
   EnvironmentId,
+  ProjectId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  EffectiveAuthority,
   LeaseGeneration,
   type OwnerOnlyAction,
   ParentEdgeId,
+} from "@t3tools/contracts/phase2/control";
+import {
   PHASE2_JOB_MEMORY_MAX_BYTES,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   type ReadJobMemoryInput,
-  type RuntimeMode,
-  ScheduledTaskId,
-  type SetAccountPinInput,
-  ThreadId,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@t3tools/contracts";
-import { McpSchema, McpServer } from "effect/ai";
+} from "@t3tools/contracts/phase2/automation";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -36,7 +43,7 @@ import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
-import { Headers } from "effect/http";
+import * as Headers from "effect/http/Headers";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
@@ -340,7 +347,7 @@ describe("Phase 2 MCP wiring, and WS scopes", () => {
           "automation trigger",
           "automation memory",
         ]) {
-          const matches = yield* exposure.search("session-soak", query, {
+          const { tools: matches } = yield* exposure.search("session-soak", query, {
             mode: "deferred-proxy",
           });
           for (const match of matches) {

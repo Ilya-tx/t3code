@@ -1,4 +1,4 @@
-import { CloudSpeechApiKey } from "@t3tools/contracts";
+import { CloudSpeechApiKey } from "@t3tools/contracts/speech";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";

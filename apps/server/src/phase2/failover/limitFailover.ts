@@ -1,14 +1,11 @@
+import { AccountHandleId } from "@t3tools/contracts/phase2/failover";
+import { CommandId, MessageId, type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  AccountHandleId,
-  CommandId,
   isProviderNativeSubagentThread,
-  MessageId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
-  type ProviderInstanceId,
-  type RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { routineSpan } from "@t3tools/shared/observability";
 import * as DateTime from "effect/DateTime";

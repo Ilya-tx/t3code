@@ -1,4 +1,7 @@
-import { READ_ALOUD_PREPARE_MAX_CHARS, type ReadAloudPrepareResult } from "@t3tools/contracts";
+import {
+  READ_ALOUD_PREPARE_MAX_CHARS,
+  type ReadAloudPrepareResult,
+} from "@t3tools/contracts/liveVoiceReadAloud";
 import { OMITTED_CODE_PLACEHOLDER, omitCodeBlocks } from "@t3tools/shared/readAloud";
 
 /**

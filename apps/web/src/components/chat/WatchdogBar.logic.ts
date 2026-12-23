@@ -1,4 +1,4 @@
-import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/shell";
+import type { ThreadStructure, ThreadStructureTurnItem } from "@t3tools/client-runtime/state/shell";
 import * as DateTime from "effect/DateTime";
 import * as Predicate from "effect/Predicate";
 
@@ -104,6 +104,15 @@ export function listWatchdogs(
     (task) => !ended.has(task.taskId) && (stoppedAtMs === null || task.startedAtMs > stoppedAtMs),
   );
 }
+
+/** The thread's listed watchdogs, for a caller that must not render on every tool call. */
+export const selectListedWatchdogs = (structure: ThreadStructure | null) =>
+  structure === null
+    ? []
+    : listWatchdogs(structure.turnItems, structure.runs, {
+        lastStoppedAt: structure.thread.lastStoppedAt,
+        departing: structure.thread.handoff?.state === "departing",
+      });
 
 /** Listed watchdogs still inside their timeout at `nowMs`. */
 export function activeWatchdogsAt(

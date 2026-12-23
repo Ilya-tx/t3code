@@ -1,4 +1,4 @@
-import { DEFAULT_READ_ALOUD_CLEANUP_PROMPT } from "@t3tools/contracts";
+import { DEFAULT_READ_ALOUD_CLEANUP_PROMPT } from "@t3tools/contracts/liveVoiceReadAloud";
 import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";

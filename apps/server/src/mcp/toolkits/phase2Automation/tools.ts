@@ -3,15 +3,18 @@ import {
   DisableAutomationResult,
   EvaluateMissedRunsResult,
   IngestAutomationEventResult,
-  IsoDateTime,
   JobMemorySpec,
   MissedRunPolicy,
-  OrchestratorMcpFailure,
   PHASE2_JOB_MEMORY_MAX_BYTES,
+} from "@t3tools/contracts/phase2/automation";
+import {
+  IsoDateTime,
   ScheduledTaskId,
   TrimmedNonEmptyString,
-} from "@t3tools/contracts";
-import { Tool, Toolkit } from "effect/ai";
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 

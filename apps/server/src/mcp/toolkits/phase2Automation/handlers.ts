@@ -1,11 +1,7 @@
-import {
-  type AutomationTriggerError,
-  OrchestratorMcpFailure,
-  ProviderInteractionMode,
-  RuntimeMode,
-  type ScheduledTaskId,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { AutomationTriggerError } from "@t3tools/contracts/phase2/automation";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { type ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

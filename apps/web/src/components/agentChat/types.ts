@@ -9,13 +9,10 @@ import type {
   BoardMediaMeta,
   BoardPointerMeta,
   BoardVerifierMeta,
-  EnvironmentId,
-  ProjectId,
-  RunId,
   SwarmPhase,
   SwarmScaleMode,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentChat";
+import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 export type RoomKind = "live" | "needs-you" | "project" | "swarm" | "dm";
 

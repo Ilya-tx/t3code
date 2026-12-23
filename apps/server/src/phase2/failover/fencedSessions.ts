@@ -2,10 +2,8 @@ import {
   type AccountEpoch,
   AccountHandleId,
   type AdapterFenceBoundary,
-  type ProviderSessionId,
-  type RunId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/failover";
+import type { ProviderSessionId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Effect from "effect/Effect";

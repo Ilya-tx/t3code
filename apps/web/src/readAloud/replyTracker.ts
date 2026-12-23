@@ -1,5 +1,5 @@
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
-import type { RunId, ThreadId } from "@t3tools/contracts";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { createSpeechBudget } from "@t3tools/shared/readAloud";
 import * as Option from "effect/Option";
 

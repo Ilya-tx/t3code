@@ -1,6 +1,7 @@
 import { createPhase2AutomationCommands } from "@t3tools/client-runtime/phase2/automation";
 import { createPhase2FailoverCommands } from "@t3tools/client-runtime/phase2/failover";
-import type { EnvironmentId, ScheduledTask, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import { lazy, Suspense, type ReactNode } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";

@@ -17,7 +17,7 @@ import {
 import { type ReactNode, useState, useRef } from "react";
 
 import { cn } from "~/lib/utils";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { useEnvironmentScope } from "~/state/session";
 import { useEnvironmentProviders, useConnectedEnvironmentIds } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";

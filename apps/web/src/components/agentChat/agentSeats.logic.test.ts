@@ -1,4 +1,5 @@
-import { delegateRoleTag, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { delegateRoleTag } from "@t3tools/contracts/agentChat";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { makeThreadFixture } from "../../test-fixtures";

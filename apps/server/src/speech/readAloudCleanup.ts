@@ -2,7 +2,7 @@ import {
   DEFAULT_READ_ALOUD_CLEANUP_PROMPT,
   type ReadAloudPrepareRequest,
   type ReadAloudPrepareResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/liveVoiceReadAloud";
 import { omitCodeBlocks, prepareReadAloudText } from "@t3tools/shared/readAloud";
 import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
 import * as Context from "effect/Context";

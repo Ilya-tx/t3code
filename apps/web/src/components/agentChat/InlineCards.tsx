@@ -8,9 +8,8 @@ import type {
   BoardMediaMeta,
   BoardPointerMeta,
   BoardVerifierMeta,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentChat";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useNavigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {

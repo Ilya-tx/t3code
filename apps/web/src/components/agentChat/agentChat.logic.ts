@@ -2,20 +2,22 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import type {
+  AgentOrgTier,
+  BoardEntry,
+  BoardStreamEvent,
+  BoardEntryKind,
+  BoardHandoffMeta,
+  BoardHostTelemetry,
+  SwarmPhase,
+  SwarmScaleMode,
+} from "@t3tools/contracts/agentChat";
 import {
-  type AgentOrgTier,
-  type BoardEntry,
-  type BoardStreamEvent,
-  type BoardEntryKind,
-  type BoardHandoffMeta,
-  type BoardHostTelemetry,
   CommandId,
   type EnvironmentId,
   type MessageId,
-  type SwarmPhase,
-  type SwarmScaleMode,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import { mSource as m, msg, part, plural } from "gt-react";
 

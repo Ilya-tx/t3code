@@ -10,8 +10,23 @@ TX is based on [T3 Code](https://github.com/pingdotgg/t3code), used under its [M
 
 ## Install
 
-- **Mac (Apple silicon):** download the `.dmg` from the [latest release](https://github.com/Ilya-tx/t3code/releases/latest).
-- **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/Ilya-tx/t3code/main/scripts/install.sh | sh`, then run `tx`.
+- **Mac (Apple silicon):** download the `.dmg` from the [latest release](https://github.com/Ilya-tx/tx/releases/latest).
+- **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/Ilya-tx/tx/main/scripts/install.sh | sh`, then run `tx`.
+
+## Switch from T3 Code
+
+You do not have to close T3 Code first. Open a plain terminal window (not one inside T3 Code) and paste this, on a Mac or on Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ilya-tx/tx/main/scripts/fork/switch-to-tx.sh | bash
+```
+
+It downloads the newest TX and checks it, shows what will happen, and asks once. After your yes it waits for chats that are still working, closes T3 Code, makes a backup and opens TX with the same chats and settings. If TX does not start well, T3 Code comes back by itself. Running it again is safe.
+
+- **Only look:** put `| bash -s -- check` at the end instead. T3 Code is not touched.
+- **Go back:** `bash ~/.t3-switch/switch-to-tx.sh back`. T3 Code returns with the chats and settings from before the switch. What you did in TX since then is kept in `~/.t3-switch`, but T3 Code does not show it.
+
+On Linux it switches the T3 Code background service. It needs Python 3.8 or newer. The backup stays in `~/.t3-switch`; delete that folder once you are sure you will not go back.
 
 ## Update
 

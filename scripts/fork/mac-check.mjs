@@ -1,11 +1,17 @@
-// mac-check.mjs <builds> <shots>: switch the old app to TX on a throwaway Mac, then update TX from
-// a local feed. Exits 1 when a chat project, a saved sign-in or the new version is missing.
+// mac-check.mjs <builds> <shots>: on a throwaway Mac, let a switch to TX fail and go back, then switch,
+// then update TX from a local feed. Exits 1 when a saved sign-in or the new version is missing.
+// Nobody answers when macOS asks who may use the key of the saved sign-ins, so the second switch
+// gets the key in the state it has after the password and "Always Allow".
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { chromium } from "playwright-core";
+
+if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted")
+  throw new Error("Only for a throwaway Mac of GitHub: this changes the keychain and the apps.");
 
 const [builds, shots] = process.argv.slice(2).map((entry) => NodePath.resolve(entry));
 const [first, second] = ["26.12.90", "26.12.91"];
@@ -77,20 +83,149 @@ const cli = (...args) =>
     timeout: 60_000,
   });
 
+/** Runs macOS's keychain tool. It never waits for an answer on the screen. */
+const security = (...args) => {
+  const done = NodeChildProcess.spawnSync("security", args, { encoding: "utf8", timeout: 30_000 });
+  if (done.status !== 0)
+    throw new Error(`security ${args[0]}: ${(done.stderr || String(done.error)).trim()}`);
+  return done.stdout + done.stderr;
+};
+const keychain = NodePath.join(home, "Library/Keychains/check.keychain-db");
+const password = "check";
+/** A keychain with a known password, where the apps keep their key from now on. */
+function useOwnKeychain() {
+  const before = [...security("list-keychains", "-d", "user").matchAll(/"([^"]+)"/g)];
+  security("create-keychain", "-p", password, keychain);
+  security("set-keychain-settings", keychain); // it never locks by itself
+  security("unlock-keychain", "-p", password, keychain);
+  security("list-keychains", "-d", "user", "-s", keychain, ...before.map((match) => match[1]));
+  security("default-keychain", "-d", "user", "-s", keychain);
+}
+/** The signature macOS remembers for an app that no developer account signed. */
+function codeHash(app) {
+  const shown = NodeChildProcess.spawnSync("codesign", ["-dvvv", app], { encoding: "utf8" });
+  const hash = /^CDHash=([0-9a-f]{40})$/m.exec(shown.stderr)?.[1];
+  if (!hash) throw new Error(`no signature on ${app}: ${shown.stderr.slice(0, 300)}`);
+  return hash;
+}
+const service = "t3code Safe Storage";
+const keyAccount = () => {
+  const found = security("find-generic-password", "-s", service, keychain);
+  const account = /"acct"<blob>="([^"]+)"/.exec(found)?.[1];
+  if (!account) throw new Error("the key has no account name");
+  return account;
+};
+/** Takes the password question of macOS away. It can hold up a change of the key. */
+const closeQuestion = () =>
+  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]);
+/** A new key, as macOS would ask about the old one. What was locked with the old one is lost. */
+function newKey() {
+  const account = keyAccount();
+  security("delete-generic-password", "-s", service, keychain);
+  const key = NodeCrypto.randomBytes(16).toString("base64");
+  security("add-generic-password", "-s", service, "-a", account, "-w", key, "-A", keychain);
+}
+/** The key as it is, for these signatures and no other, as after "Always Allow" for each of them. */
+function allowAlways(apps) {
+  const account = keyAccount();
+  const allowed = ["apple-tool:", "apple:", ...apps.map((app) => `cdhash:${codeHash(app)}`)];
+  security(
+    "set-generic-password-partition-list",
+    "-s",
+    service,
+    "-a",
+    account,
+    "-S",
+    allowed.join(","),
+    "-k",
+    password,
+    keychain,
+  );
+  say("the key now belongs to", account, allowed.join(" "));
+}
+
+const signIn = (from) =>
+  Promise.race([
+    from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
+    sleep(20_000).then(() => "no answer in 20 s"),
+  ]);
+/** The list of chats is there, and no error page. */
+async function works(page) {
+  const text = await page.evaluate(() => document.body.innerText);
+  return !text.includes("Something went wrong") && text.includes("check-project");
+}
+
 const oldApp = `/Applications/${NodeFS.readdirSync("/Applications").find((entry) => entry.startsWith("T3"))}`;
 const newApp = "/Applications/TX.app";
-const secret = JSON.stringify({ version: 1, check: "saved sign-in" });
+// A real saved machine, as the app writes it: anything else would be replaced by an empty list.
+const machine = {
+  environmentId: "00000000-0000-4000-8000-000000000001",
+  label: "Saved machine",
+};
+const secret = "saved-sign-in-of-the-check";
+const savedMachines = JSON.stringify({
+  schemaVersion: 1,
+  targets: [{ _tag: "BearerConnectionTarget", ...machine, connectionId: "check" }],
+  profiles: [
+    {
+      _tag: "BearerConnectionProfile",
+      ...machine,
+      connectionId: "check",
+      httpBaseUrl: "http://127.0.0.1:9",
+      wsBaseUrl: "ws://127.0.0.1:9",
+    },
+  ],
+  credentials: [
+    {
+      connectionId: "check",
+      credential: { _tag: "BearerConnectionCredential", token: secret },
+    },
+  ],
+  remoteDpopTokens: [],
+  disabledEnvironmentIds: [],
+  pinnedEnvironmentIds: [],
+});
+/** Whether the catalog still holds the saved machine and its key. Says what it holds otherwise. */
+function holds(catalog) {
+  try {
+    const { targets, credentials } = JSON.parse(catalog);
+    return (
+      targets.some((target) => target.label === machine.label) &&
+      credentials.some(({ credential }) => credential.token === secret)
+    );
+  } catch {
+    return false;
+  }
+}
 
 try {
-  say("old app", oldApp, plist(oldApp, "CFBundleShortVersionString"));
+  const oldVersion = plist(oldApp, "CFBundleShortVersionString");
+  say("old app", oldApp, oldVersion);
+  if (process.env.OLD_COMMIT) {
+    const commit = NodeFS.readFileSync(`${oldApp}/Contents/Resources/app.asar`)
+      .toString("latin1")
+      .match(/"t3codeCommitHash":\s*"([0-9a-f]{12,40})"/)?.[1];
+    if (
+      oldVersion !== process.env.OLD_VERSION ||
+      !commit ||
+      !process.env.OLD_COMMIT.startsWith(commit)
+    )
+      throw new Error(`the old app is ${oldVersion} from ${commit}, not the one in use`);
+    say("PASS old app is the one in use", commit);
+  }
+  useOwnKeychain();
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
   let { browser, page } = await connect("old");
   await look(page, "old");
   const saved = await page.evaluate(
     (text) => window.desktopBridge.setConnectionCatalog(text),
-    secret,
+    savedMachines,
   );
-  expect("old app saves a sign-in", saved === true);
+  // The window reads it back itself, as on any other start.
+  await page.reload();
+  await look(page, "old-with-a-saved-machine");
+  const written = await signIn(page);
+  expect("old app saves a sign-in", saved === true && holds(written), String(written).slice(0, 80));
   await page.evaluate(() => window.desktopBridge.cliCommand?.install?.()).catch(() => {});
   const project = NodePath.join(home, "check-project");
   NodeFS.mkdirSync(project, { recursive: true });
@@ -98,6 +233,13 @@ try {
   say("project add:", (added.stdout || added.stderr || String(added.error)).trim().slice(0, 200));
   await browser.close();
 
+  // Both versions of TX are built from this checkout, so its newest database step is theirs.
+  const databaseStep = Math.max(
+    ...NodeFS.readdirSync(NodePath.join(here, "../../apps/server/src/persistence/Migrations"))
+      .map((name) => Number.parseInt(name, 10))
+      .filter(Number.isInteger),
+  );
+  say("database step of TX:", databaseStep);
   const config = NodePath.join(home, "switch.json");
   NodeFS.writeFileSync(
     config,
@@ -105,43 +247,106 @@ try {
       mac: {
         home: "~/.t3",
         version: first,
-        step: Number(process.env.DATABASE_STEP ?? 178),
+        step: databaseStep,
         backups: "~/switch-backups",
         settle: 5,
         patience: 120,
         old_app: oldApp,
         new_app: newApp,
-        archive: NodePath.join(builds, `app-${first}`, `TX-${first}-arm64.zip`),
+        archive: NodePath.join(
+          builds,
+          `app-${first}`,
+          `TX-${first}-${process.env.ARCH ?? "arm64"}.zip`,
+        ),
         updater_cache: "~/Library/Caches/t3code-updater/pending",
         open_args: debug,
       },
     }),
   );
-  const swap = NodeChildProcess.spawn("python3", [NodePath.join(here, "tx_switch.py"), "go"], {
-    env: { ...process.env, TX_SWITCH_CONFIG: config },
-    stdio: "inherit",
-  });
-  const swapped = new Promise((resolve) => swap.on("exit", resolve));
-  const watch = setInterval(() => {
-    if (dialogOpen()) {
-      say("a macOS password dialog is open during the switch");
-      screen("dialog-switch");
-      clearInterval(watch);
-    }
-  }, 1000);
-  const code = await swapped;
-  clearInterval(watch);
-  screen("after-switch");
+  const runSwitch = async (name, extra = {}) => {
+    const swap = NodeChildProcess.spawn(
+      "/usr/bin/python3",
+      [NodePath.join(here, "tx_switch.py"), "go"],
+      {
+        env: { ...process.env, TX_SWITCH_CONFIG: config, ...extra },
+        stdio: "inherit",
+      },
+    );
+    const swapped = new Promise((resolve) => swap.on("exit", resolve));
+    const watch = setInterval(() => {
+      if (dialogOpen()) {
+        say("a macOS password dialog is open during", name);
+        screen(`dialog-${name}`);
+        clearInterval(watch);
+      }
+    }, 1000);
+    const code = await swapped;
+    clearInterval(watch);
+    screen(`after-${name}`);
+    return code;
+  };
+  // TX starts, a check is made to fail, and the old app has to come back by itself.
+  const broken = await runSwitch("failed-switch", { TX_SWITCH_BREAK: "prove" });
+  // TX has to answer first: any other reason to go back is a real failure.
+  const backups = NodePath.join(home, "switch-backups");
+  const log = NodeFS.readdirSync(backups)
+    .map((entry) => NodePath.join(backups, entry, "switch.log"))
+    .map((file) => (NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : ""))
+    .join("");
+  expect(
+    "TX ran, then the planned failure sent it back",
+    broken === 1 && log.includes("FAILED: rehearsed failure"),
+    `exit ${broken}`,
+  );
+  expect(
+    "the old app is back in its place",
+    NodeFS.existsSync(oldApp) && !NodeFS.existsSync(newApp),
+  );
+  ({ browser, page } = await connect("back"));
+  await look(page, "back");
+  const kept = await signIn(page);
+  expect("saved sign-in opens in the old app again", holds(kept), String(kept).slice(0, 80));
+  expect(
+    "the old app is the same version",
+    plist(oldApp, "CFBundleShortVersionString") === oldVersion,
+  );
+  await browser.close();
+
+  // From here somebody has typed the password and chosen "Always Allow".
+  quit("com.t3tools.t3code");
+  await sleep(6000);
+  const unpacked = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tx-check-"));
+  const zip = `TX-${first}-${process.env.ARCH ?? "arm64"}.zip`;
+  const packed = NodePath.join(builds, `app-${first}`, zip);
+  NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, unpacked]);
+  closeQuestion();
+  newKey();
+  allowAlways([oldApp, NodePath.join(unpacked, "TX.app")]);
+  NodeFS.rmSync(unpacked, { recursive: true });
+  NodeFS.rmSync(NodePath.join(home, ".t3/userdata/connection-catalog.json"), { force: true });
+  NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
+  ({ browser, page } = await connect("old-allowed"));
+  await sleep(4000);
+  await page.evaluate((text) => window.desktopBridge.setConnectionCatalog(text), savedMachines);
+  await page.reload();
+  await look(page, "old-allowed");
+  const allowed = await signIn(page);
+  expect(
+    "the old app saves a sign-in with the new key",
+    holds(allowed),
+    String(allowed).slice(0, 80),
+  );
+  await browser.close();
+
+  const code = await runSwitch("switch");
   expect("switch script", code === 0, `exit ${code}`);
 
   ({ browser, page } = await connect("tx"));
   await look(page, "tx");
   expect("window title", (await page.title()).includes("TX"), await page.title());
-  const read = await Promise.race([
-    page.evaluate(() => window.desktopBridge.getConnectionCatalog()),
-    sleep(20_000).then(() => "no answer in 20 s"),
-  ]);
-  expect("saved sign-in opens in TX", read === secret, String(read).slice(0, 80));
+  expect("the TX window shows the project", await works(page));
+  const read = await signIn(page);
+  expect("saved sign-in opens in TX", holds(read), String(read).slice(0, 80));
   const tx = NodePath.join(home, ".local/bin/tx");
   expect(
     "tx command",
@@ -173,9 +378,15 @@ try {
   await look(page, "update-ready");
   await page.evaluate((v) => void window.desktopBridge.installUpdate(v), second).catch(() => {});
   await browser.close().catch(() => {});
-  for (let i = 0; i < 60 && plist(newApp, "CFBundleShortVersionString") !== second; i++)
-    await sleep(1000);
-  expect("update installs", plist(newApp, "CFBundleShortVersionString") === second);
+  const installed = () => {
+    try {
+      return plist(newApp, "CFBundleShortVersionString");
+    } catch {
+      return "none"; // between the old app and the new one
+    }
+  };
+  for (let i = 0; i < 60 && installed() !== second; i++) await sleep(1000);
+  expect("update installs", installed() === second, installed());
   let relaunched = false;
   for (let i = 0; i < 40 && !relaunched; i++) {
     relaunched =
@@ -184,18 +395,18 @@ try {
   }
   await sleep(10_000);
   expect("app starts again by itself", relaunched);
-  if (dialogOpen()) say("a macOS password dialog is open after the update");
   screen("after-update");
-  quit("io.github.ilya-tx.tx");
+  // The update has a signature that macOS does not know yet, so it may ask again. This is the answer.
+  say("macOS asks for the password after the update:", dialogOpen() ? "yes" : "no");
+  NodeChildProcess.spawnSync("pkill", ["-9", "-f", `${newApp}/Contents/`]);
+  closeQuestion();
+  allowAlways([newApp]);
   await sleep(6000);
   NodeChildProcess.execFileSync("open", [newApp, ...debug]);
   ({ browser, page } = await connect("updated"));
   await look(page, "updated");
-  const again = await Promise.race([
-    page.evaluate(() => window.desktopBridge.getConnectionCatalog()),
-    sleep(20_000).then(() => "no answer in 20 s"),
-  ]);
-  expect("saved sign-in opens after the update", again === secret, String(again).slice(0, 80));
+  const again = await signIn(page);
+  expect("saved sign-in opens after the update", holds(again), String(again).slice(0, 80));
   await browser.close();
   server.close();
 } catch (error) {

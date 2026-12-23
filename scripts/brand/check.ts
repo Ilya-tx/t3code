@@ -77,6 +77,8 @@ const directories = process.argv.slice(2);
 let checked = 0;
 const leftovers: string[] = [];
 const makerHosts: string[] = [];
+const brokenPreloads: string[] = [];
+let preloads = 0;
 for (const directory of directories) {
   for (const file of NodeFS.globSync("**/*.{js,cjs,mjs,html,css,json,webmanifest,svg}", {
     cwd: directory,
@@ -85,6 +87,13 @@ for (const directory of directories) {
     if (/third-party-licenses/i.test(file)) continue;
     checked += 1;
     const text = NodeFS.readFileSync(NodePath.join(directory, file), "utf8");
+    // A sandboxed preload can load nothing but Electron. With anything else the window stays empty.
+    if (/(^|-)preload\.cjs$/.test(NodePath.basename(file))) {
+      preloads += 1;
+      for (const [, id] of text.matchAll(/\brequire\(["'`]([^"'`]+)["'`]\)/g)) {
+        if (id !== "electron") brokenPreloads.push(`${NodePath.join(directory, file)}: ${id}`);
+      }
+    }
     for (const { segment, before, shown } of findLeftovers(text)) {
       const kept = segment === "T3Code" ? keepValue(before) : keptText.includes(segment);
       if (!kept) leftovers.push(`${NodePath.join(directory, file)}: ${shown}`);
@@ -99,6 +108,14 @@ for (const directory of directories) {
   }
 }
 if (checked === 0) throw new Error(`Nothing built in ${directories.join(", ") || "(no folder)"}.`);
+if (directories.some((directory) => directory.includes("dist-electron")) && preloads === 0) {
+  throw new Error("No preload script found, so nothing shows that the window can start.");
+}
+if (brokenPreloads.length > 0) {
+  console.error(brokenPreloads.join("\n"));
+  console.error("\nThe window cannot load these. Bundle them in apps/desktop/vite.config.ts.");
+  process.exitCode = 1;
+}
 if (leftovers.length > 0) {
   console.error(leftovers.join("\n"));
   console.error(

@@ -3,13 +3,9 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import { deriveLogicalProjectKeyFromSettings } from "@t3tools/client-runtime/state/project-grouping";
-import {
-  delegateRoleTag,
-  type EnvironmentId,
-  OrchestratorMcpTaskRole,
-  ownThreadTag,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { delegateRoleTag, ownThreadTag } from "@t3tools/contracts/agentChat";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OrchestratorMcpTaskRole } from "@t3tools/contracts/orchestratorMcp";
 import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import {

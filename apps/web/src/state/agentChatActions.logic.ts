@@ -7,7 +7,12 @@ import type {
   PendingThreadRequests,
   ThreadPendingUserInput,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { type EnvironmentId, type MessageId, NodeId, type ThreadId } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type MessageId,
+  NodeId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { mSource as m, msg } from "gt-react";
 
 import { deliveryCommandId, threadIsRunning } from "../components/agentChat/agentChat.logic";

@@ -1,6 +1,6 @@
 import { checkSpeech, speechCases } from "../../../../packages/shared/test/speechCases";
 import { readAloudSpeech } from "@t3tools/shared/read-aloud";
-import { READ_ALOUD_PREPARE_MAX_CHARS } from "@t3tools/contracts";
+import { READ_ALOUD_PREPARE_MAX_CHARS } from "@t3tools/contracts/liveVoiceReadAloud";
 import {
   createSpeechBudget,
   createSpeechTextStream,
