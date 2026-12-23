@@ -82,7 +82,10 @@ const newApp = "/Applications/TX.app";
 const secret = JSON.stringify({ version: 1, check: "saved sign-in" });
 
 try {
-  say("old app", oldApp, plist(oldApp, "CFBundleShortVersionString"));
+  const oldVersion = plist(oldApp, "CFBundleShortVersionString");
+  say("old app", oldApp, oldVersion);
+  if (process.env.OLD_VERSION)
+    expect("old app is the version in use", oldVersion === process.env.OLD_VERSION);
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
   let { browser, page } = await connect("old");
   await look(page, "old");
@@ -111,7 +114,11 @@ try {
         patience: 120,
         old_app: oldApp,
         new_app: newApp,
-        archive: NodePath.join(builds, `app-${first}`, `TX-${first}-arm64.zip`),
+        archive: NodePath.join(
+          builds,
+          `app-${first}`,
+          `TX-${first}-${process.env.ARCH ?? "arm64"}.zip`,
+        ),
         updater_cache: "~/Library/Caches/t3code-updater/pending",
         open_args: debug,
       },
