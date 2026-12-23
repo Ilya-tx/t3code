@@ -1,5 +1,5 @@
-// mac-check.mjs <builds> <shots>: switch the old app to TX on a throwaway Mac, then update TX from
-// a local feed. Exits 1 when a chat project, a saved sign-in or the new version is missing.
+// mac-check.mjs <builds> <shots>: on a throwaway Mac, let a switch to TX fail and go back, then switch,
+// then update TX from a local feed. Exits 1 when a saved sign-in or the new version is missing.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
@@ -124,30 +124,64 @@ try {
       },
     }),
   );
-  const swap = NodeChildProcess.spawn("python3", [NodePath.join(here, "tx_switch.py"), "go"], {
-    env: { ...process.env, TX_SWITCH_CONFIG: config },
-    stdio: "inherit",
-  });
-  const swapped = new Promise((resolve) => swap.on("exit", resolve));
-  const watch = setInterval(() => {
-    if (dialogOpen()) {
-      say("a macOS password dialog is open during the switch");
-      screen("dialog-switch");
-      clearInterval(watch);
-    }
-  }, 1000);
-  const code = await swapped;
-  clearInterval(watch);
-  screen("after-switch");
+  const runSwitch = async (name, extra = {}) => {
+    const swap = NodeChildProcess.spawn("python3", [NodePath.join(here, "tx_switch.py"), "go"], {
+      env: { ...process.env, TX_SWITCH_CONFIG: config, ...extra },
+      stdio: "inherit",
+    });
+    const swapped = new Promise((resolve) => swap.on("exit", resolve));
+    const watch = setInterval(() => {
+      if (dialogOpen()) {
+        say("a macOS password dialog is open during", name);
+        screen(`dialog-${name}`);
+        clearInterval(watch);
+      }
+    }, 1000);
+    const code = await swapped;
+    clearInterval(watch);
+    screen(`after-${name}`);
+    return code;
+  };
+  const signIn = (from) =>
+    Promise.race([
+      from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
+      sleep(20_000).then(() => "no answer in 20 s"),
+    ]);
+
+  // TX starts, a check is made to fail, and the old app has to come back by itself.
+  const broken = await runSwitch("failed-switch", { TX_SWITCH_BREAK: "prove" });
+  // TX has to answer first: any other reason to go back is a real failure.
+  const backups = NodePath.join(home, "switch-backups");
+  const log = NodeFS.readdirSync(backups)
+    .map((entry) => NodePath.join(backups, entry, "switch.log"))
+    .map((file) => (NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : ""))
+    .join("");
+  expect(
+    "TX ran, then the planned failure sent it back",
+    broken === 1 && log.includes("FAILED: rehearsed failure"),
+    `exit ${broken}`,
+  );
+  expect(
+    "the old app is back in its place",
+    NodeFS.existsSync(oldApp) && !NodeFS.existsSync(newApp),
+  );
+  ({ browser, page } = await connect("back"));
+  await look(page, "back");
+  const kept = await signIn(page);
+  expect("saved sign-in opens in the old app again", kept === secret, String(kept).slice(0, 80));
+  expect(
+    "the old app is the same version",
+    plist(oldApp, "CFBundleShortVersionString") === oldVersion,
+  );
+  await browser.close();
+
+  const code = await runSwitch("switch");
   expect("switch script", code === 0, `exit ${code}`);
 
   ({ browser, page } = await connect("tx"));
   await look(page, "tx");
   expect("window title", (await page.title()).includes("TX"), await page.title());
-  const read = await Promise.race([
-    page.evaluate(() => window.desktopBridge.getConnectionCatalog()),
-    sleep(20_000).then(() => "no answer in 20 s"),
-  ]);
+  const read = await signIn(page);
   expect("saved sign-in opens in TX", read === secret, String(read).slice(0, 80));
   const tx = NodePath.join(home, ".local/bin/tx");
   expect(
@@ -198,10 +232,7 @@ try {
   NodeChildProcess.execFileSync("open", [newApp, ...debug]);
   ({ browser, page } = await connect("updated"));
   await look(page, "updated");
-  const again = await Promise.race([
-    page.evaluate(() => window.desktopBridge.getConnectionCatalog()),
-    sleep(20_000).then(() => "no answer in 20 s"),
-  ]);
+  const again = await signIn(page);
   expect("saved sign-in opens after the update", again === secret, String(again).slice(0, 80));
   await browser.close();
   server.close();
