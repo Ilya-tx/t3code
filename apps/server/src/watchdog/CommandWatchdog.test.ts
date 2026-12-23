@@ -10,7 +10,9 @@ import { type OrchestrationV2ServerCommand, ThreadId } from "@t3tools/contracts"
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -282,6 +284,36 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CommandWatchdo
           processExitedAtCancel: true,
           wakeCount: 0,
         });
+      }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
+  it.live(
+    "interrupting run while leftover grandchildren are being killed still wakes the thread once",
+    () =>
+      Effect.gen(function* () {
+        const { watchdog, wakes, dir } = yield* setup;
+        const holdGate = makeGate(dir, "hold");
+        const termGate = makeGate(dir, "got-term");
+        const runFiber = yield* Effect.forkChild(
+          watchdog.run({
+            threadId,
+            command: `(trap 'printf term > "${termGate.path}"; cat "${holdGate.path}" > /dev/null' TERM; cat "${holdGate.path}" > /dev/null) & exit 0`,
+            cwd: dir,
+            waitSeconds: 5,
+            timeoutSeconds: 10,
+          }),
+        );
+
+        // Unblocks once the shell exited, output drained, and Scope.close sent SIGTERM to leftovers.
+        yield* Effect.promise(() => NodeFS.promises.readFile(termGate.path, "utf8"));
+        yield* Fiber.interrupt(runFiber);
+
+        const wake = yield* Queue.take(wakes).pipe(Effect.timeoutOption("4 seconds"));
+        expect(Option.isSome(wake)).toBe(true);
+        if (Option.isSome(wake)) {
+          expect(wake.value).toMatchObject({ threadId, status: "completed", exitCode: 0 });
+        }
+        expect(yield* Queue.size(wakes)).toBe(0);
       }).pipe(Effect.scoped, Effect.provide(services)),
   );
 

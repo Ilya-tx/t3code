@@ -416,7 +416,10 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
           task.exitCode = exitCode;
         }
         task.endedAt ??= now();
-        return task.backgrounded && task.status !== "cancelled";
+        const wake = task.backgrounded && task.status !== "cancelled";
+        const outcome = outcomeOf(task);
+        if (!wake) Deferred.doneUnsafe(task.done, Exit.succeed(outcome));
+        return { wake, outcome };
       });
 
     const supervise = Effect.gen(function* () {
@@ -435,16 +438,18 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
         onNone: () => null,
         onSome: (exit) => (Exit.isSuccess(exit) ? Number(exit.value) : null),
       });
-      const wake = yield* settle(
+      // Ends anything the command left running in its group before settling, so an
+      // interrupt or deadline while leftovers die still decides the wake in one step.
+      yield* Scope.close(scope, Exit.void);
+      const { wake, outcome } = yield* settle(
         Option.isNone(exited) ? "timed_out" : code === 0 ? "completed" : "failed",
         code,
       );
-      // Ends anything the command left running in its group.
-      yield* Scope.close(scope, Exit.void);
-      const outcome = outcomeOf(task);
-      if (wake) yield* options.notify(outcome);
-      // After the wake, so whoever awaits the task also sees whether it woke the thread.
-      yield* Deferred.succeed(task.done, outcome);
+      if (wake) {
+        yield* options.notify(outcome);
+        // After the wake, so whoever awaits the task also sees whether it woke the thread.
+        yield* Deferred.succeed(task.done, outcome);
+      }
     });
     yield* supervise.pipe(withoutParentSpan, Effect.forkIn(serviceScope));
     if (stoppedMeanwhile) yield* task.kill;
