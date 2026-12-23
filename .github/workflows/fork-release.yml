@@ -598,6 +598,18 @@ jobs:
           name: desktop-mac-arm64
           path: release-assets
 
+      # What scripts/fork/switch-to-tx.sh downloads. The built program itself says its database step.
+      - name: Check out the switch from T3 Code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+          path: source
+          sparse-checkout: scripts/fork
+          persist-credentials: false
+
+      - name: Add the switch from T3 Code
+        run: python3 source/scripts/fork/release_files.py release-assets "${{ needs.resolve.outputs.version }}"
+
       - name: Generate SHA256SUMS
         shell: bash
         run: |

@@ -2,12 +2,14 @@
 """Put TX in place of T3 Code on this machine, with a way back.
 
   tx_switch.py check            read only: is everything ready, is any chat busy
+  tx_switch.py room <bytes>     read only: is there room, with this much still to download
   tx_switch.py go               back up, stop T3, start TX, prove it, or go back by itself
   tx_switch.py back <folder>    undo a finished switch from its backup folder; "last" finds it
   tx_switch.py which            wait for a running switch, then say TX, old or nothing
 
 Run from a plain terminal, never from a chat: stopping T3 ends every chat.
-Settings come from switch.json beside this file; TX_SWITCH_CONFIG names another one (rehearsals).
+switch-to-tx.sh runs it and writes its settings, switch.json, beside this file. TX_SWITCH_CONFIG
+names another settings file (rehearsals).
 """
 import contextlib, fcntl, hashlib, json, os, pathlib, platform, plistlib, re, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
 
@@ -20,6 +22,8 @@ DATA = HOME / "userdata"
 DB = DATA / "statev2.sqlite"
 NEW = CFG["version"]
 BUSY = ("preparing", "starting", "running", "waiting")
+GROWTH = 0.25  # of the database, see room()
+MARGIN = 1_000_000_000
 LOG = None
 
 
@@ -147,9 +151,24 @@ def only_readers():
 
 
 def clone(src, dst):
-    """An instant copy: both machines' disks share the blocks until one side changes."""
+    """An instant copy where the disk can share blocks until one side changes, else a full one."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    run("cp", "-Rpc" if MAC else "-a", *([] if MAC else ["--reflink=always"]), src, dst)
+    run("cp", "-Rpc" if MAC else "-a", *([] if MAC else ["--reflink=auto"]), src, dst)
+
+
+def shares_blocks():
+    """Whether a backup is an instant copy here. Every Mac disk in use can; on Linux it depends."""
+    if MAC:
+        return True
+    probe = path("backups") / f".probe-{os.getpid()}"
+    probe.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        run("cp", "--reflink=always", DATA / "environment-id", probe)
+        return True
+    except Stop:
+        return False
+    finally:
+        probe.unlink(missing_ok=True)
 
 
 def copy_database(src, dst):
@@ -207,7 +226,8 @@ class Linux:
             raise Stop("the service does not run the version it says it does")
 
     def inside(self):
-        return "t3code" in pathlib.Path("/proc/self/cgroup").read_text()
+        group = pathlib.Path("/proc/self/cgroup").read_text()
+        return "t3code" in group or f"/{self.unit}" in group
 
     def prepare(self, backup):
         target, part = self.versions / NEW, self.versions / f".{NEW}.part"
@@ -374,6 +394,25 @@ def which():
     print("TX" if s and s[0] == NEW else "old" if s else "nothing")
 
 
+def room(left=0):
+    """The free disk, or a stop when the busiest moment of a switch would not fit.
+
+    That is the package, the unpacked program and what TX writes again in the database. Measured on
+    copies of real chats, from step 161 to 178: 115 MB for a database of 1.3 GB and 262 MB for one of
+    5.2 GB, so 9% at most. The backup shares its blocks with the original and adds nothing at first;
+    on a disk that cannot do that, it counts in full, with the old program beside it.
+    """
+    free = shutil.disk_usage(HOME).free
+    database = sum(pathlib.Path(f"{DB}{tail}").stat().st_size for tail in ("", "-wal") if pathlib.Path(f"{DB}{tail}").exists())
+    program = CFG.get("unpacked", 1_000_000_000)
+    need = left + program + int(database * GROWTH) + MARGIN
+    if not shares_blocks():
+        need += database + program
+    if free < need:
+        raise Stop(f"only {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed")
+    return free
+
+
 def check():
     if done():
         say(f"TX {NEW} is already running here; nothing to do")
@@ -382,13 +421,10 @@ def check():
         if not f.exists():
             raise Stop(f"{f} is missing")
     BOX.ready()
-    free = shutil.disk_usage(HOME).free
-    need = DB.stat().st_size + 3_000_000_000
-    if free < need:
-        raise Stop(f"only {free / 1e9:.0f} GB free, {need / 1e9:.0f} GB needed")
+    free = room()
     now, names = counts(), busy()
     say(f"now: {BOX.old()}, database step {step()}, " + ", ".join(f"{v} {k}" for k, v in now.items()))
-    say(f"next: TX {NEW}, database step {CFG['step']}; {free / 1e9:.0f} GB free")
+    say(f"next: TX {NEW}, database step {CFG['step']}; {free / 1e9:.1f} GB free")
     if (answering := links()) is not None:
         say(f"linked machines that answer: {answering}")
     say("no chat is working" if not names else f"{len(names)} chats are working now")
@@ -537,6 +573,7 @@ def go():
         # From here TX stays, whatever happens to this window.
         for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
+        note(**was, changed=True, finished=True)
     except BaseException as error:
         for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
@@ -576,6 +613,10 @@ if __name__ == "__main__":
         mode = sys.argv[1] if len(sys.argv) > 1 else "check"
         if mode == "check":
             check()
+        elif mode == "room":
+            if BOX.inside() and sys.argv[3:] != ["check"]:
+                raise Stop("this window belongs to T3, which has to close. Open a plain terminal window and run it there")
+            room(int(sys.argv[2]))
         elif mode == "which":
             which()
         elif mode == "go":

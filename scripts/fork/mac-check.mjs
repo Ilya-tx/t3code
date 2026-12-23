@@ -111,6 +111,13 @@ try {
   say("project add:", (added.stdout || added.stderr || String(added.error)).trim().slice(0, 200));
   await browser.close();
 
+  // Both versions of TX are built from this checkout, so its newest database step is theirs.
+  const databaseStep = Math.max(
+    ...NodeFS.readdirSync(NodePath.join(here, "../../apps/server/src/persistence/Migrations"))
+      .map((name) => Number.parseInt(name, 10))
+      .filter(Number.isInteger),
+  );
+  say("database step of TX:", databaseStep);
   const config = NodePath.join(home, "switch.json");
   NodeFS.writeFileSync(
     config,
@@ -118,7 +125,7 @@ try {
       mac: {
         home: "~/.t3",
         version: first,
-        step: Number(process.env.DATABASE_STEP ?? 178),
+        step: databaseStep,
         backups: "~/switch-backups",
         settle: 5,
         patience: 120,
