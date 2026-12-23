@@ -20,6 +20,17 @@ on:
         required: false
         default: true
         type: boolean
+      mac:
+        description: "Mac to build on. An Intel Mac builds the desktop app only, without the CLI archive."
+        required: false
+        default: macos-15
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - xcode-27
+          - macos-26-intel
+          - macos-15-intel
 
 concurrency:
   group: fork-release-${{ github.event.inputs.version || github.ref_name }}
@@ -268,8 +279,10 @@ jobs:
     name: Build macOS arm64 CLI & Desktop
     needs: [resolve, build_bundle]
     if: needs.resolve.result == 'success' && needs.build_bundle.result == 'success' && needs.resolve.outputs.build_mac_desktop == 'true'
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac || 'macos-15' }}
     timeout-minutes: 45
+    outputs:
+      cli: ${{ steps.cli.outputs.built }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -346,12 +359,14 @@ jobs:
           node scripts/apply-web-brand-assets.ts "$brand" apps/server/dist/client
 
       - name: Build CLI single-executable
+        if: runner.arch == 'ARM64'
         shell: bash
         env:
           T3CODE_TELEMETRY_CHANNEL: dev
         run: node apps/server/scripts/cli.ts build-exe --verbose
 
       - name: Import optional macOS signing certificate for CLI
+        if: runner.arch == 'ARM64'
         shell: bash
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -382,6 +397,7 @@ jobs:
           echo "macOS CLI signing enabled."
 
       - name: Stage resource monitor for CLI archive
+        if: runner.arch == 'ARM64'
         shell: bash
         run: |
           set -euo pipefail
@@ -390,6 +406,7 @@ jobs:
           cp native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor "$target_dir/t3-resource-monitor"
 
       - name: Build macOS arm64 CLI archive
+        if: runner.arch == 'ARM64'
         shell: bash
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -413,6 +430,7 @@ jobs:
             --notary-submission-file "$RUNNER_TEMP/t3-cli-notary-submission"
 
       - name: Smoke-test macOS arm64 CLI archive
+        if: runner.arch == 'ARM64'
         shell: bash
         run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.resolve.outputs.version }}"
 
@@ -482,6 +500,7 @@ jobs:
           node scripts/build-desktop-artifact.ts "${args[@]}"
 
       - name: Await optional CLI notarization
+        if: runner.arch == 'ARM64'
         shell: bash
         env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -500,12 +519,18 @@ jobs:
             --submission-file "$RUNNER_TEMP/t3-cli-notary-submission"
 
       - name: Upload macOS arm64 CLI archive
+        if: runner.arch == 'ARM64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-darwin-arm64
           path: release-cli/*
           if-no-files-found: error
           compression-level: 0
+
+      - name: Note that the CLI archive exists
+        id: cli
+        if: runner.arch == 'ARM64'
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Collect macOS desktop release assets
         shell: bash
@@ -560,7 +585,7 @@ jobs:
           path: release-assets
 
       - name: Download macOS arm64 CLI archive
-        if: needs.mac_arm64.result == 'success'
+        if: needs.mac_arm64.outputs.cli == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cli-darwin-arm64
@@ -593,12 +618,13 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           MAC_INCLUDED: ${{ needs.mac_arm64.result == 'success' }}
+          MAC_CLI_INCLUDED: ${{ needs.mac_arm64.outputs.cli }}
         run: |
           set -euo pipefail
+          included_targets="Linux x64 CLI"
+          if [[ "$MAC_CLI_INCLUDED" == "true" ]]; then included_targets+=", macOS arm64 CLI"; fi
           if [[ "$MAC_INCLUDED" == "true" ]]; then
-            included_targets="Linux x64 CLI, macOS arm64 CLI, macOS arm64 Desktop (.dmg, .zip, latest-mac.yml)"
-          else
-            included_targets="Linux x64 CLI"
+            included_targets+=", macOS arm64 Desktop (.dmg, .zip, latest-mac.yml)"
           fi
           cat > release-notes-header.md <<EOF
           TX is based on T3 Code, used under its MIT license. It is not made by or connected to T3 Tools.
