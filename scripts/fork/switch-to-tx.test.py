@@ -126,7 +126,7 @@ class World:
         # The fork's release from before TX is newer on the page, but no TX release.
         self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
-                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "test_backup": False})}
+                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "closing": 2, "test_backup": False})}
         self.start()
 
     def entry(self, version, names, day):
@@ -148,7 +148,7 @@ class World:
     def machine(self):
         if MAC:
             self.old_app = fake_app(self.root / "Applications", "T3 Code (Beta).app", OLD, "old.id")
-            self.stub("open", f"""a="$1"; (exec -a "$a/Contents/MacOS/prog" /bin/sleep 999) >/dev/null 2>&1 & echo $! > "{self.root}/pid"; case "$a" in *TX.app) v={NEW};; *) v={OLD};; esac\n{self.answers()}""")
+            self.stub("open", f"""a="$1"; (exec -a "$a/Contents/MacOS/prog" /bin/sleep 999) >/dev/null 2>&1 & echo $! > "{self.root}/pid"; v=$(sed -n 's#.*<string>\\([0-9][0-9.]*\\)</string>.*#\\1#p' "$a/Contents/Info.plist")\n{self.answers()}""")
             self.stub("osascript", f"""rm -f "{self.running}"; kill -9 $(cat "{self.root}/pid")""")
             for name in ("codesign", "security", "xattr"):
                 self.stub(name, "exit 0")
@@ -166,6 +166,23 @@ class World:
             self.stub("systemctl", f"""case "$2" in start) v=$(sed -n 's#^ExecStart=.*/versions/\\([^/]*\\)/t3.*#\\1#p' "{self.unit}")\n{self.answers()};;
               stop) rm -f "{self.running}";; show) [ -f "{self.running}" ] && echo 77 || echo 0;; esac""")
             self.stub("fuser", "exit 1")
+
+    def stop(self):
+        subprocess.run(["osascript"] if MAC else ["systemctl", "--user", "stop", "x"], env=self.env, capture_output=True)
+
+    def by_hand(self, version):
+        """The owner installs this T3 Code over TX, without the way back."""
+        self.stop()
+        if MAC:
+            if (self.root / "Applications/TX.app").exists():
+                os.rename(self.root / "Applications/TX.app", self.root / "trash.app")
+            fake_app(self.root / "Applications", "T3 Code (Beta).app", version, "old.id")
+        else:
+            folder = self.home / ".t3/runtime/versions" / version
+            folder.mkdir()
+            (folder / "t3").write_text("old program")
+            for f in (self.unit, self.launcher, self.home / ".t3/runtime/service-state.json"):
+                f.write_text(f.read_text().replace(NEW, version))
 
     def start(self):
         subprocess.run(["open", self.old_app] if MAC else ["systemctl", "--user", "start", "x"], env=self.env, check=True)
@@ -393,8 +410,10 @@ def TX_that_fails_brings_T3_Code_back(w):
 def a_switch_cut_off_half_way_has_to_go_back_first(w):
     assert w.run() == 0
     w.note(finished=None)
-    subprocess.run(["osascript"] if MAC else ["systemctl", "--user", "stop", "x"], env=w.env, capture_output=True)
-    assert w.run() == 1 and "cut off half way" in w.last and w.backups == 1
+    w.stop()
+    (w.root / f"silent-{NEW}").touch()
+    assert w.run() == 1 and "cut off half way: TX does not answer" in w.last and w.backups == 1
+    (w.root / f"silent-{NEW}").unlink()
     assert w.run("back") == 0 and w.old and w.run() == 0 and w.new
 
 @test
@@ -405,7 +424,7 @@ def cut_off_before_TX_took_its_place_going_back_keeps_newer_chats(w):
     w.write("insert into orchestration_v2_projection_messages values(7),(8),(9)")
     (w.data / "settings.json").write_text("changed since")
     assert w.run() == 1 and "cut off half way" in w.last
-    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 5 and "never left its place" in w.last
+    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 5 and "in its place and runs" in w.last
     assert (w.data / "settings.json").read_text() == "changed since"
     assert w.run("back") == 1 and w.messages == 5 and w.run() == 0 and w.new and w.messages == 5
 
@@ -480,7 +499,7 @@ def cut_off_and_then_T3_Code_updated_itself(w):
         plist = w.old_app / "Contents/Info.plist"
         plist.write_bytes(plist.read_bytes().replace(OLD.encode(), b"0.1.18"))
         subprocess.run(["osascript"], env=w.env, capture_output=True)
-        w.stub("open", (w.bin / "open").read_text().replace(f"v={OLD}", "v=0.1.18").replace("s=161", "s=165"))
+        w.stub("open", (w.bin / "open").read_text().replace("s=161", "s=165"))
     else:
         subprocess.run(["systemctl", "--user", "stop", "x"], env=w.env, check=True)
         for f in (w.unit, w.launcher, w.home / ".t3/runtime/service-state.json"):
@@ -530,6 +549,133 @@ def another_program_on_the_old_address_is_not_T3_Code(w):
     (w.data / "server-runtime.json").write_text(json.dumps({"origin": w.url}))
     w.running.write_text('{"environmentId":"other","serverVersion":"0.1.18","databaseMigration":161}')
     assert w.run("back", answers=[]) == 0 and w.old
+
+@test
+def T3_Code_installed_by_hand_over_TX_can_still_get_the_backup(w):
+    assert w.run() == 0
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    w.by_hand("0.1.19")
+    (w.root / "silent-0.1.19").touch()  # it refuses the newer database
+    assert w.run("back") == 0 and w.messages == 2 and w.now()[0] == OLD and w.now()[2] == 161, w.last
+    assert len(list(w.kit.glob("*/from-tx-*/statev2.sqlite"))) == 1
+
+@test
+def T3_Code_installed_by_hand_that_opens_the_chats_keeps_them(w):
+    assert w.run() == 0
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    w.by_hand("0.1.19")
+    w.start()
+    assert w.run("back", answers=[]) == 0 and w.messages == 3 and w.now()[0] == "0.1.19", w.last
+
+@test
+def T3_Code_in_its_place_that_stays_silent_can_get_the_backup(w):
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None, restored=None, started=False)  # cut off before the swap
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    w.stop()
+    (w.root / f"silent-{OLD}").touch()
+    assert w.run("back", answers=[]) == 1 and w.messages == 3
+    line = re.search(r"from the backup instead: python3 (.*) (back .*) --backup", w.last)
+    (w.root / f"silent-{OLD}").unlink()
+    if MAC:
+        w.stop()
+    p = subprocess.run(["python3", line[1], *line[2].split(), "--backup", "--yes"], env=w.env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0 and w.old and w.messages == 2, p.stdout + p.stderr
+
+@test
+def half_a_program_is_not_taken_for_a_whole_one(w):
+    if MAC:
+        return "SKIP  the Mac moves its app in one move"
+    versions = w.home / ".t3/runtime/versions"
+    (versions / OLD / "part").write_text("more of it")
+    assert w.run() == 0
+    (versions / OLD / "t3").write_text("old")  # what an earlier version of the way back could leave
+    (versions / OLD / "part").unlink()
+    real = shutil.which("cp")
+    w.stub("cp", f"""case "$*" in *tx-switch-*/program/{OLD}*) [ -f "{w.root}/full" ] && for d; do :; done && mkdir -p "$d" && echo ol > "$d/t3" && echo "No space left" >&2 && exit 1;; esac; exec {real} "$@" """)
+    (w.root / "full").touch()
+    assert w.run("back") == 1 and "Then run: " in w.last
+    (w.root / "full").unlink()
+    assert w.run("back") == 0 and w.old and (versions / OLD / "t3").read_text() == "old program" and (versions / OLD / "part").exists()
+    assert not list(versions.glob(".*.part"))
+
+@test
+def after_a_cut_off_TX_stays_also_when_it_was_closed_slow_newer_or_used(w):
+    w.write("insert into orchestration_v2_projection_threads values('b','B',null)")
+    assert w.run() == 0
+    w.write("update orchestration_v2_projection_threads set deleted_at='x' where thread_id='b'")
+    w.note(finished=None)
+    w.stop()
+    assert w.run() == 0 and w.new and "so it stays" in w.last, "closed"
+    w.note(finished=None)
+    w.looks, w.pause = 0, 1
+    assert w.run() == 0 and w.new and "so it stays" in w.last, "slow"
+    w.note(finished=None)
+    w.running.write_text(w.running.read_text().replace(NEW, "27.1.1"))
+    assert w.run() == 0 and "TX 27.1.1 runs with all chats, so it stays" in w.last, "newer"
+    w.note(finished=None)
+    w.write("delete from orchestration_v2_projection_messages")
+    assert w.run() == 1 and "fewer than before" in w.last, "lost"
+
+@test
+def T3_Code_that_closes_late_is_started_again(w):
+    # It answers for a moment longer although it was asked to close, after the switch gave up on closing it.
+    tool = "osascript" if MAC else "systemctl"
+    body = (w.bin / tool).read_text().split("\n", 1)[1]
+    late = f"""(sleep 4.5; "{w.bin}/{tool}-now" "$@") >/dev/null 2>&1 & exit 0"""
+    w.stub(f"{tool}-now", body)
+    w.stub(tool, late if MAC else f"""case "$2" in stop) {late};; esac\n{body}""")
+    env = {"TX_SWITCH_TEST": w.env["TX_SWITCH_TEST"][:-1] + ', "stop_patience": 3}'}
+    assert w.run(**env) == 1 and "runs again" in w.last and w.old, w.last
+
+@test
+def a_window_closed_while_waiting_leaves_no_reserve(w):
+    name = "ditto" if MAC else "tar"
+    (w.root / "add.py").write_text(f"import sqlite3\nc = sqlite3.connect({str(w.data / 'statev2.sqlite')!r})\nc.execute(\"insert into orchestration_v2_projection_runs values('a','running')\")\nc.commit()\n")
+    w.stub(name, f"""case "$*" in *-x*) "{sys.executable}" "{w.root}/add.py";; esac; exec {shutil.which(name)} "$@" """)
+    def close():
+        for _ in range(600):
+            time.sleep(0.1)
+            for log in w.kit.glob("*/switch.log"):
+                if "started meanwhile" in log.read_text():
+                    return subprocess.run(["pkill", "-HUP", "-f", f"{w.kit}/tx_switch.py go"])
+    t = threading.Thread(target=close)
+    t.start()
+    assert w.run() == 1 and w.old and "started meanwhile" in w.last
+    t.join()
+    assert not list(w.kit.glob("*/reserve"))
+    folder = w.kit / "tx-switch-20200101-000000"  # one that was killed
+    folder.mkdir()
+    (folder / "reserve").write_text("x")
+    w.write("delete from orchestration_v2_projection_runs")
+    w.stub(name, f"""exec {shutil.which(name)} "$@" """)
+    assert w.run() == 0 and w.new and not list(w.kit.glob("*/reserve"))
+
+@test
+def a_damaged_service_file_stops_before_any_change(w):
+    if MAC:
+        return "SKIP  the Mac has no service"
+    state = w.home / ".t3/runtime/service-state.json"
+    good = state.read_text()
+    state.write_text("{")
+    assert w.run() == 1 and "is damaged" in w.last and "Traceback" not in w.last
+    state.write_text(good)
+    assert w.run() == 0 and w.new
+
+@test
+def the_service_is_never_pointed_at_a_removed_version(w):
+    if MAC:
+        return "SKIP  the Mac has no service"
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None, restored=None, started=False)
+    versions = w.home / ".t3/runtime/versions"
+    os.rename(versions / OLD, versions / "0.1.18")
+    for f in (w.unit, w.launcher):
+        f.write_text(f.read_text().replace(OLD, NEW))
+    state = w.home / ".t3/runtime/service-state.json"
+    state.write_text(state.read_text().replace(OLD, "0.1.18"))
+    w.stop()
+    assert w.run("back", answers=[]) == 0 and w.now()[:2] == ("0.1.18", "0.1.18"), w.last
 
 @test
 def chats_that_are_not_finished_are_named(w):
