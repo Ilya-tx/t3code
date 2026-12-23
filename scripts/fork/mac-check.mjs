@@ -77,9 +77,59 @@ const cli = (...args) =>
     timeout: 60_000,
   });
 
+const signIn = (from) =>
+  Promise.race([
+    from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
+    sleep(20_000).then(() => "no answer in 20 s"),
+  ]);
+/** The list of chats is there, and no error page. */
+async function works(page) {
+  const text = await page.evaluate(() => document.body.innerText);
+  return !text.includes("Something went wrong") && text.includes("check-project");
+}
+
 const oldApp = `/Applications/${NodeFS.readdirSync("/Applications").find((entry) => entry.startsWith("T3"))}`;
 const newApp = "/Applications/TX.app";
-const secret = JSON.stringify({ version: 1, check: "saved sign-in" });
+// A real saved machine, as the app writes it: anything else would be replaced by an empty list.
+const machine = {
+  environmentId: "00000000-0000-4000-8000-000000000001",
+  label: "Saved machine",
+};
+const secret = "saved-sign-in-of-the-check";
+const savedMachines = JSON.stringify({
+  schemaVersion: 1,
+  targets: [{ _tag: "BearerConnectionTarget", ...machine, connectionId: "check" }],
+  profiles: [
+    {
+      _tag: "BearerConnectionProfile",
+      ...machine,
+      connectionId: "check",
+      httpBaseUrl: "http://127.0.0.1:9",
+      wsBaseUrl: "ws://127.0.0.1:9",
+    },
+  ],
+  credentials: [
+    {
+      connectionId: "check",
+      credential: { _tag: "BearerConnectionCredential", token: secret },
+    },
+  ],
+  remoteDpopTokens: [],
+  disabledEnvironmentIds: [],
+  pinnedEnvironmentIds: [],
+});
+/** Whether the catalog still holds the saved machine and its key. Says what it holds otherwise. */
+function holds(catalog) {
+  try {
+    const { targets, credentials } = JSON.parse(catalog);
+    return (
+      targets.some((target) => target.label === machine.label) &&
+      credentials.some(({ credential }) => credential.token === secret)
+    );
+  } catch {
+    return false;
+  }
+}
 
 try {
   const oldVersion = plist(oldApp, "CFBundleShortVersionString");
@@ -101,9 +151,13 @@ try {
   await look(page, "old");
   const saved = await page.evaluate(
     (text) => window.desktopBridge.setConnectionCatalog(text),
-    secret,
+    savedMachines,
   );
-  expect("old app saves a sign-in", saved === true);
+  // The window reads it back itself, as on any other start.
+  await page.reload();
+  await look(page, "old-with-a-saved-machine");
+  const written = await signIn(page);
+  expect("old app saves a sign-in", saved === true && holds(written), String(written).slice(0, 80));
   await page.evaluate(() => window.desktopBridge.cliCommand?.install?.()).catch(() => {});
   const project = NodePath.join(home, "check-project");
   NodeFS.mkdirSync(project, { recursive: true });
@@ -159,12 +213,6 @@ try {
     screen(`after-${name}`);
     return code;
   };
-  const signIn = (from) =>
-    Promise.race([
-      from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
-      sleep(20_000).then(() => "no answer in 20 s"),
-    ]);
-
   // TX starts, a check is made to fail, and the old app has to come back by itself.
   const broken = await runSwitch("failed-switch", { TX_SWITCH_BREAK: "prove" });
   // TX has to answer first: any other reason to go back is a real failure.
@@ -185,7 +233,7 @@ try {
   ({ browser, page } = await connect("back"));
   await look(page, "back");
   const kept = await signIn(page);
-  expect("saved sign-in opens in the old app again", kept === secret, String(kept).slice(0, 80));
+  expect("saved sign-in opens in the old app again", holds(kept), String(kept).slice(0, 80));
   expect(
     "the old app is the same version",
     plist(oldApp, "CFBundleShortVersionString") === oldVersion,
@@ -198,8 +246,9 @@ try {
   ({ browser, page } = await connect("tx"));
   await look(page, "tx");
   expect("window title", (await page.title()).includes("TX"), await page.title());
+  expect("the TX window shows the project", await works(page));
   const read = await signIn(page);
-  expect("saved sign-in opens in TX", read === secret, String(read).slice(0, 80));
+  expect("saved sign-in opens in TX", holds(read), String(read).slice(0, 80));
   const tx = NodePath.join(home, ".local/bin/tx");
   expect(
     "tx command",
@@ -250,7 +299,7 @@ try {
   ({ browser, page } = await connect("updated"));
   await look(page, "updated");
   const again = await signIn(page);
-  expect("saved sign-in opens after the update", again === secret, String(again).slice(0, 80));
+  expect("saved sign-in opens after the update", holds(again), String(again).slice(0, 80));
   await browser.close();
   server.close();
 } catch (error) {

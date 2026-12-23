@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Ilya-tx/tx/main/scripts/fork/switch-to-tx.sh | bash
 #
 # It finds the newest TX release, downloads and checks it, says what will happen, asks once and
-# switches. Words after "bash -s" change that:
+# switches. Words at the end change that, for example "| bash -s -- check":
 #
 #   check             download and look only; T3 Code is not touched
 #   back              put T3 Code back as it was before the switch
@@ -17,6 +17,7 @@
 # the internet: bash ~/.t3-switch/switch-to-tx.sh back
 REPO="${TX_REPO:-Ilya-tx/tx}"
 API="${TX_API:-https://api.github.com/repos/$REPO/releases?per_page=50}"
+export AGAIN="curl -fsSL https://raw.githubusercontent.com/$REPO/main/scripts/fork/switch-to-tx.sh | bash -s --"
 
 set -u
 umask 077
@@ -29,7 +30,7 @@ stop() { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
 # The newest TX release in GitHub's list, one line per file this machine needs: name, size, address.
 pick() { # <list> <mac|pc> <version or nothing>
   python3 -I - "$@" <<'PY'
-import json, sys
+import json, os, sys
 listing, box, wanted = sys.argv[1:]
 def stop(text): print(text, file=sys.stderr); raise SystemExit(1)
 try: releases = json.load(open(listing))
@@ -45,7 +46,7 @@ version = release["tag_name"].lstrip("v")
 package = f"TX-{version}-arm64.zip" if box == "mac" else f"t3-{version}-linux-x64.tar.gz"
 need = ["SHA256SUMS", "tx-release.json", "tx_switch.py", "switch-to-tx.sh", package]
 if missing := [n for n in need if n not in files(release)]:
-    stop(f"The release TX {version} is not complete, missing: {', '.join(missing)}. Try again later, or name another one with --version.")
+    stop(f"The release TX {version} is not complete, missing: {', '.join(missing)}. Try again later, or name another one: {os.environ['AGAIN']} --version NUMBER")
 print(version)
 for n in need: print(n, files(release)[n]["size"], files(release)[n]["browser_download_url"], sep="\t")
 PY
@@ -59,14 +60,15 @@ folder, box, version, info, package, app, service, board = sys.argv[1:]
 folder, user = pathlib.Path(folder), pathlib.Path.home()
 def stop(text): print(text, file=sys.stderr); raise SystemExit(1)
 def one(what, option, found):
-    if len(found) > 1: stop(f"There is more than one {what}: {', '.join(map(str, found))}. Name the right one with {option}.")
+    if len(found) > 1: stop(f"There is more than one {what}: {', '.join(map(str, found))}. Name the right one: {os.environ['AGAIN']} {option} '{found[0]}'")
     return found[0] if found else None
 
 with open(folder / "lock", "w") as f:
     try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: stop("A switch is running in another window. Wait for it to end.")
 for b in sorted(folder.glob("tx-switch-*/before.json"), reverse=True):
-    was = json.loads(b.read_text())
+    try: was = json.loads(b.read_text())
+    except (OSError, ValueError): stop(f"The note of an earlier switch in {b.parent} cannot be read. If that switch is over, move the folder away and run this again.")
     if was.get("changed") and not was.get("undone") and not was.get("finished"):
         stop("The last switch was cut off half way. Put T3 Code back first: bash ~/.t3-switch/switch-to-tx.sh back")
     if was.get("changed"): break
@@ -81,6 +83,7 @@ if box == "mac":
     if new: stop(f"{old.name} and TX are both installed. Move {new[0]} away first, then run this again.")
     if not old or not (old / "Contents/Info.plist").exists(): stop("T3 Code is not installed on this Mac.")
     cfg.update(old_app=str(old), new_app=str(old.with_name("TX.app")), updater_cache=str(user / "Library/Caches/t3code-updater/pending"))
+    if (user / ".t3/bin/t3").exists(): cfg["cli"] = str(user / ".t3/bin/t3")
     now, where, env = name(old), str(old), ""
 else:
     units = user / ".config/systemd/user"
@@ -92,7 +95,7 @@ else:
     if re.search(r"^Description=TX\b", env, re.M): print("tx"); raise SystemExit
     launcher = next((p for p in (user / ".local/bin/t3", pathlib.Path(shutil.which("t3") or "/nonexistent")) if p.is_file() and b"/runtime/versions/" in p.read_bytes()[:4096]), None)
     if not launcher: stop("The t3 command that starts T3 Code was not found.")
-    cfg.update(home=home, unit=unit.name, unit_file=str(unit), launcher=str(launcher))
+    cfg.update(home=home, unit=unit.name, unit_file=str(unit), launcher=str(launcher), cli=str(launcher))
     where = unit.name
 
 db = pathlib.Path(cfg["home"]) / "userdata/statev2.sqlite"
@@ -158,7 +161,7 @@ switch() { python3 -I "$DIR/tx_switch.py" "$@"; }
 
 main() {
   local mode=go version='' app='' service='' board='' box list lines name bytes url package='' left state now where
-  local package_size=0 package_url=''
+  local package_size=0 package_url='' code
   while [ $# -gt 0 ]; do
     case "$1" in
       go | check | back) mode=$1 ;;
@@ -199,8 +202,13 @@ main() {
   mkdir -p "$GET" || stop "The folder $GET cannot be made."
   say "Looking for the newest TX release..."
   list="$GET/releases.json"
-  curl -fsSL --connect-timeout 20 --retry 3 -H 'Accept: application/vnd.github+json' -o "$list" "$API" ||
-    stop "GitHub does not answer. Nothing was changed. Try again in a while."
+  code=$(curl -sSL --connect-timeout 20 --retry 3 -H 'Accept: application/vnd.github+json' -o "$list" -w '%{http_code}' "$API")
+  case "$code" in
+    200) ;;
+    403 | 429) stop "GitHub answers one address only so many times an hour. Nothing was changed. Try again in an hour." ;;
+    404) stop "GitHub knows no releases of $REPO. Nothing was changed." ;;
+    *) stop "GitHub does not answer. Nothing was changed. Try again in a while." ;;
+  esac
   lines=$(pick "$list" "$box" "$version") || stop "Nothing was changed."
   version=${lines%%$'\n'*}
   rm -f "$GET/SHA256SUMS"
@@ -214,7 +222,8 @@ main() {
 
   state=$(settle "$box" "$version" "$GET/tx-release.json" "$GET/$package" "$app" "$service" "$board") || stop "Nothing was changed."
   if [ "$state" = tx ]; then
-    say "TX is already on this machine, and it updates itself. Nothing to do."
+    say "TX is already on this machine. Nothing to do."
+    [ "$box" = mac ] && say "A new version shows as a button in the app." || say "To get the newest version: tx update"
     say "To go back to T3 Code: bash ~/.t3-switch/switch-to-tx.sh back"
     return 0
   fi
@@ -241,7 +250,10 @@ main() {
   say "  2. A backup of your chats and settings goes into ~/.t3-switch."
   say "  3. TX $version takes its place and opens with the same chats and settings."
   say "  4. If anything is wrong, T3 Code comes back by itself."
-  [ "$box" = mac ] && say "macOS may ask for your password for \"t3code Safe Storage\": choose Always Allow."
+  if [ "$box" = mac ]; then
+    say "macOS may ask two things. Whether this window may control T3 Code: allow it, that is how T3 Code is"
+    say "closed. And your password for \"t3code Safe Storage\": type it and choose Always Allow."
+  fi
   say "Found: $where"
   [ "$board" = none ] && say "Shared board: none" || say "Shared board: $board"
   say ""

@@ -43,7 +43,8 @@ def database(file, projects):
           create table projection_projects(workspace_root, deleted_at);
           create table orchestration_v2_projection_threads(thread_id, title, deleted_at); insert into orchestration_v2_projection_threads values('a','A',null);
           create table orchestration_v2_projection_messages(x); insert into orchestration_v2_projection_messages values(1),(2);
-          create table orchestration_v2_projection_runs(thread_id,status); create table peer_environment_links(x); create table scheduled_tasks(x);""")
+          create table orchestration_v2_projection_runs(thread_id,status); create table peer_environment_links(x); create table scheduled_tasks(x);
+          create table auth_sessions(subject, last_connected_at); insert into auth_sessions values('desktop-bootstrap','2026-01-01T00:00:00.000Z');""")
         c.executemany("insert into projection_projects values(?,null)", [(str(p),) for p in projects])
         c.commit()
 
@@ -121,7 +122,7 @@ class World:
         # The fork's release from before TX is newer on the page, but no TX release.
         self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
-                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "test_backup": False})}
+                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "test_backup": False})}
         self.start()
 
     def entry(self, version, names, day):
@@ -134,9 +135,10 @@ class World:
         (self.bin / name).chmod(0o755)
 
     def answers(self):
-        """Shell lines: the version in $v now answers, and TX has upgraded the database."""
-        return f"""s=161; [ $v = {NEW} ] && s={STEP}
-          "{sys.executable}" -c "import sqlite3;c=sqlite3.connect('{self.data}/statev2.sqlite');c.execute('update effect_sql_migrations set migration_id=$s');c.commit()"
+        """Shell lines: the version in $v now answers, and TX has upgraded the database. A file named
+        silent-<version> keeps it from answering, one named no-window keeps the app's window away."""
+        return f"""[ -f "{self.root}/silent-$v" ] && exit 0; s=161; [ $v = {NEW} ] && s={STEP}
+          "{sys.executable}" -c "import os,sqlite3;c=sqlite3.connect('{self.data}/statev2.sqlite');c.execute('update effect_sql_migrations set migration_id=$s');os.path.exists('{self.root}/no-window') or c.execute(\\"insert into auth_sessions values('desktop-bootstrap',strftime('%Y-%m-%dT%H:%M:%fZ','now'))\\");c.commit()"
           echo '{{"origin":"{self.url}"}}' > "{self.data}/server-runtime.json"; echo "{{\\"serverVersion\\":\\"$v\\",\\"databaseMigration\\":$s}}" > "{self.running}" """
 
     def machine(self):
@@ -207,6 +209,19 @@ class World:
             place = "+".join(sorted({re.search(r"versions/([^/]+)/", f.read_text())[1] for f in (self.unit, self.launcher)}))
         return text, place, step
 
+    def note(self, **changes):
+        """The newest note of a switch; None takes a word out."""
+        file = sorted(self.kit.glob("tx-switch-*/before.json"))[-1]
+        file.write_text(json.dumps({k: v for k, v in {**json.loads(file.read_text()), **changes}.items() if v is not None}))
+        return file
+
+    def write(self, sql):
+        with contextlib.closing(sqlite3.connect(self.data / "statev2.sqlite")) as c:
+            rows = c.execute(sql).fetchall()
+            c.commit()
+        return rows
+
+    messages = property(lambda self: self.write("select count(*) from orchestration_v2_projection_messages")[0][0])
     old = property(lambda self: self.now() == (OLD, "T3 Code (Beta).app" if MAC else OLD, 161))
     new = property(lambda self: self.now() == (NEW, "TX.app" if MAC else NEW, STEP))
     backups = property(lambda self: len(list(self.kit.glob("tx-switch-*"))))
@@ -266,6 +281,8 @@ def no_TX_release_yet(w):
 def GitHub_does_not_answer(w):
     w.up = False
     assert w.run() == 1 and w.old and "GitHub does not answer" in w.last
+    w.up = True
+    assert w.run(TX_API=f"{w.url}/f/nothing") == 1 and w.old and "knows no releases" in w.last
 
 @test
 def the_newest_or_the_named_release(w):
@@ -371,10 +388,90 @@ def TX_that_fails_brings_T3_Code_back(w):
 @test
 def a_switch_cut_off_half_way_has_to_go_back_first(w):
     assert w.run() == 0
-    note = next(w.kit.glob("tx-switch-*/before.json"))
-    note.write_text(json.dumps({k: v for k, v in json.loads(note.read_text()).items() if k != "finished"}))
+    w.note(finished=None)
     assert w.run() == 1 and "cut off half way" in w.last and w.backups == 1
     assert w.run("back") == 0 and w.old and w.run() == 0 and w.new
+
+@test
+def cut_off_before_TX_took_its_place_going_back_keeps_newer_chats(w):
+    # The state after the backup was noted and nothing was moved yet: T3 Code is still there and works on.
+    assert w.run() == 0 and w.run("back") == 0 and w.old
+    w.note(finished=None, undone=None)
+    w.write("insert into orchestration_v2_projection_messages values(7),(8),(9)")
+    (w.data / "settings.json").write_text("changed since")
+    assert w.run() == 1 and "cut off half way" in w.last
+    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 5 and "never left its place" in w.last
+    assert (w.data / "settings.json").read_text() == "changed since"
+    assert w.run("back") == 1 and w.messages == 5 and w.run() == 0 and w.new and w.messages == 5
+
+@test
+def T3_Code_slow_to_answer_on_the_way_back_keeps_its_newer_chats(w):
+    (w.root / f"silent-{OLD}").touch()
+    assert w.run(TX_SWITCH_BREAK="prove") == 1 and "back in its place" in w.last and "start it: " in w.last
+    (w.root / f"silent-{OLD}").unlink()
+    if MAC:  # the stand-in for the app cannot be opened twice
+        subprocess.run(["osascript"], env=w.env, capture_output=True)
+    w.start()
+    w.write("insert into orchestration_v2_projection_messages values(7),(8),(9)")
+    assert w.run("back") == 1 and "no switch to undo" in w.last and w.old and w.messages == 5
+    assert w.run() == 0 and w.new and w.messages == 5
+
+@test
+def TX_that_never_answers_brings_T3_Code_back(w):
+    (w.root / f"silent-{NEW}").touch()
+    assert w.run() == 1 and w.old and "TX did not answer" in w.last and w.messages == 2
+
+@test
+def TX_without_a_window_brings_T3_Code_back(w):
+    if not MAC:
+        return "SKIP  only the Mac has a window"
+    (w.root / "no-window").touch()
+    assert w.run() == 1 and w.old and "the TX window did not open the chats" in w.last
+    (w.root / "no-window").unlink()
+    assert w.run() == 0 and w.new
+
+@test
+def a_way_back_that_fails_says_what_to_do(w):
+    # The program that copies files refuses its work on the way back, as on a full disk.
+    real = shutil.which("cp")
+    w.stub("cp", f"""case "$*" in *tx-switch-*statev2.sqlite*.t3/userdata/statev2.sqlite) [ -f "{w.root}/full" ] && echo "No space left" >&2 && exit 1;; esac; exec {real} "$@" """)
+    (w.root / "full").touch()
+    assert w.run(TX_SWITCH_BREAK="prove") == 1 and "T3 Code is not running yet" in w.last and "Then run: " in w.last
+    (w.root / "full").unlink()
+    assert w.run("back") == 0 and w.old and w.messages == 2 and not list(w.kit.glob("*/reserve"))
+
+@test
+def a_damaged_note_is_named(w):
+    assert w.run() == 0
+    note = w.note()
+    note.write_text("")
+    assert w.run("back") == 1 and w.new and str(note.parent) in w.last and "Traceback" not in w.last
+    assert w.run() == 1 and w.new and str(note.parent) in w.last and "Traceback" not in w.last
+
+@test
+def chats_that_are_not_finished_are_named(w):
+    w.write("insert into orchestration_v2_projection_threads values('b','Plan the garden',null)")
+    w.write("insert into orchestration_v2_projection_runs values('a','running'),('b','waiting')")
+    env = {"TX_SWITCH_TEST": w.env["TX_SWITCH_TEST"][:-1] + ', "chat_patience": 1}'}
+    assert w.run("check") == 0 and "2 chats are not finished" in w.last and "- A\n" in w.last
+    assert "- Plan the garden (waiting, perhaps for your answer)" in w.last
+    assert w.run(**env) == 1 and w.old and "chats are still working" in w.last and not list(w.kit.glob("tx-switch-*"))
+
+@test
+def linked_machines_are_counted(w):
+    if MAC:
+        return "SKIP  the stand-in for the command is the Linux one"
+    line = lambda word: f"#!/bin/sh\nprintf 'pc (1)\\n  {word}, access auto\\n  http://x\\n'\n"
+    old, new = (w.home / ".t3/runtime/versions" / v / "t3" for v in (OLD, NEW))
+    old.write_text(line("reachable"))
+    old.chmod(0o755)
+    w.launcher.chmod(0o755)
+    stub = (w.bin / "systemctl").read_text()
+    (w.bin / "systemctl").write_text(stub.replace("in start)", f"in start) [ -d '{new.parent}' ] && cp '{w.root}/tx-cli' '{new}';"))
+    (w.root / "tx-cli").write_text(line("unreachable"))
+    (w.root / "tx-cli").chmod(0o755)
+    assert w.run() == 0 and w.new and "linked machines that answer: 1\n" in w.last
+    assert "linked machines that answer: 0, before the switch 1" in w.last and "has to be made again" in w.last
 
 @test
 def a_switch_in_another_window(w):
@@ -389,11 +486,11 @@ def a_switch_in_another_window(w):
 def more_than_one_T3_Code_has_to_be_named(w):
     if MAC:
         fake_app(w.root / "Applications", "T3 Code.app", "0.1.18", "other.id")
-        assert w.run() == 1 and "--app" in w.last and w.now()[0] == OLD
+        assert w.run() == 1 and "bash -s -- --app '" in w.last and w.now()[0] == OLD
         assert w.run("--app", str(w.old_app)) == 0 and w.now() == (NEW, "T3 Code.app+TX.app", STEP)
     else:
         (w.unit.parent / "second.service").write_text(w.unit.read_text())
-        assert w.run() == 1 and "--service" in w.last and w.old
+        assert w.run() == 1 and "bash -s -- --service '" in w.last and w.old
         assert w.run("--service", "t3code") == 0 and w.new
 
 @test
@@ -401,7 +498,7 @@ def boards(w):
     second = w.home / "other/board/board.jsonl"
     second.parent.mkdir(parents=True)
     second.write_text("{}\n")
-    assert w.run() == 1 and w.old and "--board" in w.last
+    assert w.run() == 1 and w.old and "bash -s -- --board '" in w.last
     assert w.run("--board", str(w.home / "nowhere")) == 1 and w.old and "no board file" in w.last
     assert w.run("--board", "none") == 0 and w.new and not (w.data / "board/location").exists()
 
@@ -428,7 +525,11 @@ def attempt(name):
         note = TESTS[name](world) or "PASS"
     except Exception as error:
         line = error.__traceback__.tb_next.tb_lineno if error.__traceback__.tb_next else 0
-        note = f"FAIL  line {line}: {type(error).__name__} {error}\n   now {world.now()}, downloads {world.got}\n{world.out}\n  "
+        try:
+            now = world.now()
+        except Exception as broken:
+            now = f"broken: {broken}"
+        note = f"FAIL  line {line}: {type(error).__name__} {error}\n   now {now}, downloads {world.got}\n{world.out}\n  "
     world.close()
     shutil.rmtree(world.root, ignore_errors=True)
     return f"{note}  {name} ({time.time() - began:.0f}s)"
