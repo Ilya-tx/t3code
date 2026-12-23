@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 150
     env:
       # The version on the owner's Mac today, built from its own commit.
-      OLD_COMMIT: 1b02cb7f79a7a6f6d0511c78871294916f2b4d1d
+      OLD_COMMIT: f968a4c06a245e4a5d3c434f99ad9f0043aa53c3
       OLD_VERSION: 0.1.16
       T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
       T3CODE_TELEMETRY_CHANNEL: dev
@@ -71,7 +71,8 @@ jobs:
         run: cd apps/desktop && vp test run src/electron/MacBundleInstaller.test.ts
       - name: Build the app the owner runs now
         env:
-          T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+          # As in the installed app, so an official update can be waiting during the switch.
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: pingdotgg/t3code
         run: |
           set -euo pipefail
           old="$RUNNER_TEMP/old-source"

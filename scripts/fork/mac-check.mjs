@@ -84,8 +84,18 @@ const secret = JSON.stringify({ version: 1, check: "saved sign-in" });
 try {
   const oldVersion = plist(oldApp, "CFBundleShortVersionString");
   say("old app", oldApp, oldVersion);
-  if (process.env.OLD_VERSION)
-    expect("old app is the version in use", oldVersion === process.env.OLD_VERSION);
+  if (process.env.OLD_COMMIT) {
+    const commit = NodeFS.readFileSync(`${oldApp}/Contents/Resources/app.asar`)
+      .toString("latin1")
+      .match(/"t3codeCommitHash":\s*"([0-9a-f]{12,40})"/)?.[1];
+    if (
+      oldVersion !== process.env.OLD_VERSION ||
+      !commit ||
+      !process.env.OLD_COMMIT.startsWith(commit)
+    )
+      throw new Error(`the old app is ${oldVersion} from ${commit}, not the one in use`);
+    say("PASS old app is the one in use", commit);
+  }
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
   let { browser, page } = await connect("old");
   await look(page, "old");
