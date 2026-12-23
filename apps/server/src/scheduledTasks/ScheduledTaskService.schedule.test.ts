@@ -1866,6 +1866,86 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "run_once with spread catches up on the newest missed slot after downtime longer than grace",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const caughtUp = yield* Deferred.make<void>();
+      const taskId = ScheduledTaskId.make("scheduled-task:spread-long-1");
+
+      const withServer = <A, E>(
+        effect: Effect.Effect<A, E, ScheduledTaskService.ScheduledTaskService>,
+      ) =>
+        effect.pipe(
+          Effect.provide(
+            Layer.fresh(
+              makeScheduledTaskServiceLayer({
+                sql,
+                decorateLaunch: (real) => ({
+                  ...real,
+                  isNonGitProject: () => Effect.succeed(false),
+                  launch: (input) =>
+                    Ref.update(launches, (items) => [...items, input.title]).pipe(
+                      Effect.tap(() => Deferred.succeed(caughtUp, undefined)),
+                      Effect.as(
+                        makeStubLaunchResult(ThreadId.make("thread:run-once-catchup"), input),
+                      ),
+                    ),
+                }),
+              }),
+            ),
+          ),
+        );
+
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          yield* service.upsert(
+            yield* decodeUpsertInput({
+              id: taskId,
+              title: "Run-once catch-up",
+              prompt: "Catch up once.",
+              enabled: true,
+              schedule: {
+                type: "interval",
+                everyMs: 60_000,
+                missedRunPolicy: { graceMs: 600_000, spreadMs: 90_000, coalescePolicy: "run_once" },
+              },
+              projectId: ProjectId.make("project-run-once-catchup"),
+              workspaceStrategy: { type: "root" },
+              modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            }),
+          );
+        }),
+      );
+
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:20:05.000Z"));
+      yield* withServer(
+        Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          // At 09:20:10Z (before the 09:21:00Z next interval), the spread timer is armed, not expired.
+          yield* TestClock.adjust("5 seconds");
+          const armed = yield* service.findSettled(taskId);
+          expect(armed?.lastRunStatus).not.toBe("failed");
+          expect(armed?.nextRunAt).toBe("2026-07-01T09:01:00.000Z");
+
+          // Advance past the 88_890ms spread delay so the single catch-up run fires.
+          yield* TestClock.adjust("95 seconds");
+          yield* Deferred.await(caughtUp);
+          const done = yield* service.findSettled(taskId);
+          expect(done?.runCount).toBe(1);
+          expect(done?.lastRunStatus).toBe("succeeded");
+          expect(yield* Ref.get(launches)).toEqual(["Run-once catch-up"]);
+        }),
+      );
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("chunks very long spread delays to stay within Node's 32-bit timer limit", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));

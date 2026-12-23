@@ -157,9 +157,13 @@ describe("evaluateGuard", () => {
     ["a segment after a lone &", command("sleep 1 & sudo y"), "deny sudo"],
     ["a quoted chain", command('ssh host "cd /repo && sudo x"'), "deny sudo"],
     ["a quoted first word", command("'sudo x'"), "deny sudo"],
+    ["a subshell", command("(sudo x)"), "deny sudo"],
+    ["a command substitution", command("echo $(sudo x)"), "deny sudo"],
+    ["a backtick substitution", command("echo `sudo x`"), "deny sudo"],
     ["an anchored pattern elsewhere", command("echo sudo"), "allow"],
     ["unless", command("wipe /tmp/scratch/a"), "allow"],
     ["unless on half a chain", command("wipe /tmp/scratch && wipe /home"), "deny wipe"],
+    ["unless with a substitution", command("wipe /tmp/scratch $(wipe /home)"), "deny wipe"],
     ["mcp by bare name", mcp("mail", "send_message"), "ask send"],
     ["mcp unless", mcp("mail", "draft_reply"), "allow"],
     ["a rule for another seat", mcp("mail", "board"), "allow"],
@@ -247,6 +251,62 @@ describe("evaluateGuard", () => {
   it("seats a thread by the start of a tag", () => {
     assert.equal(guardSeatForTags(guard, ["x", "front-door:t1"]), "front-door");
     assert.isUndefined(guardSeatForTags(guard, ["my front-door:t1"]));
+  });
+
+  it("holds a read-only seat to its files for a patch sent through the shell", () => {
+    const writeLocked = compileGuard({
+      version: 1,
+      seats: {
+        readonly: {
+          tagPrefix: "ro:",
+          write: "deny",
+          writeAllow: ["^/home/u/system/brain/"],
+        },
+        patcher: {
+          tagPrefix: "patch:",
+          write: "deny",
+          writeAllow: ["^/home/u/system/brain/"],
+          commands: { allow: ["^apply_patch\\b"] },
+        },
+      },
+    });
+    const evalWriteCmd = (seat: string, cmd: string, writePaths: ReadonlyArray<string>) => {
+      const call: GuardCall = {
+        kind: "command",
+        tool: "Bash",
+        command: cmd,
+        cwd: "/home/u/work",
+        writePaths,
+        raw: {},
+      };
+      const decision = evaluateGuard({
+        guard: writeLocked,
+        call,
+        seat,
+        commandsUsed: 0,
+        places: { home: "/home/u", realPaths: realPathsOf(call) },
+      });
+      return decision.verdict === "allow" ? "allow" : `${decision.verdict} ${decision.ruleId}`;
+    };
+    assert.equal(
+      evalWriteCmd(
+        "readonly",
+        "apply_patch <<'EOF'\n*** Update File: /home/u/work/app.ts\n*** End Patch\nEOF",
+        ["/home/u/work/app.ts"],
+      ),
+      "deny seat:readonly:write",
+    );
+    for (const [cmd, paths] of [
+      ['git log --format="%h -> %s"', ["%s"]],
+      ["cat <<'EOF'\na -> b\nEOF", ["b"]],
+      ["if [[ a > b ]]; then echo yes; fi", ["b"]],
+    ] as const) {
+      assert.equal(evalWriteCmd("readonly", cmd, paths), "allow");
+    }
+    assert.equal(
+      evalWriteCmd("patcher", "apply_patch patch.diff", ["/home/u/work/app.ts"]),
+      "deny seat:patcher:write",
+    );
   });
 
   it.each<[string, GuardFile]>([
@@ -550,6 +610,44 @@ describe("Guard", () => {
         (yield* readLog).map((entry) => `${entry.ruleId} ${entry.verdict}`),
         ["send ask", "send approved", "all deny", "send approved", "send deny", "send approved"],
       );
+    }).pipe(Effect.provide(layerGuard())),
+  );
+
+  it.effect("honors an approved MCP call when a different ask rule matches at approval time", () =>
+    Effect.gen(function* () {
+      const service = yield* Guard.Guard;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const saveRule = (id: string) =>
+        save(
+          JSON.stringify({
+            version: 1,
+            rules: [{ id, verdict: "ask", reason: "Ask.", match: { mcpTool: "^mail/reply$" } }],
+          } satisfies GuardFile),
+        );
+      yield* saveRule("rule-a");
+      const call = { ...mcp("mail", "reply"), mcpArguments: { body: "hi" }, raw: { body: "hi" } };
+      const asked = yield* ask(call);
+      assert.equal(asked.verdict, "ask");
+
+      yield* saveRule("rule-b");
+      yield* fileSystem.utimes(yield* inState("guard.json"), 2_000, 2_000);
+
+      const answered = yield* service.answered({
+        threadId,
+        provider: "test",
+        call,
+        decision: asked,
+        approved: true,
+      });
+      assert.equal(answered.verdict, "allow");
+
+      const mcpDecision = yield* service.checkMcp({
+        threadId,
+        server: "mail",
+        tool: "reply",
+        args: { body: "hi" },
+      });
+      assert.equal(mcpDecision.verdict, "allow");
     }).pipe(Effect.provide(layerGuard())),
   );
 

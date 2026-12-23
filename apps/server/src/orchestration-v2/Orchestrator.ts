@@ -3983,7 +3983,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return message === undefined || !isCoalescibleCommandWakeMessage(message);
         });
         if (nextNonCommandRun === undefined) {
-          return undefined;
+          return "deferred_command_wake" as const;
         }
         return { type: "retry_run" as const, queuedRunId: nextNonCommandRun.id };
       }
@@ -4636,7 +4636,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let nextOptions = options;
       for (let pass = 0; pass < 4; pass += 1) {
         const next = yield* startNextQueuedRunOnce(threadId, nextOptions);
-        if (next === undefined) return;
+        if (next === undefined) return false;
+        if (next === "deferred_command_wake") return true;
         if (next === "retry_unheld") {
           nextOptions = undefined;
         } else if (next === "retry_after_stale") {
@@ -4648,6 +4649,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextOptions = { ...nextOptions, queuedRunId: next.queuedRunId };
         }
       }
+      return false;
     });
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
@@ -19310,16 +19312,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
+    const now = yield* DateTime.now;
+    const deliveredTaskIds = Array.from(
+      new Set([...delivery.taskIds, ...messageOwnership.taskIds]),
+    );
+    const deliveredTaskIdSet = new Set(deliveredTaskIds);
     const retryPlan =
       (deliveryRun.status === "failed" || deliveryRun.status === "interrupted") &&
-      cohort.disposition === "open" &&
       projection.thread.archivedAt === null &&
       projection.thread.deletedAt === null &&
       !(yield* projectionStore.hasRunInterruptRequest(threadId, runId))
         ? delegatedDeliveryStartRetry(
             deliveryRun,
             parentRun.id,
-            delivery.taskIds,
+            deliveredTaskIds,
             yield* projectionStore.getThreadRecords(
               threadId,
               ["runs", "messages", "providerTurns", "turnItems"],
@@ -19331,11 +19337,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           )
         : undefined;
-    const now = yield* DateTime.now;
-    const deliveredTaskIds = Array.from(
-      new Set([...delivery.taskIds, ...messageOwnership.taskIds]),
-    );
-    const deliveredTaskIdSet = new Set(deliveredTaskIds);
     const knownSubagentIds = new Set(projection.subagents.map((task) => task.id));
     const externalTaskIds = deliveredTaskIds.filter((taskId) => !knownSubagentIds.has(taskId));
     const externalTasks =
@@ -19353,18 +19354,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       ),
     );
-    const hasClaimedCrossParentTask = externalTasks.some(
-      (task) =>
-        task.origin === "app_owned" &&
-        task.runId !== null &&
-        task.runId !== parentRun.id &&
-        task.completionDelivery?.state === "claimed",
-    );
     const nextState =
-      deliveryRun.status === "cancelled" ||
-      (deliveryRun.status === "failed" && hasClaimedCrossParentTask)
-        ? ("pending" as const)
-        : ("delivered" as const);
+      deliveryRun.status === "cancelled" ? ("pending" as const) : ("delivered" as const);
     const nextTaskStates = new Map<
       OrchestrationV2Subagent["id"],
       OrchestrationV2Subagent["completionDelivery"]
@@ -19379,7 +19370,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
-      const retryTask = retryPlan?.retryTaskIds.has(task.id) === true;
+      const retryTask =
+        cohort.disposition === "open" && retryPlan?.retryTaskIds.has(task.id) === true;
       if (retryTask) reopenedForRetry = true;
       nextTaskStates.set(task.id, {
         state: retryTask ? "pending" : nextState,
@@ -19418,15 +19410,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         OrchestrationV2Subagent["id"],
         OrchestrationV2Subagent["completionDelivery"]
       >();
+      let contributingReopenedForRetry = false;
+      let contributingHasPending = false;
       for (const task of contributingSubagents) {
         if (!deliveredTaskIdSet.has(task.id) || task.completionDelivery?.state !== "claimed") {
           continue;
         }
+        const retryTask =
+          contributingCohort?.disposition === "open" &&
+          retryPlan?.retryTaskIds.has(task.id) === true;
+        if (retryTask) contributingReopenedForRetry = true;
+        const state = retryTask ? ("pending" as const) : nextState;
+        if (state === "pending") contributingHasPending = true;
         contributingTaskStates.set(task.id, {
-          state: nextState,
+          state,
           observedByRunId: null,
         });
       }
+      const contributingRetryDelayMs =
+        contributingReopenedForRetry && retryPlan !== undefined ? retryPlan.delayMs : undefined;
       if (contributingParentRun === undefined || contributingCohort === undefined) {
         if (contributingTaskStates.size > 0) {
           yield* writeSystemEvents(
@@ -19460,8 +19462,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : contributingCohort.delivery;
       // Fold reopened tasks into an undispatched follow-up delivery so they wake together.
       if (
-        nextState === "pending" &&
-        contributingTaskStates.size > 0 &&
+        contributingHasPending &&
         existingDelivery !== null &&
         contributingCohort.disposition === "open" &&
         externalProjection.thread.archivedAt === null &&
@@ -19485,7 +19486,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...pendingOrReopenedTasks.map((task) => task.id),
             ]),
           );
+          const settledNonPendingEvents = contributingSubagents.flatMap((task) => {
+            const completionDelivery = contributingTaskStates.get(task.id);
+            if (completionDelivery === undefined || completionDelivery.state === "pending") {
+              return [];
+            }
+            return [
+              {
+                type: "subagent.updated" as const,
+                threadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver: task.driver,
+                providerInstanceId: task.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...task,
+                  completionDelivery,
+                  updatedAt: now,
+                },
+              },
+            ];
+          });
           yield* writeSystemEvents([
+            ...settledNonPendingEvents,
             ...pendingOrReopenedTasks.flatMap((task) =>
               task.completionDelivery?.state === "claimed"
                 ? []
@@ -19527,7 +19551,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               },
             },
           ]);
-          yield* offerDelegatedCompletionDelivery(threadId, contributingParentRun.id);
+          yield* offerDelegatedCompletionDelivery(
+            threadId,
+            contributingParentRun.id,
+            contributingRetryDelayMs,
+          );
           continue;
         }
       }
@@ -19540,6 +19568,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cohort: { ...contributingCohort, delivery: existingDelivery },
         nextTaskStates: contributingTaskStates,
         now,
+        ...(contributingRetryDelayMs === undefined
+          ? {}
+          : { retryDelayMs: contributingRetryDelayMs }),
       });
     }
   });
@@ -20563,6 +20594,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
+    let skippedCommandWake = false;
     if (
       command.type === "message.dispatch" &&
       command.restartContinuationOfRunId === undefined &&
@@ -20571,7 +20603,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type === "queue_after_active" ||
         command.dispatchMode.type === "defer_start")
     ) {
-      yield* mapDispatchError(command)(
+      skippedCommandWake = yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
           Effect.andThen(
             startNextQueuedRun(command.threadId, {
@@ -20585,6 +20617,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
+
+    const resumeSkippedCommandWake =
+      skippedCommandWake && command.type === "message.dispatch"
+        ? startNextQueuedRun(command.threadId, { latestRunEnded: true }).pipe(
+            Effect.asVoid,
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("Failed to start deferred command wake after failed send", {
+                    threadId: command.threadId,
+                    cause,
+                  }),
+            ),
+          )
+        : Effect.void;
 
     const plan = yield* dispatchOnce(command, cascadeIds, pendingRestartStop).pipe(
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
@@ -20691,6 +20738,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return yield* cause;
         }),
       ),
+      Effect.onError(() => resumeSkippedCommandWake),
     );
 
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
@@ -20775,9 +20823,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cause,
             }),
         ),
+        Effect.onError(() => resumeSkippedCommandWake),
       );
 
     if (committed.receipt.status === "rejected") {
+      yield* resumeSkippedCommandWake;
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
         commandType: command.type,
@@ -20787,6 +20837,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A concurrent command with this id for another thread can commit first,
     // under that thread's lock; its receipt is not this command's result.
     if (committed.receipt.threadId !== commandThreadId(command)) {
+      yield* resumeSkippedCommandWake;
       return yield* new OrchestratorCommandIdConflictError({
         commandId: command.commandId,
         commandType: command.type,
@@ -20890,7 +20941,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // Before releasing the thread lock, an accepted Stop must invalidate waiting retries, and a
   // committed move must drop the launch failure of the workspace it left.
-  // Stop, a move away and a deletion also end work the thread started outside its provider.
+  // Stop, a move away, an archive and a deletion also end work the thread started outside its provider.
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
     const dispatch = dispatchCommandWithReceipt(...args);
@@ -20904,6 +20955,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type !== "thread.stop" &&
       command.type !== "thread.delete" &&
+      command.type !== "thread.archive" &&
       command.type !== "thread.workspace.move"
     ) {
       return dispatch;
@@ -20914,10 +20966,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (command.type === "thread.workspace.move") {
           return worktreeSetupTracker.clearWorkspaceFailure(command.threadId);
         }
-        if (command.type === "thread.delete") {
+        if (command.type === "thread.delete" || command.type === "thread.archive") {
           // Its side chats go with it.
+          const eventType = command.type === "thread.delete" ? "thread.deleted" : "thread.archived";
           return Effect.forEach(
-            result.storedEvents.filter(({ event }) => event.type === "thread.deleted"),
+            result.storedEvents.filter(({ event }) => event.type === eventType),
             ({ event }) => threadStopHooks.stopped(event.threadId),
             { discard: true },
           );

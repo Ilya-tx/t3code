@@ -3,6 +3,7 @@ import * as NodePath from "node:path";
 
 import type { GuardFile, GuardMatch, GuardRule, GuardSeat } from "@t3tools/contracts";
 import {
+  guardCommandWrites,
   guardCommandSegments,
   type GuardCall,
   type GuardDecision,
@@ -231,6 +232,16 @@ function seatLock(
     !isCommandAllowed(call.command ?? "", seat.allowedCommands)
   ) {
     return { what: "command", detail: "This seat may not run that command." };
+  }
+  // A patch sent through the shell is a file edit. A redirect is a command, for `commands.allow`.
+  const redirected = new Set(guardCommandWrites(call.command ?? ""));
+  const writePaths = (call.writePaths ?? []).filter((path) => !redirected.has(path));
+  if (
+    seat.write === "deny" &&
+    writePaths.length > 0 &&
+    !areWritesAllowed(seat, { ...call, writePaths }, places)
+  ) {
+    return { what: "write", detail: "This seat writes no files." };
   }
   const max = seat.commands?.maxPerTurn;
   return max !== undefined && commandsUsed + guardCommandCount(call.command ?? "") > max

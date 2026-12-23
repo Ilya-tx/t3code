@@ -50,10 +50,10 @@ export async function needsBundleInstaller(bundlePath: string): Promise<boolean>
   }
 }
 
-async function bundleIdentifier(bundlePath: string): Promise<string> {
+async function readInfo(bundlePath: string, key: string): Promise<string> {
   const { stdout } = await execFile("/usr/bin/plutil", [
     "-extract",
-    "CFBundleIdentifier",
+    key,
     "raw",
     NodePath.join(bundlePath, "Contents/Info.plist"),
   ]);
@@ -83,24 +83,35 @@ export interface StagedBundle {
   readonly signed: boolean;
 }
 
+const WORK_PREFIX = ".tx-update-";
+
 /** Unpacks a downloaded, checksum-verified update beside the app, so the swap is two renames. */
 export async function stageBundle(input: {
   readonly bundlePath: string;
   readonly zipPath: string;
+  readonly version: string;
 }): Promise<StagedBundle> {
-  const workDirectory = await NodeFSP.mkdtemp(
-    NodePath.join(NodePath.dirname(input.bundlePath), ".tx-update-"),
-  );
+  const directory = NodePath.dirname(input.bundlePath);
+  // An update that was unpacked but never installed is a whole app nobody uses.
+  for (const name of await NodeFSP.readdir(directory)) {
+    if (!name.startsWith(WORK_PREFIX)) continue;
+    await NodeFSP.rm(NodePath.join(directory, name), { recursive: true, force: true });
+  }
+  const workDirectory = await NodeFSP.mkdtemp(NodePath.join(directory, WORK_PREFIX));
   try {
     await execFile("/usr/bin/ditto", ["-x", "-k", input.zipPath, workDirectory]);
     const bundles = (await NodeFSP.readdir(workDirectory)).filter((name) => name.endsWith(".app"));
     if (bundles.length !== 1) throw new Error("The update does not contain exactly one app.");
     const stagedPath = NodePath.join(workDirectory, bundles[0]!);
     const [current, next] = await Promise.all([
-      bundleIdentifier(input.bundlePath),
-      bundleIdentifier(stagedPath),
+      readInfo(input.bundlePath, "CFBundleIdentifier"),
+      readInfo(stagedPath, "CFBundleIdentifier"),
     ]);
     if (current !== next) throw new Error(`The update is a different app (${next}).`);
+    const version = await readInfo(stagedPath, "CFBundleShortVersionString");
+    if (version !== input.version) {
+      throw new Error(`The update holds version ${version}, not ${input.version}.`);
+    }
     await execFile("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedPath]).catch(() => {});
     const signed = await signLocally(stagedPath);
     await execFile("/usr/bin/codesign", ["--verify", "--deep", stagedPath]);

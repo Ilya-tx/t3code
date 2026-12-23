@@ -62,7 +62,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "darwin")("macOS bundle 
   it("swaps the app only after it exits, keeps the old one and reopens", async () => {
     const { root, installed, bundlePath, zipPath } = await setup();
     expect(await needsBundleInstaller(bundlePath)).toBe(true);
-    const staged = await stageBundle({ bundlePath, zipPath });
+    await stageBundle({ bundlePath, zipPath, version: "2.0.0" }); // Unpacked, never installed.
+    const staged = await stageBundle({ bundlePath, zipPath, version: "2.0.0" });
     const running = NodeChildProcess.spawn("sleep", ["60"]);
     const previousPath = NodePath.join(root, "previous/Previous.app");
     swapAfterExit({ staged, pid: running.pid!, previousPath });
@@ -83,8 +84,18 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "darwin")("macOS bundle 
 
   it("refuses an update that is a different app and leaves nothing behind", async () => {
     const { installed, bundlePath, zipPath } = await setup("test.other.app");
-    await expect(stageBundle({ bundlePath, zipPath })).rejects.toThrow("different app");
+    await expect(stageBundle({ bundlePath, zipPath, version: "2.0.0" })).rejects.toThrow(
+      "different app",
+    );
     expect(await versionOf(bundlePath)).toBe("1.0.0");
+    expect(await NodeFSP.readdir(installed)).toEqual(["Sample.app"]);
+  });
+
+  it("refuses an update that holds another version than it says", async () => {
+    const { installed, bundlePath, zipPath } = await setup();
+    await expect(stageBundle({ bundlePath, zipPath, version: "3.0.0" })).rejects.toThrow(
+      "holds version 2.0.0, not 3.0.0",
+    );
     expect(await NodeFSP.readdir(installed)).toEqual(["Sample.app"]);
   });
 });

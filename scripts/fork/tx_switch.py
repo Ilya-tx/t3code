@@ -210,17 +210,17 @@ class Linux:
         return "t3code" in pathlib.Path("/proc/self/cgroup").read_text()
 
     def prepare(self, backup):
-        target = self.versions / NEW
-        if not target.exists():
-            part = self.versions / f".{NEW}.part"
-            shutil.rmtree(part, ignore_errors=True)
-            part.mkdir(parents=True, mode=0o700)
-            run("tar", "-xzf", self.archive, "-C", part, "--strip-components=1")
-            (part / ".install-complete").write_text(NEW + "\n")
-            part.rename(target)
-        got = run(target / "t3", "--version")
-        if NEW not in got:
+        target, part = self.versions / NEW, self.versions / f".{NEW}.part"
+        shutil.rmtree(part, ignore_errors=True)
+        part.mkdir(parents=True, mode=0o700)
+        run("tar", "-xzf", self.archive, "-C", part, "--strip-components=1")
+        (part / ".install-complete").write_text(NEW + "\n")
+        got = run(part / "t3", "--version", env={**os.environ, "NO_COLOR": "1", "FORCE_COLOR": ""})
+        if not re.search(rf"(?:^|[\sv]){re.escape(NEW)}$", got):
             raise Stop(f"the unpacked program says {got}")
+        if target.exists():  # left by an earlier try, so perhaps not from this archive
+            os.rename(target, backup / f"earlier-{NEW}")
+        part.rename(target)
         for f in (self.unit_file, self.state, self.launcher):
             shutil.copy2(f, backup / f.name)
         # TX removes older versions once it runs, so the way back needs its own copy.
@@ -399,6 +399,12 @@ def check():
 
 def undo(backup):
     return f"python3 {pathlib.Path(__file__).resolve()} back {backup}"
+
+
+def refuse_undone(backup):
+    """Each backup goes back once: afterwards the old app has newer chats than the backup."""
+    if json.loads((backup / "before.json").read_text()).get("undone"):
+        raise Stop("this switch was already undone")
 
 
 def put_back(backup):
@@ -581,6 +587,7 @@ if __name__ == "__main__":
             if BOX.inside():
                 raise Stop("run this from a plain terminal window")
             with alone():
+                refuse_undone(folder)
                 ask_back(folder)
                 put_back(folder)
         else:

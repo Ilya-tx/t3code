@@ -185,17 +185,38 @@ export const wrap = Effect.fn("FencedSessions.wrap")(function* (
             ),
           );
       const before = yield* verify();
-      if (undrained.get(threadId)?.has(providerSessionId)) {
-        yield* detach(threadId, providerSessionId);
-        undrained.get(threadId)?.delete(providerSessionId);
+      const pending = undrained.get(threadId);
+      if (pending !== undefined) {
+        for (const staleId of pending) {
+          const closing = detach(threadId, staleId).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                // Read again: a drain may have added sessions while this one closed.
+                const left = new Set(undrained.get(threadId));
+                left.delete(staleId);
+                if (left.size === 0) undrained.delete(threadId);
+                else undrained.set(threadId, left);
+              }),
+            ),
+          );
+          // Another account's session is fenced off already, so one that will not close can wait.
+          yield* staleId === providerSessionId ? closing : closing.pipe(Effect.ignore);
+        }
       }
       const runtime = yield* inner.open(input);
       for (const id of opened.keys()) if (!(yield* inner.isLive(id))) opened.delete(id);
       noteOpened(threadId, providerSessionId, before);
       // Opening is not under the thread's lock, so the account can change while a process starts.
       const epoch = yield* verify(before).pipe(
-        Effect.tapError(() => detach(threadId, providerSessionId).pipe(Effect.ignore)),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            const threads = opened.get(providerSessionId);
+            threads?.delete(threadId);
+            if (threads?.size === 0) opened.delete(providerSessionId);
+          }).pipe(Effect.andThen(detach(threadId, providerSessionId).pipe(Effect.ignore))),
+        ),
       );
+      noteOpened(threadId, providerSessionId, epoch);
       return epoch === undefined ? unbound(runtime) : bind(runtime, new Map([[threadId, epoch]]));
     },
   );

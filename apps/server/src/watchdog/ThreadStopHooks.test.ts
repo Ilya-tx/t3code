@@ -65,7 +65,7 @@ describe("ThreadStopHooks", () => {
   );
 
   it.effect(
-    "Orchestrator signals ThreadStopHooks on thread.stop, departing handoff and thread.delete; run.interrupt and replay do not",
+    "Orchestrator signals ThreadStopHooks on thread.stop, departing handoff, thread.archive and thread.delete; run.interrupt and replay do not",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -190,6 +190,17 @@ describe("ThreadStopHooks", () => {
           departed.thread.lastStoppedAt,
         );
 
+        const archivedThreadId = ThreadId.make("thread:orchestrator-archived");
+        yield* createThread(archivedThreadId);
+        const archiveCommand = {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("archive:orchestrator-stop"),
+          threadId: archivedThreadId,
+        };
+        yield* orchestrator.dispatch(archiveCommand);
+        yield* orchestrator.dispatch(archiveCommand);
+        assert.deepStrictEqual(stopped, [threadId, movedThreadId, archivedThreadId]);
+
         const deleteCommand = {
           type: "thread.delete" as const,
           commandId: CommandId.make("delete:orchestrator-stop"),
@@ -197,7 +208,7 @@ describe("ThreadStopHooks", () => {
         };
         yield* orchestrator.dispatch(deleteCommand);
         yield* orchestrator.dispatch(deleteCommand);
-        assert.deepStrictEqual(stopped, [threadId, movedThreadId, threadId]);
+        assert.deepStrictEqual(stopped, [threadId, movedThreadId, archivedThreadId, threadId]);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

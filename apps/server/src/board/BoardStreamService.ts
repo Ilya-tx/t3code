@@ -958,54 +958,63 @@ export const makeBoardStreamService = Effect.fn("BoardStreamService.make")(funct
   const buildSnapshot = Effect.fn("BoardStreamService.snapshot")(function* (
     query?: BoardSnapshotOptions,
   ) {
-    yield* refresh(true);
+    // Sample telemetry outside source.lock so GPU probing never blocks ingest or post,
+    // then refresh and copy records under one lock acquisition so a snapshot never sees a torn ingest.
     const telemetry = yield* sampleTelemetry;
-    let filtered = [...records];
-    if (query?.mission) {
-      const target = query.mission.toLowerCase();
-      filtered = filtered.filter(
-        (entry) =>
-          entry.mission.toLowerCase() === target ||
-          entry.projectSlug?.toLowerCase() === target ||
-          entry.room?.toLowerCase() === target,
-      );
-    }
-    if (query?.kind) {
-      filtered = filtered.filter((entry) => entry.kind === query.kind);
-    }
-    if (query?.sinceCursor !== undefined && Number.isFinite(query.sinceCursor)) {
-      const minSeq = Math.max(0, Math.floor(query.sinceCursor));
-      filtered = filtered.filter((entry) => entry.seq === undefined || entry.seq > minSeq);
-    }
-    const limit = Math.min(MAX_CACHED_ENTRIES, Math.max(1, query?.limit ?? DEFAULT_SNAPSHOT_LIMIT));
-    const isCatchUp =
-      query?.sinceCursor !== undefined &&
-      Number.isFinite(query.sinceCursor) &&
-      query.sinceCursor > 0;
-    const sliced =
-      filtered.length > limit
-        ? isCatchUp
-          ? filtered.slice(0, limit)
-          : filtered.slice(-limit)
-        : filtered;
-    const snapshotCursor =
-      isCatchUp && sliced.length < filtered.length ? (sliced.at(-1)?.seq ?? nextSeq) : nextSeq;
-    return {
-      entries: sliced,
-      cursor: snapshotCursor,
-      sources: [
-        {
-          id: source.id,
-          label: source.label,
-          kind: "board" as const,
-          byteOffset: source.byteOffset,
-          updatedAt: source.updatedAt,
-        },
-      ],
-      // Always empty, but clients and peers on other versions require the field.
-      handoffs: [],
-      telemetry,
-    };
+    return yield* source.lock.withPermits(1)(
+      Effect.gen(function* () {
+        yield* scanSource(true);
+        let filtered = [...records];
+        if (query?.mission) {
+          const target = query.mission.toLowerCase();
+          filtered = filtered.filter(
+            (entry) =>
+              entry.mission.toLowerCase() === target ||
+              entry.projectSlug?.toLowerCase() === target ||
+              entry.room?.toLowerCase() === target,
+          );
+        }
+        if (query?.kind) {
+          filtered = filtered.filter((entry) => entry.kind === query.kind);
+        }
+        if (query?.sinceCursor !== undefined && Number.isFinite(query.sinceCursor)) {
+          const minSeq = Math.max(0, Math.floor(query.sinceCursor));
+          filtered = filtered.filter((entry) => entry.seq === undefined || entry.seq > minSeq);
+        }
+        const limit = Math.min(
+          MAX_CACHED_ENTRIES,
+          Math.max(1, query?.limit ?? DEFAULT_SNAPSHOT_LIMIT),
+        );
+        const isCatchUp =
+          query?.sinceCursor !== undefined &&
+          Number.isFinite(query.sinceCursor) &&
+          query.sinceCursor > 0;
+        const sliced =
+          filtered.length > limit
+            ? isCatchUp
+              ? filtered.slice(0, limit)
+              : filtered.slice(-limit)
+            : filtered;
+        const snapshotCursor =
+          isCatchUp && sliced.length < filtered.length ? (sliced.at(-1)?.seq ?? nextSeq) : nextSeq;
+        return {
+          entries: sliced,
+          cursor: snapshotCursor,
+          sources: [
+            {
+              id: source.id,
+              label: source.label,
+              kind: "board" as const,
+              byteOffset: source.byteOffset,
+              updatedAt: source.updatedAt,
+            },
+          ],
+          // Always empty, but clients and peers on other versions require the field.
+          handoffs: [],
+          telemetry,
+        };
+      }),
+    );
   });
 
   const post = Effect.fn("BoardStreamService.post")(function* (

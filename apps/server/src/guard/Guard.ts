@@ -799,8 +799,8 @@ const make = Effect.gen(function* () {
       return refused;
     }
     if (counted.added > 0) yield* recordMcpCounted(threadId, call, counted.added);
-    if (call.mcpTool !== undefined) {
-      const key = approvalKey(threadId, call, decision);
+    if (call.mcpTool !== undefined && now.verdict === "ask") {
+      const key = approvalKey(threadId, call, now);
       const time = yield* Clock.currentTimeMillis;
       for (const [other, entries] of approvals) {
         const active = entries.filter(({ end }) => end > time);

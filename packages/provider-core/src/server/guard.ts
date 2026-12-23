@@ -88,8 +88,8 @@ export function guardInstructionParts(text: string, maxBytes: number): ReadonlyA
  */
 export function guardCommandSegments(command: string): ReadonlyArray<string> {
   return command
-    .split(/&&|\|\||\|&|;|\||[\r\n]+|(?<![>&<])&(?![>&])/u)
-    .map((segment) => segment.replaceAll(/^[\s'"]+|[\s'"]+$/gu, ""))
+    .split(/&&|\|\||\|&|;|\||[\r\n]+|(?<![>&<])&(?![>&])|\$\(|`/u)
+    .map((segment) => segment.replaceAll(/^[\s'"(]+|[\s'")]+$/gu, ""))
     .filter((segment) => segment !== "");
 }
 
@@ -173,15 +173,46 @@ export const guardCommandPrograms = (command: string): ReadonlyArray<string> =>
     return program === undefined ? [] : [/^[\w./~+-]+$/u.test(program) ? program : "?"];
   });
 
+const QUOTED_OR_ESCAPED = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu;
+const QUOTED_OR_REDIRECT =
+  /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\[\s\S]|(&>>?|>>\|?|>\||>&|>)[ \t]*((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s<>|;&()'"\\])+)/gu;
+
+const unescapeQuoted = (text: string) => text.replaceAll(/\\(["\\$`])/gu, "$1");
+
+/** The word a shell makes of `raw`. */
+const shellWord = (raw: string) =>
+  raw.replaceAll(
+    QUOTED_OR_ESCAPED,
+    (_, single?: string, double?: string, escaped?: string) =>
+      single ??
+      (double === undefined ? (escaped === "\n" ? "" : escaped!) : unescapeQuoted(double)),
+  );
+
+function redirects(command: string): ReadonlyArray<string> {
+  return [...command.matchAll(QUOTED_OR_REDIRECT)].flatMap(([, single, double, operator, raw]) => {
+    if (raw === undefined) {
+      const inner = single ?? (double === undefined ? "" : unescapeQuoted(double));
+      return inner === "" ? [] : redirects(inner);
+    }
+    const path = shellWord(raw);
+    return operator === ">&" && /^(?:\d+-?|-)$/u.test(path) ? [] : [path];
+  });
+}
+
 /**
- * Files a shell command redirects output into. The rest of its words may be a pattern, a message
- * or an excluded name as easily as a file, so only `command` rules test them.
+ * Files a shell command redirects output into, those a quoted command inside it names as well. The
+ * rest of its words may be a pattern, a message or an excluded name as easily as a file, so only
+ * `command` rules test them. Quotes can be uneven, as in a heredoc or a comment, so every plain
+ * `> word` counts too: a file too many is better than one missed.
  */
 export const guardCommandWrites = (command: string): ReadonlyArray<string> => [
   ...new Set(
-    [...command.matchAll(/>{1,2}\|?\s*["']?([^\s"'<>|;&()]+)/gu)].flatMap(([, path]) =>
-      path === undefined || path === "/dev/null" ? [] : [path],
-    ),
+    [
+      ...redirects(command),
+      ...[...command.matchAll(/>{1,2}\|?\s*["']?([^\s"'<>|;&()]+)/gu)].map(
+        ([, path]) => path ?? "",
+      ),
+    ].filter((path) => path !== "" && path !== "/dev/null"),
   ),
 ];
 

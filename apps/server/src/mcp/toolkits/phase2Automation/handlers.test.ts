@@ -37,6 +37,7 @@ const seedTask = Effect.fn("Phase2AutomationMcpTest.seedTask")(function* (
   modes: {
     readonly runtimeMode?: RuntimeMode;
     readonly interactionMode?: ProviderInteractionMode;
+    readonly threadId?: ThreadId | null;
   } = {},
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -49,7 +50,7 @@ const seedTask = Effect.fn("Phase2AutomationMcpTest.seedTask")(function* (
       enabled: enabled ? 1 : 0,
       schedule_json: '{"type":"interval","everyMs":60000}',
       project_id: "project:phase2-automation-mcp",
-      thread_id: null,
+      thread_id: modes.threadId ?? null,
       workspace_strategy_json: '{"type":"root"}',
       model_selection_json: '{"instanceId":"replay","model":"replay"}',
       runtime_mode: modes.runtimeMode ?? "auto",
@@ -595,5 +596,31 @@ describe("phase2Automation MCP toolkit", () => {
           AutomationService.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
         ),
       ),
+  );
+
+  it.effect("refuses ingest when the calling thread is bound to the target task", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+      const boundTaskId = ScheduledTaskId.make("task:mcp-self-bound");
+      yield* seedTask(boundTaskId, true, { threadId: CALLER_THREAD_ID });
+
+      const { enqueued, callTrigger, callMemory } = yield* makeToolkitHarness();
+
+      const denied = yield* callTrigger({
+        action: "ingest",
+        taskId: boundTaskId,
+        eventId: AutomationEventId.make("evt:self-1"),
+        source: "self",
+      });
+      expect(denied).toMatchObject({ code: "capability_denied" });
+      expect(enqueued).toHaveLength(0);
+
+      expect(yield* callMemory({ taskId: boundTaskId, action: "read" })).toMatchObject({
+        taskId: boundTaskId,
+      });
+      expect(
+        yield* callTrigger({ action: "disable", taskId: boundTaskId, reason: "done" }),
+      ).toMatchObject({ taskId: boundTaskId, enabled: false });
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

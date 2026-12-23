@@ -3619,7 +3619,18 @@ const make = Effect.gen(function* () {
                   worktreeLease: childLease,
                   childCeiling: runtimeMode,
                 })
-                .pipe(Effect.ignore);
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      "orchestrator-mcp.delegate-task.register-parent-edge-failed",
+                      {
+                        parentThreadId: scope.thread.threadId,
+                        childThreadId,
+                        cause,
+                      },
+                    ),
+                  ),
+                );
             }
           }
           return yield* input.mode === "wait"

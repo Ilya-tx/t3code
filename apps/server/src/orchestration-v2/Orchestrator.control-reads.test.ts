@@ -5679,6 +5679,393 @@ it.effect(
 );
 
 it.effect(
+  "settles cross-parent coalesced wakes as delivered after prompt delivery or non-retryable failure, and retries contributing tasks on prompt drop up to the retry limit",
+  () => {
+    const offered: Array<{
+      readonly parentRunId: RunId;
+      readonly delayMs: number | undefined;
+    }> = [];
+    const customLayer = makeTestLayer(undefined, {
+      continuationRequests: Layer.succeed(
+        ProviderContinuationRequests.ProviderContinuationRequests,
+        {
+          offer: (request) =>
+            Effect.sync(() => {
+              if (request.delegatedCompletion !== undefined) {
+                offered.push({
+                  parentRunId: request.delegatedCompletion.parentRunId,
+                  delayMs: request.delayMs,
+                });
+              }
+            }),
+          take: Effect.never,
+        },
+      ),
+    });
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+
+      const setupCrossParentWake = (tag: string) =>
+        Effect.gen(function* () {
+          const parentThreadId = ThreadId.make(`thread:cross-settle-${tag}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create-cross-settle-${tag}`),
+            threadId: parentThreadId,
+            projectId: ProjectId.make(`project:cross-settle-${tag}`),
+            title: `Cross settle ${tag}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunIds: Array<RunId> = [];
+          const taskIds: Array<NodeId> = [];
+          const childThreadIds: Array<ThreadId> = [];
+          for (const index of [0, 1]) {
+            const msgId = MessageId.make(`message:cross-settle-${tag}:p${index}`);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`start-cross-settle-${tag}-p${index}`),
+              threadId: parentThreadId,
+              messageId: msgId,
+              text: `Delegate ${index}`,
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const parentRun = (yield* projections.getThreadRecords(parentThreadId, [
+              "runs",
+            ])).runs.find((run) => run.userMessageId === msgId)!;
+            parentRunIds.push(parentRun.id);
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make(`delegate-cross-settle-${tag}-${index}`),
+              parentThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              title: `Worker ${index}`,
+              task: `Work ${index}`,
+              completionWake: "always",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            const task = (yield* projections.getThreadRecords(parentThreadId, [
+              "subagents",
+            ])).subagents.find((candidate) => candidate.runId === parentRun.id)!;
+            taskIds.push(task.id);
+            childThreadIds.push(task.childThreadId!);
+            const updatedParent = (yield* projections.getThreadRecords(parentThreadId, [
+              "runs",
+            ])).runs.find((run) => run.id === parentRun.id)!;
+            yield* projections.apply({
+              id: EventId.make(`event:cross-settle-${tag}:p-done-${index}`),
+              type: "run.updated",
+              threadId: parentThreadId,
+              runId: updatedParent.id,
+              occurredAt: now,
+              payload: { ...updatedParent, status: "completed", completedAt: now },
+            });
+          }
+
+          const activeMsgId = MessageId.make(`message:cross-settle-${tag}:active`);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start-cross-settle-${tag}-active`),
+            threadId: parentThreadId,
+            messageId: activeMsgId,
+            text: "Busy",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const activeRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => run.userMessageId === activeMsgId)!;
+
+          for (const [index, childThreadId] of childThreadIds.entries()) {
+            const childRun = (yield* projections.getThreadRecords(childThreadId, ["runs"]))
+              .runs[0]!;
+            yield* eventSink.write({
+              commandId: CommandId.make(`command:runtime-reconcile:cs-${tag}-${index}`),
+              events: [
+                {
+                  id: EventId.make(`event:cross-settle-${tag}:child-done-${index}`),
+                  type: "run.updated",
+                  threadId: childThreadId,
+                  runId: childRun.id,
+                  occurredAt: now,
+                  payload: { ...childRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+          }
+          yield* orchestrator.recoverDelegatedTasks;
+
+          const withDeliveries = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+          for (const [index, parentRunId] of parentRunIds.entries()) {
+            const parentRun = withDeliveries.runs.find((run) => run.id === parentRunId)!;
+            const delivery = parentRun.delegatedCompletion!.delivery!;
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`deliver-cross-settle-${tag}-${index}`),
+              threadId: parentThreadId,
+              messageId: delivery.messageId,
+              text: "",
+              attachments: [],
+              delegatedCompletion: {
+                parentRunId: parentRun.id,
+                generation: delivery.generation,
+                taskIds: delivery.taskIds,
+              },
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+          }
+
+          yield* projections.apply({
+            id: EventId.make(`event:cross-settle-${tag}:active-done`),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeRun, status: "completed", completedAt: now },
+          });
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`resume-cross-settle-${tag}`),
+            threadId: parentThreadId,
+          });
+          const setupIds = new Set<RunId>([...parentRunIds, activeRun.id]);
+          const coalescedRun = (yield* projections.getThreadRecords(parentThreadId, [
+            "runs",
+          ])).runs.find((run) => !setupIds.has(run.id) && run.status === "starting")!;
+          return { parentThreadId, parentRunIds, taskIds, coalescedRun };
+        });
+
+      // 1) Mid-turn / validation_error failure must settle all merged tasks as delivered and not re-offer.
+      const delivered = yield* setupCrossParentWake("delivered");
+      offered.length = 0;
+      yield* projections.apply({
+        id: EventId.make("event:cross-settle-delivered:turn"),
+        type: "provider-turn.updated",
+        threadId: delivered.parentThreadId,
+        runId: delivered.coalescedRun.id,
+        occurredAt: now,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:cross-settle-delivered"),
+          providerThreadId: delivered.coalescedRun.providerThreadId!,
+          nodeId: delivered.coalescedRun.rootNodeId!,
+          runAttemptId: delivered.coalescedRun.activeAttemptId!,
+          nativeTurnRef: {
+            driver: adapter.driver,
+            nativeId: "native-cross-settle-delivered",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "failed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:cross-settle-delivered:error"),
+        type: "turn-item.updated",
+        threadId: delivered.parentThreadId,
+        runId: delivered.coalescedRun.id,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("turn-item:cross-settle-delivered:error"),
+          threadId: delivered.parentThreadId,
+          runId: delivered.coalescedRun.id,
+          nodeId: delivered.coalescedRun.rootNodeId!,
+          providerThreadId: delivered.coalescedRun.providerThreadId!,
+          providerTurnId: ProviderTurnId.make("provider-turn:cross-settle-delivered"),
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 999,
+          status: "failed",
+          title: "Error",
+          type: "error",
+          failure: {
+            class: "validation_error",
+            message: "Invalid input",
+            code: null,
+            retryable: false,
+          },
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:cross-settle-delivered:failed"),
+        type: "run.updated",
+        threadId: delivered.parentThreadId,
+        runId: delivered.coalescedRun.id,
+        occurredAt: now,
+        payload: {
+          ...delivered.coalescedRun,
+          status: "failed",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* orchestrator.recoverDelegatedTask(delivered.parentThreadId, {
+        completedRunId: delivered.coalescedRun.id,
+      });
+      const deliveredSubagents = (yield* projections.getThreadRecords(delivered.parentThreadId, [
+        "subagents",
+      ])).subagents;
+      assert.deepStrictEqual(
+        deliveredSubagents.map((task) => task.completionDelivery?.state),
+        ["delivered", "delivered"],
+      );
+      assert.strictEqual(offered.length, 0);
+
+      // 2) Interrupted prompt-dropped cross-parent wake retries both parents with the plan delay,
+      // and stops retrying once each task exhausts its retry budget.
+      const dropped = yield* setupCrossParentWake("dropped");
+      offered.length = 0;
+      yield* projections.apply({
+        id: EventId.make("event:cross-settle-dropped:turn-1"),
+        type: "provider-turn.updated",
+        threadId: dropped.parentThreadId,
+        runId: dropped.coalescedRun.id,
+        occurredAt: now,
+        payload: {
+          id: ProviderTurnId.make("provider-turn:cross-settle-dropped-1"),
+          providerThreadId: dropped.coalescedRun.providerThreadId!,
+          nodeId: dropped.coalescedRun.rootNodeId!,
+          runAttemptId: dropped.coalescedRun.activeAttemptId!,
+          nativeTurnRef: {
+            driver: adapter.driver,
+            nativeId: "native-cross-settle-dropped-1",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "interrupted",
+          promptDropped: true,
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("event:cross-settle-dropped:run-1"),
+        type: "run.updated",
+        threadId: dropped.parentThreadId,
+        runId: dropped.coalescedRun.id,
+        occurredAt: now,
+        payload: {
+          ...dropped.coalescedRun,
+          status: "interrupted",
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* orchestrator.recoverDelegatedTask(dropped.parentThreadId, {
+        completedRunId: dropped.coalescedRun.id,
+      });
+      assert.deepStrictEqual(offered, [
+        { parentRunId: dropped.parentRunIds[0]!, delayMs: 5_000 },
+        { parentRunId: dropped.parentRunIds[1]!, delayMs: 5_000 },
+      ]);
+
+      // Two more prompt-dropped failures on parent2 alone must exhaust parent2's retry limit
+      // (counting the first cross-parent attempt as attempt 1 -> 30_000ms then stop).
+      for (const [attemptIndex, expectedDelayMs] of [30_000, undefined].entries()) {
+        offered.length = 0;
+        const parent2Run = (yield* projections.getThreadRecords(dropped.parentThreadId, [
+          "runs",
+        ])).runs.find((run) => run.id === dropped.parentRunIds[1]!)!;
+        const retryDelivery = parent2Run.delegatedCompletion!.delivery!;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`retry-p2-${attemptIndex}`),
+          threadId: dropped.parentThreadId,
+          messageId: retryDelivery.messageId,
+          text: "",
+          attachments: [],
+          delegatedCompletion: {
+            parentRunId: parent2Run.id,
+            generation: retryDelivery.generation,
+            taskIds: retryDelivery.taskIds,
+          },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        const retryRun = (yield* projections.getThreadRecords(dropped.parentThreadId, [
+          "runs",
+        ])).runs.find((run) => run.userMessageId === retryDelivery.messageId)!;
+        yield* projections.apply({
+          id: EventId.make(`event:cross-settle-dropped:p2-turn-${attemptIndex}`),
+          type: "provider-turn.updated",
+          threadId: dropped.parentThreadId,
+          runId: retryRun.id,
+          occurredAt: now,
+          payload: {
+            id: ProviderTurnId.make(`provider-turn:cross-settle-dropped-p2-${attemptIndex}`),
+            providerThreadId: retryRun.providerThreadId!,
+            nodeId: retryRun.rootNodeId!,
+            runAttemptId: retryRun.activeAttemptId!,
+            nativeTurnRef: {
+              driver: adapter.driver,
+              nativeId: `native-cross-settle-dropped-p2-${attemptIndex}`,
+              strength: "strong",
+            },
+            ordinal: 2 + attemptIndex,
+            status: "interrupted",
+            promptDropped: true,
+            startedAt: now,
+            completedAt: now,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make(`event:cross-settle-dropped:p2-run-${attemptIndex}`),
+          type: "run.updated",
+          threadId: dropped.parentThreadId,
+          runId: retryRun.id,
+          occurredAt: now,
+          payload: {
+            ...retryRun,
+            status: "interrupted",
+            startedAt: now,
+            completedAt: now,
+          },
+        });
+        yield* orchestrator.recoverDelegatedTask(dropped.parentThreadId, {
+          completedRunId: retryRun.id,
+        });
+        if (expectedDelayMs !== undefined) {
+          assert.deepStrictEqual(offered, [
+            { parentRunId: dropped.parentRunIds[1]!, delayMs: expectedDelayMs },
+          ]);
+        } else {
+          assert.strictEqual(offered.length, 0);
+          const task2 = (yield* projections.getThreadRecords(dropped.parentThreadId, [
+            "subagents",
+          ])).subagents.find((task) => task.id === dropped.taskIds[1]!)!;
+          assert.strictEqual(task2.completionDelivery?.state, "delivered");
+        }
+      }
+    }).pipe(Effect.provide(customLayer));
+  },
+);
+
+it.effect(
   "drops stale queued command wakes older than a newer human turn while keeping newer command wakes",
   () =>
     Effect.gen(function* () {
@@ -7294,6 +7681,96 @@ it.effect(
       assert.equal(runByMsg(afterCompactDrain2.runs, newCompactWakeMsgId).status, "starting");
     }).pipe(Effect.provide(customLayer), Effect.scoped);
   },
+);
+
+it.effect(
+  "starts a deferred queued command wake when an incoming human start_immediately send fails",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:resume-deferred-cmd-wake");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-resume-deferred-cmd-wake"),
+        threadId,
+        projectId: ProjectId.make("project:resume-deferred-cmd-wake"),
+        title: "Resume deferred command wake",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-active-resume-deferred"),
+        threadId,
+        messageId: MessageId.make("msg:active-resume-deferred"),
+        text: "initial work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+
+      const wakeMsgId = MessageId.make("msg:cmd-wake-resume-deferred");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue-cmd-wake-resume-deferred"),
+        threadId,
+        messageId: wakeMsgId,
+        text: "Watchdog command finished",
+        notification: {
+          source: { kind: "command" },
+          outcome: "completed",
+          summary: "build finished",
+          detail: "Watchdog command finished",
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      });
+
+      yield* projections.apply({
+        id: EventId.make("event:resume-deferred:active-done"),
+        type: "run.updated",
+        threadId,
+        runId: activeRun.id,
+        occurredAt: now,
+        payload: { ...activeRun, status: "completed", completedAt: now },
+      });
+
+      const sendExit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("bad-human-send-resume-deferred"),
+          threadId,
+          messageId: MessageId.make("msg:bad-human-send-resume-deferred"),
+          text: "human message with unavailable provider",
+          attachments: [],
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("nonexistent-provider"),
+            model: "missing",
+          },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      assert.strictEqual(sendExit._tag, "Failure");
+
+      const afterRuns = (yield* projections.getThreadRecords(threadId, ["runs"])).runs;
+      const cmdWakeRun = afterRuns.find((run) => run.userMessageId === wakeMsgId)!;
+      assert.strictEqual(cmdWakeRun.status, "starting");
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(["cancels", "settles"] as const)(

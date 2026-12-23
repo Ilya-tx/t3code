@@ -5,6 +5,7 @@
 #   DRY_RUN=<folder> …                     only download and verify
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+self=scripts/fork/mirror-audio.sh
 
 FROM=pingdotgg/audio.cpp
 TO="${GH_REPO:-${GITHUB_REPOSITORY:-}}"
@@ -14,6 +15,8 @@ engine="$(sed -n 's/^export const AUDIO_CPP_VERSION = "\(.*\)";$/\1/p' packages/
 voices="$(sed -n 's/^const VOICE_CLIP_RELEASE = "\(.*\)";$/\1/p' apps/server/src/speech/LocalSpeechSynthesis.ts)"
 [[ -n "$engine" && -n "$voices" ]] || { echo "The versions moved; update this script." >&2; exit 1; }
 
+# espeak-ng-1.52.0.tar.gz        bb4338102ff3b49a81423da8a1a158b420124b055b60fa76cfb4b18677130a23
+# …-voices-NOTICE.txt            6cede55930cb67912d3f056b51f0c68ed4c700683f728bd4d3025274bd4bf475
 mirror() { # <version> <file>...
   local version="$1" tag="audio-$1" work file
   shift
@@ -26,13 +29,12 @@ mirror() { # <version> <file>...
   fi
   work="${DRY_RUN:-$(mktemp -d)}/$version"
   mkdir -p "$work"
-  for file in "$@" SHA256SUMS; do
+  for file in "$@"; do
     curl -fsSL --retry 3 -o "$work/$file" "https://github.com/$FROM/releases/download/$version/$file"
   done
-  # Every file must be the one the app will ask for, or at least one the official list names.
+  # The app knows the files it asks for; the two only people read are listed above.
   for file in "$@"; do
-    [[ "$file" == *NOTICE.txt ]] && continue
-    grep -qF "$(sha256sum "$work/$file" | cut -d' ' -f1)" "$work/SHA256SUMS" \
+    grep -qF "$(sha256sum "$work/$file" | cut -d' ' -f1)" "$self" \
       packages/audio-cpp/src/runtime.ts apps/server/src/speech/LocalSpeechSynthesis.ts ||
       { echo "$file is not the file the app expects." >&2; exit 1; }
     echo "$file OK"

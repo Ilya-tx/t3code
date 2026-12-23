@@ -26,10 +26,13 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -67,6 +70,8 @@ import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionM
 import { descriptorOf } from "../../peer/PeerLinks.testkit.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { layerProviderInstances, makeProviderInstanceFixture } from "./accountFixtures.testkit.ts";
+import * as FencedSessions from "./fencedSessions.ts";
 import * as FailoverService from "./service.ts";
 
 const CLAUDE_DRIVER = ProviderDriverKind.make("claudeAgent");
@@ -2160,6 +2165,322 @@ describe("account fences", () => {
             "completed",
           );
         }).pipe(Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect("records the epoch verified after opening so get() enforces it on later turns", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:fenced-open-epoch");
+      const accountA = ProviderInstanceId.make(ACCT_CLAUDE_A);
+      const sessA = ProviderSessionId.make("sess:fenced-open-epoch");
+      const openEntered = yield* Deferred.make<void>();
+      const releaseOpen = yield* Deferred.make<void>();
+      const runtime = {
+        providerSessionId: sessA,
+        driver: CLAUDE_DRIVER,
+        instanceId: accountA,
+        providerSession: {} as never,
+        ensureThread: () => Effect.succeed({} as never),
+        resumeThread: () => Effect.succeed({} as never),
+        startTurn: () => Effect.succeed({} as never),
+      } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+      const inner = {
+        open: () =>
+          Deferred.succeed(openEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseOpen)),
+            Effect.as(runtime),
+          ),
+        get: () => Effect.succeedSome(runtime),
+        isLive: () => Effect.succeed(true),
+        detach: () => Effect.void,
+      } as unknown as ProviderSessionManager.ProviderSessionManagerV2Shape;
+
+      const testLayer = FailoverService.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            SqlitePersistence.layerMemory,
+            layerProviderInstances([
+              makeProviderInstanceFixture({ instanceId: accountA, driver: CLAUDE_DRIVER }),
+            ]),
+            Layer.succeed(AgentScope, {
+              kill: () => Effect.void,
+            } as unknown as (typeof AgentScope)["Service"]),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+          thread_id: threadId,
+          project_id: "project:fenced-open-epoch",
+          title: "Fenced open epoch",
+          default_provider: CLAUDE_DRIVER,
+          provider_instance_id: accountA,
+          runtime_mode: "full-access",
+          interaction_mode: "default",
+          created_at: DateTime.formatIso(BASE_TIME),
+          updated_at: DateTime.formatIso(BASE_TIME),
+          payload_json: "{}",
+        })}`;
+        const failover = yield* FailoverService.AccountFailoverService;
+        const wrapped = yield* FencedSessions.wrap(inner);
+        const opening = yield* Effect.forkScoped(
+          wrapped.open({
+            threadId,
+            providerSessionId: sessA,
+            modelSelection: { instanceId: accountA, model: "claude-test" },
+          } as never),
+        );
+        yield* Deferred.await(openEntered);
+        yield* failover.setPin({
+          threadId,
+          providerDriver: CLAUDE_DRIVER,
+          pinned: true,
+          expectedHandleId: ACCT_CLAUDE_A,
+        });
+        yield* Deferred.succeed(releaseOpen, undefined);
+        yield* Fiber.join(opening);
+
+        yield* sql`UPDATE phase2_account_epochs SET account_epoch = 3 WHERE thread_id = ${threadId}`;
+        const fetched = Option.getOrThrow(yield* wrapped.get(sessA));
+        const exit = yield* Effect.exit(
+          fetched.startTurn({
+            threadId,
+            runId: RunId.make("run:stale-after-open"),
+            providerThread: { id: ProviderThreadId.make("pt:stale-after-open") } as never,
+          } as never),
+        );
+        assert.isTrue(Exit.isFailure(exit));
+      }).pipe(Effect.scoped, Effect.provide(testLayer));
+    }),
+  );
+
+  it.effect(
+    "retries all undrained sessions of a thread when opening a session on its new account",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:fenced-undrained-retry");
+        const accountA = ProviderInstanceId.make(ACCT_CLAUDE_A);
+        const accountB = ProviderInstanceId.make(ACCT_CLAUDE_B);
+        const sessA = ProviderSessionId.make("sess:undrained-a");
+        const sessB = ProviderSessionId.make("sess:undrained-b");
+        const detachCalls: Array<ProviderSessionId> = [];
+        let failFirstDetach = true;
+        const runtimeFor = (id: ProviderSessionId, instanceId: ProviderInstanceId) =>
+          ({
+            providerSessionId: id,
+            driver: CLAUDE_DRIVER,
+            instanceId,
+            providerSession: {} as never,
+            ensureThread: () => Effect.die("unused"),
+            resumeThread: () => Effect.die("unused"),
+            startTurn: () => Effect.die("unused"),
+          }) as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+        const inner = {
+          open: (input: {
+            readonly providerSessionId: ProviderSessionId;
+            readonly modelSelection: { readonly instanceId: ProviderInstanceId };
+          }) =>
+            Effect.succeed(runtimeFor(input.providerSessionId, input.modelSelection.instanceId)),
+          get: () => Effect.succeedNone,
+          isLive: () => Effect.succeed(true),
+          detach: (input: { readonly providerSessionId: ProviderSessionId }) =>
+            Effect.suspend(() => {
+              detachCalls.push(input.providerSessionId);
+              if (failFirstDetach && input.providerSessionId === sessA) {
+                failFirstDetach = false;
+                return Effect.fail("transient detach failure" as never);
+              }
+              return Effect.void;
+            }),
+        } as unknown as ProviderSessionManager.ProviderSessionManagerV2Shape;
+
+        const testLayer = FailoverService.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              layerProviderInstances([
+                makeProviderInstanceFixture({ instanceId: accountA, driver: CLAUDE_DRIVER }),
+                makeProviderInstanceFixture({ instanceId: accountB, driver: CLAUDE_DRIVER }),
+              ]),
+              Layer.succeed(AgentScope, {
+                kill: () => Effect.void,
+              } as unknown as (typeof AgentScope)["Service"]),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+            thread_id: threadId,
+            project_id: "project:fenced-undrained-retry",
+            title: "Undrained retry",
+            default_provider: CLAUDE_DRIVER,
+            provider_instance_id: accountA,
+            runtime_mode: "full-access",
+            interaction_mode: "default",
+            created_at: DateTime.formatIso(BASE_TIME),
+            updated_at: DateTime.formatIso(BASE_TIME),
+            payload_json: "{}",
+          })}`;
+          const failover = yield* FailoverService.AccountFailoverService;
+          const wrapped = yield* FencedSessions.wrap(inner);
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessA,
+            modelSelection: { instanceId: accountA, model: "claude-test" },
+          } as never);
+          void (yield* failover.beginSwitch({
+            threadId,
+            target: accountB,
+            limitedRunId: RunId.make("run:undrained-1"),
+          }));
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessB,
+            modelSelection: { instanceId: accountB, model: "claude-test" },
+          } as never);
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessB,
+            modelSelection: { instanceId: accountB, model: "claude-test" },
+          } as never);
+          assert.deepStrictEqual(detachCalls, [sessA, sessA]);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect(
+    "keeps a newly undrained session from a concurrent drain when open finishes closing an older one",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:fenced-undrained-race");
+        const accountA = ProviderInstanceId.make(ACCT_CLAUDE_A);
+        const accountB = ProviderInstanceId.make(ACCT_CLAUDE_B);
+        const sessA = ProviderSessionId.make("sess:undrained-race-a");
+        const sessB = ProviderSessionId.make("sess:undrained-race-b");
+        const sessC = ProviderSessionId.make("sess:undrained-race-c");
+        const sessD = ProviderSessionId.make("sess:undrained-race-d");
+        const detachAEntered = yield* Deferred.make<void>();
+        const releaseDetachA = yield* Deferred.make<void>();
+        const detachCalls: Array<ProviderSessionId> = [];
+        let aDetaches = 0;
+        let failCOnce = true;
+        const runtimeFor = (id: ProviderSessionId, instanceId: ProviderInstanceId) =>
+          ({
+            providerSessionId: id,
+            driver: CLAUDE_DRIVER,
+            instanceId,
+            providerSession: {} as never,
+            ensureThread: () => Effect.die("unused"),
+            resumeThread: () => Effect.die("unused"),
+            startTurn: () => Effect.die("unused"),
+          }) as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+        const inner = {
+          open: (input: {
+            readonly providerSessionId: ProviderSessionId;
+            readonly modelSelection: { readonly instanceId: ProviderInstanceId };
+          }) =>
+            Effect.succeed(runtimeFor(input.providerSessionId, input.modelSelection.instanceId)),
+          get: () => Effect.succeedNone,
+          isLive: () => Effect.succeed(true),
+          detach: (input: { readonly providerSessionId: ProviderSessionId }) =>
+            Effect.gen(function* () {
+              detachCalls.push(input.providerSessionId);
+              if (input.providerSessionId === sessA) {
+                aDetaches += 1;
+                if (aDetaches <= 2) {
+                  return yield* Effect.fail("transient detach failure" as never);
+                }
+                yield* Deferred.succeed(detachAEntered, undefined);
+                yield* Deferred.await(releaseDetachA);
+                return;
+              }
+              if (input.providerSessionId === sessC && failCOnce) {
+                failCOnce = false;
+                return yield* Effect.fail("transient detach failure" as never);
+              }
+            }),
+        } as unknown as ProviderSessionManager.ProviderSessionManagerV2Shape;
+
+        const testLayer = FailoverService.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              layerProviderInstances([
+                makeProviderInstanceFixture({ instanceId: accountA, driver: CLAUDE_DRIVER }),
+                makeProviderInstanceFixture({ instanceId: accountB, driver: CLAUDE_DRIVER }),
+              ]),
+              Layer.succeed(AgentScope, {
+                kill: () => Effect.void,
+              } as unknown as (typeof AgentScope)["Service"]),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+            thread_id: threadId,
+            project_id: "project:fenced-undrained-race",
+            title: "Undrained concurrent drain race",
+            default_provider: CLAUDE_DRIVER,
+            provider_instance_id: accountA,
+            runtime_mode: "full-access",
+            interaction_mode: "default",
+            created_at: DateTime.formatIso(BASE_TIME),
+            updated_at: DateTime.formatIso(BASE_TIME),
+            payload_json: "{}",
+          })}`;
+          const failover = yield* FailoverService.AccountFailoverService;
+          const wrapped = yield* FencedSessions.wrap(inner);
+
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessA,
+            modelSelection: { instanceId: accountA, model: "claude-test" },
+          } as never);
+          void (yield* failover.beginSwitch({
+            threadId,
+            target: accountB,
+            limitedRunId: RunId.make("run:undrained-race-1"),
+          }));
+
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessC,
+            modelSelection: { instanceId: accountB, model: "claude-test" },
+          } as never);
+
+          const openB = yield* Effect.forkScoped(
+            wrapped
+              .open({
+                threadId,
+                providerSessionId: sessB,
+                modelSelection: { instanceId: accountB, model: "claude-test" },
+              } as never)
+              .pipe(Effect.ignore),
+          );
+          yield* Deferred.await(detachAEntered);
+
+          void (yield* failover.beginSwitch({
+            threadId,
+            target: accountA,
+            limitedRunId: RunId.make("run:undrained-race-2"),
+          }));
+
+          yield* Deferred.succeed(releaseDetachA, undefined);
+          yield* Fiber.join(openB);
+
+          yield* wrapped.open({
+            threadId,
+            providerSessionId: sessD,
+            modelSelection: { instanceId: accountA, model: "claude-test" },
+          } as never);
+          assert.strictEqual(detachCalls.filter((id) => id === sessC).length, 2);
+        }).pipe(Effect.scoped, Effect.provide(testLayer));
       }),
   );
 });

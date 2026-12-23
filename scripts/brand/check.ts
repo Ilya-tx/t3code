@@ -12,7 +12,7 @@ import { findLeftovers, normalizeText } from "./rename.ts";
  */
 
 const MAKER_HOST_PATTERN =
-  /(?<![a-z0-9_-])(?:[a-z0-9-]+\.)*(?:t3\.codes|t3coderelay\.com|t3tools\.com|t3\.chat|t3\.sh|ping\.gg)\b|(?:raw\.githubusercontent\.com|api\.github\.com\/repos|github\.com)\/pingdotgg\b|(?<![a-z0-9_-])pingdotgg\/(?:t3code|audio\.cpp)\b|(?<![a-z0-9_-])(?:[a-z0-9-]+\.)*axiom\.co\b|pk_live_Y2xlcms[A-Za-z0-9]*|registry\.npmjs\.org\/t3\b/gi;
+  /(?<![a-z0-9_-])(?:[a-z0-9-]+\.)*(?:t3\.codes|t3coderelay\.com|t3tools\.com|t3\.chat|t3\.sh|ping\.gg)\b|(?:raw\.githubusercontent\.com|api\.github\.com\/repos|github\.com)\/pingdotgg\b|(?<![a-z0-9_-])pingdotgg\/(?:t3code|audio\.cpp)\b|\bowner\s*(?:===?|:)\s*["'`]pingdotgg["'`]|(?<![a-z0-9_-])(?:[a-z0-9-]+\.)*axiom\.co\b|pk_live_Y2xlcms[A-Za-z0-9]*|registry\.npmjs\.org\/t3\b/gi;
 
 interface MakerHostAllowance {
   /** Matches the snippet surrounding the match. */

@@ -194,7 +194,7 @@ export const computeEffectiveAuthority = (
   };
 };
 
-const isEdgeStateActive = (state: ParentEdgeState): boolean =>
+export const isEdgeStateActive = (state: ParentEdgeState): boolean =>
   ACTIVE_APPROVAL_EDGE_STATES.has(state);
 
 export const assertCanExerciseAuthority = (input: {

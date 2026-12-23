@@ -33,11 +33,23 @@ import * as BoardStreamService from "./BoardStreamService.ts";
 
 const encodeStreamEvent = Schema.encodeEffect(Schema.fromJsonString(BoardStreamEvent));
 
+const MIN_SNAPSHOT_LIMIT = 1;
+const DEFAULT_SNAPSHOT_LIMIT = 200;
+const MAX_SNAPSHOT_LIMIT = 500;
+
 const parseOptionalNonNegativeInt = (raw: string | undefined): number | undefined => {
   if (!raw) return undefined;
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed < 0) return undefined;
   return parsed;
+};
+
+const clampSnapshotLimit = (raw: string | undefined): number => {
+  const parsed = parseOptionalNonNegativeInt(raw);
+  return Math.min(
+    MAX_SNAPSHOT_LIMIT,
+    Math.max(MIN_SNAPSHOT_LIMIT, parsed ?? DEFAULT_SNAPSHOT_LIMIT),
+  );
 };
 
 const mergePeerEntries = (
@@ -76,7 +88,7 @@ export const boardHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("environment.board.snapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          const limit = parseOptionalNonNegativeInt(args.query.limit) ?? 200;
+          const limit = clampSnapshotLimit(args.query.limit);
           const sinceCursor = parseOptionalNonNegativeInt(args.query.sinceCursor);
           const localSnap = yield* board
             .snapshot({

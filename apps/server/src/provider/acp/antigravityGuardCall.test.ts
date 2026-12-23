@@ -37,6 +37,30 @@ describe("antigravityGuardCall", () => {
       { kind: "command", command: "node analyze.mjs" },
     ],
     [
+      "a bare command title with a command line",
+      {
+        kind: "execute",
+        title: "Running run_command",
+        rawInput: { CommandLine: "rm -rf x" },
+      },
+      { kind: "command", command: "rm -rf x" },
+    ],
+    [
+      "an MCP tool whose input holds command and path",
+      {
+        kind: "execute",
+        title: "Run mcp_ops_run_job?",
+        rawInput: { command: "deploy", path: "/repo/.env", toolSummary: "Run" },
+      },
+      {
+        kind: "command",
+        command: "deploy",
+        mcpServer: "ops",
+        mcpTool: "run_job",
+        paths: ["/repo/.env"],
+      },
+    ],
+    [
       "a command titled like an MCP tool",
       {
         kind: "execute",
@@ -158,5 +182,14 @@ describe("antigravityGuardCall", () => {
     ],
   ])("reads %s", (_name, toolCall, expected) => {
     expect(callOf(toolCall)).toMatchObject(expected);
+  });
+
+  it("does not take the folder a command runs in for a file it names", () => {
+    const call = callOf({
+      kind: "execute",
+      title: "Running run_command",
+      rawInput: { CommandLine: "ls", Cwd: "/repo/.env-fixtures" },
+    });
+    expect(call.paths).toBeUndefined();
   });
 });

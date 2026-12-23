@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { guardCommandPrograms } from "./guard.ts";
+import { guardCommandPrograms, guardCommandSegments, guardCommandWrites } from "./guard.ts";
+
+describe("guardCommandSegments", () => {
+  it.each<[string, ReadonlyArray<string>]>([
+    ["(sudo rm -rf /)", ["sudo rm -rf /"]],
+    ["echo $(sudo rm -rf /)", ["echo", "sudo rm -rf /"]],
+    ["echo `sudo rm -rf /`", ["echo", "sudo rm -rf /"]],
+    ["wipe /tmp/scratch $(wipe /home)", ["wipe /tmp/scratch", "wipe /home"]],
+    ['git commit -m "fix(search): x"', ['git commit -m "fix(search): x']],
+  ])("splits %j into segments", (command, segments) => {
+    expect(guardCommandSegments(command)).toEqual(segments);
+  });
+});
 
 describe("guardCommandPrograms", () => {
   it.each<[string, ReadonlyArray<string>]>([
@@ -16,5 +28,36 @@ describe("guardCommandPrograms", () => {
     ["", []],
   ])("%j", (command, programs) => {
     expect(guardCommandPrograms(command)).toEqual(programs);
+  });
+});
+
+describe("guardCommandWrites", () => {
+  it.each<[string, string]>([
+    ['echo x > ""/etc/passwd', "/etc/passwd"],
+    ['echo x > "/tmp/my dir/.env"', "/tmp/my dir/.env"],
+    ["echo x > /etc/'pas'\"sw\"d", "/etc/passwd"],
+    ["echo x > /tmp/my\\ dir/file.txt", "/tmp/my dir/file.txt"],
+    ["echo x >& /etc/passwd", "/etc/passwd"],
+    ["echo x &>/etc/passwd", "/etc/passwd"],
+    ["echo x &>> /etc/hosts", "/etc/hosts"],
+    ["echo x >| /etc/hosts", "/etc/hosts"],
+    ['ssh host "echo x > /etc/passwd" && echo "done"', "/etc/passwd"],
+    ['sh -c "echo x > /etc/passwd";echo"ok"', "/etc/passwd"],
+    ['bash -c "echo x > \\"/etc/passwd\\""', "/etc/passwd"],
+    ['echo "a -> b" && echo x > /etc/passwd && echo "ok"', "/etc/passwd"],
+    ['echo "$(echo "a" && echo x > "/etc/passwd")"', "/etc/passwd"],
+    ["echo $'it\\'s' && echo x > '/etc/passwd'", "/etc/passwd"],
+    ["cat <<EOF\ndon't\nEOF\necho x > '/etc/passwd'", "/etc/passwd"],
+    ["# don't\necho x > '/etc/passwd'", "/etc/passwd"],
+    ['awk \'BEGIN{print "x" > "/etc/passwd"}\'', "/etc/passwd"],
+    ['echo "unclosed && echo x > "/etc/passwd"', "/etc/passwd"],
+  ])("finds the file %j writes", (command, path) => {
+    expect(guardCommandWrites(command)).toContain(path);
+  });
+
+  it("finds none in a command that writes no file", () => {
+    for (const command of ["echo x >&2; echo y 2>&1; echo z >&-", "echo x > /dev/null", "ls"]) {
+      expect(guardCommandWrites(command)).toEqual([]);
+    }
   });
 });

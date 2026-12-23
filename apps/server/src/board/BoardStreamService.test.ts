@@ -5,7 +5,10 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
@@ -673,5 +676,79 @@ describe("BoardStreamService", () => {
       });
       expect((yield* board.snapshot()).entries.map((e) => e.msg)).toEqual(["real entry"]);
     }),
+  );
+
+  it.live(
+    "snapshot never returns a half-read rotated file and does not hold the source lock during telemetry",
+    () =>
+      Effect.gen(function* () {
+        const root = mkTempDir();
+        const boardPath = NodePath.join(root, "board.jsonl");
+        const makeLines = (prefix: string, count: number) =>
+          Array.from(
+            { length: count },
+            (_, i) => JSON.stringify({ id: `${prefix}-${i}`, msg: `${prefix} ${i}` }) + "\n",
+          ).join("");
+        NodeFS.writeFileSync(boardPath, makeLines("init", 300), "utf8");
+
+        const service = yield* BoardStreamService.makeBoardStreamService({
+          primaryBoardPath: boardPath,
+          allowedRoots: [root],
+          pollIntervalMs: 60_000,
+          enableGpuProbe: false,
+        });
+
+        const liveClock = yield* Clock.Clock;
+        const makeGatedClock = Effect.gen(function* () {
+          const entered = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          let gated = false;
+          const clock: Clock.Clock = Object.assign(
+            Object.create(Object.getPrototypeOf(liveClock)),
+            liveClock,
+            {
+              currentTimeMillis: Effect.gen(function* () {
+                if (!gated) {
+                  gated = true;
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(release);
+                }
+                return yield* liveClock.currentTimeMillis;
+              }),
+            },
+          );
+          return { entered, release, clock };
+        });
+
+        // 1) A snapshot resuming from telemetry while a rotation ingest yields mid-file must not see a torn slice.
+        const gate1 = yield* makeGatedClock;
+        const snap1Fiber = yield* Effect.forkChild(
+          service.snapshot({ limit: 500 }).pipe(Effect.provideService(Clock.Clock, gate1.clock)),
+        );
+        yield* Deferred.await(gate1.entered);
+
+        const tmp1 = NodePath.join(root, "rot-1.jsonl");
+        NodeFS.writeFileSync(tmp1, makeLines("rot1", 300), "utf8");
+        NodeFS.renameSync(tmp1, boardPath);
+
+        const snap2Fiber = yield* Effect.forkChild(service.snapshot({ limit: 500 }));
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(gate1.release, undefined);
+
+        const [s1, s2] = yield* Effect.all([Fiber.join(snap1Fiber), Fiber.join(snap2Fiber)]);
+        expect([s1.entries.length, s2.entries.length]).toEqual([300, 300]);
+
+        // 2) While a snapshot is blocked inside telemetry sampling, another caller can still post (lock not held).
+        const gate2 = yield* makeGatedClock;
+        const slowSnapFiber = yield* Effect.forkChild(
+          service.snapshot({ limit: 500 }).pipe(Effect.provideService(Clock.Clock, gate2.clock)),
+        );
+        yield* Deferred.await(gate2.entered);
+        const posted = yield* service.post({ mission: "m", from: "worker", msg: "during-probe" });
+        expect(posted.ok).toBe(true);
+        yield* Deferred.succeed(gate2.release, undefined);
+        const slowSnap = yield* Fiber.join(slowSnapFiber);
+        expect(slowSnap.entries.some((entry) => entry.id === posted.entry.id)).toBe(true);
+      }).pipe(Effect.scoped),
   );
 });

@@ -150,6 +150,7 @@ const make = Effect.gen(function* () {
     const nowMs = DateTime.toEpochMillis(now);
     const nowIso = DateTime.formatIso(now);
 
+    let enqueuedExpiresAtIso = nowIso;
     const outcome = yield* writeLock.withPermits(1)(
       sql
         .withTransaction(
@@ -230,6 +231,7 @@ const make = Effect.gen(function* () {
               }
             }
 
+            enqueuedExpiresAtIso = expiresAtIso;
             const inserted = yield* sql<{ readonly event_id: string }>`
               INSERT OR IGNORE INTO phase2_event_dedupe (
                 task_id, event_id, coalesce_key, state, expires_at
@@ -281,12 +283,29 @@ const make = Effect.gen(function* () {
                 // Roll back the ENQUEUED claim and trigger context so failed dispatches neither drop nor leak stale context.
                 yield* rollbackTriggerContext(input.taskId, input.eventId, previousContext);
                 yield* writeLock.withPermits(1)(
-                  sql`
-                    DELETE FROM phase2_event_dedupe
-                    WHERE task_id = ${input.taskId}
-                      AND event_id = ${input.eventId}
-                      AND state = 'ENQUEUED'
-                  `.pipe(Effect.catchTags({ SqlError: Effect.die })),
+                  sql
+                    .withTransaction(
+                      Effect.gen(function* () {
+                        const freed = yield* sql`
+                          DELETE FROM phase2_event_dedupe
+                          WHERE task_id = ${input.taskId}
+                            AND event_id = ${input.eventId}
+                            AND state = 'ENQUEUED'
+                          RETURNING event_id
+                        `;
+                        // A newer event that took over also owns the ones coalesced since.
+                        if (freed.length > 0 && input.coalesceKey !== undefined) {
+                          yield* sql`
+                            DELETE FROM phase2_event_dedupe
+                            WHERE task_id = ${input.taskId}
+                              AND coalesce_key = ${input.coalesceKey}
+                              AND state = 'COALESCED'
+                              AND expires_at >= ${enqueuedExpiresAtIso}
+                          `;
+                        }
+                      }),
+                    )
+                    .pipe(Effect.catchTags({ SqlError: Effect.die })),
                 );
                 yield* Effect.logWarning("Phase2Automation supervised task dispatch failed", {
                   taskId: input.taskId,

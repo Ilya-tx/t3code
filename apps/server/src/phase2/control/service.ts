@@ -42,6 +42,7 @@ import {
   hasPathTraversalSegment,
   intersectAuthorityWithParent,
   intersectScopeLists,
+  isEdgeStateActive,
   isScopeWithin,
   normalizeScopePath,
 } from "./authority.ts";
@@ -229,6 +230,7 @@ const decodeReceiptRow = (row: OperationReceiptRow): Option.Option<OperationRece
 
 const TERMINAL_RECONCILE_STATES = new Set<string>(["COMPLETED", "CANCELLED"]);
 const MAX_REVIEW_EDGES = 20;
+const MAX_AUTHORITY_CHAIN_DEPTH = 32;
 
 const isLiveThreadProjectionConsistent = (input: {
   readonly threadId: ThreadId;
@@ -344,9 +346,21 @@ const make = Effect.gen(function* () {
   const resolveEffectiveEdgeAuthority = Effect.fnUntraced(function* (
     row: ParentEdgeRow,
     visited: ReadonlySet<string> = new Set(),
+    requireActiveState = false,
+    requireActiveAncestors = true,
   ): Effect.fn.Return<Option.Option<EffectiveAuthority>, SqlError.SqlError> {
-    if (visited.has(row.child_thread_id)) {
+    if (
+      visited.has(row.child_thread_id) ||
+      visited.has(row.parent_thread_id) ||
+      visited.size >= MAX_AUTHORITY_CHAIN_DEPTH
+    ) {
       return Option.none();
+    }
+    if (requireActiveState) {
+      const state = decodeEdgeState(row.state);
+      if (Option.isNone(state) || !isEdgeStateActive(state.value)) {
+        return Option.none();
+      }
     }
     const stored = decodeAuthorityJson(row.authority_json);
     if (Option.isNone(stored)) {
@@ -370,20 +384,22 @@ const make = Effect.gen(function* () {
           },
           row.lease_generation,
         );
-        const nextVisited = new Set(visited);
-        nextVisited.add(row.child_thread_id);
-        const grandparentRow = yield* findParentEdgeForChild(ThreadId.make(row.parent_thread_id));
-        if (grandparentRow !== undefined) {
-          const grandparentAuthority = yield* resolveEffectiveEdgeAuthority(
-            grandparentRow,
-            nextVisited,
-          );
-          if (Option.isNone(grandparentAuthority)) {
-            return Option.none();
-          }
-          effective = intersectAuthorityWithParent(effective, grandparentAuthority.value);
-        }
       }
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(row.child_thread_id);
+    const grandparentRow = yield* findParentEdgeForChild(ThreadId.make(row.parent_thread_id));
+    if (grandparentRow !== undefined) {
+      const grandparentAuthority = yield* resolveEffectiveEdgeAuthority(
+        grandparentRow,
+        nextVisited,
+        requireActiveAncestors,
+        requireActiveAncestors,
+      );
+      if (Option.isNone(grandparentAuthority)) {
+        return Option.none();
+      }
+      effective = intersectAuthorityWithParent(effective, grandparentAuthority.value);
     }
     return Option.some(effective);
   });
@@ -532,14 +548,25 @@ const make = Effect.gen(function* () {
           return decoded.value;
         }
 
+        if (input.parentThreadId === input.childThreadId) {
+          return yield* new AuthorityDeniedError({
+            action: "registerParentEdge",
+            reason: "A thread cannot be its own parent.",
+            threadId: input.parentThreadId,
+          });
+        }
         const callerParentEdge = yield* findParentEdgeForChild(input.parentThreadId);
         let authorityToPersist = derivedAuthority;
         if (callerParentEdge !== undefined) {
-          const callerParentAuthority = yield* resolveEffectiveEdgeAuthority(callerParentEdge);
+          const callerParentAuthority = yield* resolveEffectiveEdgeAuthority(
+            callerParentEdge,
+            new Set([input.childThreadId]),
+            true,
+          );
           if (Option.isNone(callerParentAuthority)) {
             return yield* new AuthorityDeniedError({
               action: "registerParentEdge",
-              reason: "Caller parent edge authority is malformed.",
+              reason: "Caller parent edge authority is inactive, cyclic, or malformed.",
               threadId: input.parentThreadId,
             });
           }
@@ -890,7 +917,14 @@ const make = Effect.gen(function* () {
           });
         }
         const edgeState = decodeEdgeState(row.state);
-        const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(row);
+        // Saying no or passing it to the owner grants nothing, so a parked ancestor does not block it.
+        const grants = input.decision === "approve_scoped" || input.decision === "narrow";
+        const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(
+          row,
+          new Set(),
+          false,
+          grants,
+        );
         if (Option.isNone(edgeState) || Option.isNone(resolvedAuthority)) {
           return yield* new AuthorityDeniedError({
             action: input.decision,
@@ -993,19 +1027,14 @@ const make = Effect.gen(function* () {
         if (input.decision === "decline" || input.decision === "escalate_to_owner") {
           const state: ApprovalDecisionState =
             input.decision === "decline" ? "DECLINED" : "ESCALATED_TO_OWNER";
-          if (!shouldDispatchLive) {
-            yield* sql`
-              UPDATE phase2_parent_edges
-              SET updated_at = ${nowIso}
-              WHERE edge_id = ${edgeId}
-            `;
-          }
+          yield* sql`
+            UPDATE phase2_parent_edges
+            SET updated_at = ${nowIso}
+            WHERE edge_id = ${edgeId}
+          `;
           return {
-            edgeId,
-            expectedLeaseGeneration,
             state,
             effectiveAuthority,
-            normalizedNarrowScope: undefined,
             liveDispatch: shouldDispatchLive
               ? {
                   decision: "decline" as ProviderApprovalDecision,
@@ -1074,42 +1103,37 @@ const make = Effect.gen(function* () {
           decisionState = "NARROWED";
         }
 
-        if (!shouldDispatchLive) {
-          const updated =
-            normalizedNarrowScope !== undefined
-              ? yield* sql<{ readonly lease_generation: number }>`
-                  UPDATE phase2_parent_edges
-                  SET authority_json = ${encodeAuthorityJson(effectiveAuthority)},
-                      updated_at = ${nowIso}
-                  WHERE edge_id = ${edgeId}
-                    AND lease_generation = ${expectedLeaseGeneration}
-                    AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
-                  RETURNING lease_generation
-                `
-              : yield* sql<{ readonly lease_generation: number }>`
-                  UPDATE phase2_parent_edges
-                  SET updated_at = ${nowIso}
-                  WHERE edge_id = ${edgeId}
-                    AND lease_generation = ${expectedLeaseGeneration}
-                    AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
-                  RETURNING lease_generation
-                `;
-          if (updated.length === 0) {
-            return yield* failApprovalCas({
-              edgeId,
-              expectedLeaseGeneration,
-              action: input.decision,
-              parentThreadId: input.parentThreadId,
-            });
-          }
+        const updated =
+          normalizedNarrowScope !== undefined
+            ? yield* sql<{ readonly lease_generation: number }>`
+                UPDATE phase2_parent_edges
+                SET authority_json = ${encodeAuthorityJson(effectiveAuthority)},
+                    updated_at = ${nowIso}
+                WHERE edge_id = ${edgeId}
+                  AND lease_generation = ${expectedLeaseGeneration}
+                  AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+                RETURNING lease_generation
+              `
+            : yield* sql<{ readonly lease_generation: number }>`
+                UPDATE phase2_parent_edges
+                SET updated_at = ${nowIso}
+                WHERE edge_id = ${edgeId}
+                  AND lease_generation = ${expectedLeaseGeneration}
+                  AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
+                RETURNING lease_generation
+              `;
+        if (updated.length === 0) {
+          return yield* failApprovalCas({
+            edgeId,
+            expectedLeaseGeneration,
+            action: input.decision,
+            parentThreadId: input.parentThreadId,
+          });
         }
 
         return {
-          edgeId,
-          expectedLeaseGeneration,
           state: decisionState,
           effectiveAuthority,
-          normalizedNarrowScope,
           liveDispatch: shouldDispatchLive
             ? {
                 decision: "accept" as ProviderApprovalDecision,
@@ -1120,7 +1144,6 @@ const make = Effect.gen(function* () {
       }),
     );
 
-    let finalAuthority = prepared.effectiveAuthority;
     if (prepared.liveDispatch !== undefined && Option.isSome(orchestrator)) {
       const liveDispatch = prepared.liveDispatch;
       // Dispatch outside SQLite transaction so OrchestratorV2 acquires its own thread lock cleanly.
@@ -1155,122 +1178,12 @@ const make = Effect.gen(function* () {
               }),
           ),
         );
-
-      finalAuthority = yield* withControlTransaction(
-        Effect.gen(function* () {
-          if (input.decision === "decline") {
-            yield* sql`
-              UPDATE phase2_parent_edges
-              SET updated_at = ${nowIso}
-              WHERE edge_id = ${prepared.edgeId}
-            `;
-            return prepared.effectiveAuthority;
-          }
-
-          if (prepared.normalizedNarrowScope === undefined) {
-            const updatedRows = yield* sql<ParentEdgeRow>`
-              UPDATE phase2_parent_edges
-              SET updated_at = ${nowIso}
-              WHERE edge_id = ${prepared.edgeId}
-                AND lease_generation = ${prepared.expectedLeaseGeneration}
-                AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
-              RETURNING edge_id, parent_thread_id, child_thread_id, lease_generation, state, authority_json, updated_at
-            `;
-            const updatedRow = updatedRows[0];
-            if (updatedRow === undefined) {
-              return yield* failApprovalCas({
-                edgeId: prepared.edgeId,
-                expectedLeaseGeneration: prepared.expectedLeaseGeneration,
-                action: input.decision,
-                parentThreadId: input.parentThreadId,
-              });
-            }
-            const refreshedAuthority = yield* resolveEffectiveEdgeAuthority(updatedRow);
-            return Option.getOrElse(refreshedAuthority, () => prepared.effectiveAuthority);
-          }
-
-          const currentRow = yield* findEdgeById(prepared.edgeId);
-          if (currentRow === undefined) {
-            return yield* failApprovalCas({
-              edgeId: prepared.edgeId,
-              expectedLeaseGeneration: prepared.expectedLeaseGeneration,
-              action: input.decision,
-              parentThreadId: input.parentThreadId,
-            });
-          }
-          if (currentRow.lease_generation !== prepared.expectedLeaseGeneration) {
-            return yield* new StaleLeaseError({
-              edgeId: prepared.edgeId,
-              expectedGeneration: prepared.expectedLeaseGeneration,
-              actualGeneration: LeaseGeneration.make(currentRow.lease_generation),
-            });
-          }
-          const currentState = decodeEdgeState(currentRow.state);
-          const currentAuthority = yield* resolveEffectiveEdgeAuthority(currentRow);
-          if (Option.isNone(currentState) || Option.isNone(currentAuthority)) {
-            return yield* new AuthorityDeniedError({
-              action: input.decision,
-              reason: "Stored parent edge state or authority is malformed.",
-              threadId: input.parentThreadId,
-            });
-          }
-          const currentAuthorityError = assertCanExerciseAuthority({
-            action: input.decision,
-            threadId: input.parentThreadId,
-            edgeState: currentState.value,
-            authority: currentAuthority.value,
-          });
-          if (currentAuthorityError !== undefined) {
-            return yield* currentAuthorityError;
-          }
-
-          const withinCurrentLease =
-            currentAuthority.value.worktreeLease !== null &&
-            isScopeWithin(prepared.normalizedNarrowScope, currentAuthority.value.worktreeLease);
-          const monotonicGrants = intersectScopeLists(
-            currentAuthority.value.explicitWorkspaceGrants,
-            [prepared.normalizedNarrowScope],
-          );
-          if (!withinCurrentLease || monotonicGrants.length === 0) {
-            return yield* new AuthorityDeniedError({
-              action: "narrow",
-              reason: "narrowedScope no longer stays within current effective workspace grants.",
-              threadId: input.parentThreadId,
-            });
-          }
-          const monotonicAuthority = computeEffectiveAuthority(
-            {
-              ...currentAuthority.value,
-              explicitWorkspaceGrants: monotonicGrants,
-            },
-            currentRow.lease_generation,
-          );
-          const updated = yield* sql<{ readonly lease_generation: number }>`
-            UPDATE phase2_parent_edges
-            SET authority_json = ${encodeAuthorityJson(monotonicAuthority)},
-                updated_at = ${nowIso}
-            WHERE edge_id = ${prepared.edgeId}
-              AND lease_generation = ${prepared.expectedLeaseGeneration}
-              AND state IN ('ACTIVE', 'ADOPTED', 'RETRY_FENCED')
-            RETURNING lease_generation
-          `;
-          if (updated.length === 0) {
-            return yield* failApprovalCas({
-              edgeId: prepared.edgeId,
-              expectedLeaseGeneration: prepared.expectedLeaseGeneration,
-              action: input.decision,
-              parentThreadId: input.parentThreadId,
-            });
-          }
-          return monotonicAuthority;
-        }),
-      );
     }
 
     return {
       requestId: input.requestId,
       state: prepared.state,
-      effectiveAuthority: finalAuthority,
+      effectiveAuthority: prepared.effectiveAuthority,
     };
   });
 
