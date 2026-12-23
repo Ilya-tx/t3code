@@ -10,8 +10,8 @@ TX is based on [T3 Code](https://github.com/pingdotgg/t3code), used under its [M
 
 ## Install
 
-- **Mac (Apple silicon):** download the `.dmg` from the [latest release](https://github.com/Ilya-tx/t3code/releases/latest).
-- **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/Ilya-tx/t3code/main/scripts/install.sh | sh`, then run `tx`.
+- **Mac (Apple silicon):** download the `.dmg` from the [latest release](https://github.com/Ilya-tx/tx/releases/latest).
+- **Linux (x64):** `curl -fsSL https://raw.githubusercontent.com/Ilya-tx/tx/main/scripts/install.sh | sh`, then run `tx`.
 
 ## Update
 
