@@ -1740,6 +1740,146 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
   );
 
   it.effect(
+    "allows decline and escalate_to_owner with a parked grandparent while still refusing scoped approval",
+    () =>
+      Effect.gen(function* () {
+        const control = yield* ControlService.TaskControlService;
+        const grandparentId = ThreadId.make("thread-parked-gp");
+        const parentId = ThreadId.make("thread-parked-p");
+        const childId = ThreadId.make("thread-parked-c");
+
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-parked-gp-p"),
+          parentThreadId: grandparentId,
+          childThreadId: parentId,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        });
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-parked-p-c"),
+          parentThreadId: parentId,
+          childThreadId: childId,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        });
+
+        const parked = yield* control.reconcileEdge({
+          edgeId: ParentEdgeId.make("edge-parked-gp-p"),
+          expectedLeaseGeneration: LeaseGeneration.make(1),
+          effectClass: "EXTERNAL_SIDE_EFFECT",
+        });
+        assert.strictEqual(parked.state, "NEEDS_HUMAN_RECONCILE");
+
+        const declined = yield* control.respondApproval({
+          parentThreadId: parentId,
+          childThreadId: childId,
+          requestId: RuntimeRequestId.make("req-parked-gp-decline"),
+          decision: "decline",
+        });
+        assert.strictEqual(declined.state, "DECLINED");
+
+        const escalated = yield* control.respondApproval({
+          parentThreadId: parentId,
+          childThreadId: childId,
+          requestId: RuntimeRequestId.make("req-parked-gp-escalate"),
+          decision: "escalate_to_owner",
+        });
+        assert.strictEqual(escalated.state, "ESCALATED_TO_OWNER");
+
+        const approveErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: childId,
+            requestId: RuntimeRequestId.make("req-parked-gp-approve"),
+            decision: "approve_scoped",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(approveErr._tag, "AuthorityDeniedError");
+
+        const narrowErr = yield* control
+          .respondApproval({
+            parentThreadId: parentId,
+            childThreadId: childId,
+            requestId: RuntimeRequestId.make("req-parked-gp-narrow"),
+            decision: "narrow",
+            narrowedScope: "/repo/sub",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(narrowErr._tag, "AuthorityDeniedError");
+      }).pipe(Effect.provide(makeControlLayer())),
+  );
+
+  it.effect("refuses registering a two-step or three-step parent edge loop", () =>
+    Effect.gen(function* () {
+      const control = yield* ControlService.TaskControlService;
+
+      // Two-step loop: A -> B followed by B -> A.
+      const a = ThreadId.make("thread-loop-2-a");
+      const b = ThreadId.make("thread-loop-2-b");
+      yield* control.registerParentEdge({
+        edgeId: ParentEdgeId.make("edge-loop-2-ab"),
+        parentThreadId: a,
+        childThreadId: b,
+        explicitWorkspaceGrants: ["/repo"],
+        worktreeLease: "/repo",
+        childCeiling: "auto",
+        activeGuardPolicy: "allow",
+      });
+      const twoStepErr = yield* control
+        .registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-loop-2-ba"),
+          parentThreadId: b,
+          childThreadId: a,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(twoStepErr._tag, "AuthorityDeniedError");
+
+      // Three-step loop: X -> Y -> Z followed by Z -> X.
+      const x = ThreadId.make("thread-loop-3-x");
+      const y = ThreadId.make("thread-loop-3-y");
+      const z = ThreadId.make("thread-loop-3-z");
+      yield* control.registerParentEdge({
+        edgeId: ParentEdgeId.make("edge-loop-3-xy"),
+        parentThreadId: x,
+        childThreadId: y,
+        explicitWorkspaceGrants: ["/repo"],
+        worktreeLease: "/repo",
+        childCeiling: "auto",
+        activeGuardPolicy: "allow",
+      });
+      yield* control.registerParentEdge({
+        edgeId: ParentEdgeId.make("edge-loop-3-yz"),
+        parentThreadId: y,
+        childThreadId: z,
+        explicitWorkspaceGrants: ["/repo"],
+        worktreeLease: "/repo",
+        childCeiling: "auto",
+        activeGuardPolicy: "allow",
+      });
+      const threeStepErr = yield* control
+        .registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-loop-3-zx"),
+          parentThreadId: z,
+          childThreadId: x,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(threeStepErr._tag, "AuthorityDeniedError");
+    }).pipe(Effect.provide(makeControlLayer())),
+  );
+
+  it.effect(
     "persists lease CAS and narrowed authority before live dispatch, keeps narrowed grants on dispatch failure, and never widens back concurrent narrows",
     () =>
       Effect.gen(function* () {
