@@ -347,8 +347,13 @@ const make = Effect.gen(function* () {
     row: ParentEdgeRow,
     visited: ReadonlySet<string> = new Set(),
     requireActiveState = false,
+    requireActiveAncestors = true,
   ): Effect.fn.Return<Option.Option<EffectiveAuthority>, SqlError.SqlError> {
-    if (visited.has(row.child_thread_id) || visited.size >= MAX_AUTHORITY_CHAIN_DEPTH) {
+    if (
+      visited.has(row.child_thread_id) ||
+      visited.has(row.parent_thread_id) ||
+      visited.size >= MAX_AUTHORITY_CHAIN_DEPTH
+    ) {
       return Option.none();
     }
     if (requireActiveState) {
@@ -388,7 +393,8 @@ const make = Effect.gen(function* () {
       const grandparentAuthority = yield* resolveEffectiveEdgeAuthority(
         grandparentRow,
         nextVisited,
-        true,
+        requireActiveAncestors,
+        requireActiveAncestors,
       );
       if (Option.isNone(grandparentAuthority)) {
         return Option.none();
@@ -904,7 +910,14 @@ const make = Effect.gen(function* () {
           });
         }
         const edgeState = decodeEdgeState(row.state);
-        const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(row);
+        // Saying no or passing it to the owner grants nothing, so a parked ancestor does not block it.
+        const grants = input.decision === "approve_scoped" || input.decision === "narrow";
+        const resolvedAuthority = yield* resolveEffectiveEdgeAuthority(
+          row,
+          new Set(),
+          false,
+          grants,
+        );
         if (Option.isNone(edgeState) || Option.isNone(resolvedAuthority)) {
           return yield* new AuthorityDeniedError({
             action: input.decision,
