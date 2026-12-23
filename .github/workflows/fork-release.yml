@@ -146,6 +146,7 @@ jobs:
         run: |
           vp run build:desktop:bundle
           node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
+          node apps/desktop/scripts/verify-preload-bundle.mjs
 
       # Upload only the expected hidden Vite manifest; actions/upload-artifact skips dot-directories by default.
       - name: Stage web asset manifest

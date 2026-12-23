@@ -104,6 +104,7 @@ jobs:
             node scripts/update-release-package-versions.ts "$version"
             vp run build:desktop:bundle
             node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
+            node apps/desktop/scripts/verify-preload-bundle.mjs
             node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch "$ARCH" \
               --build-version "$version" --skip-build --mock-updates --mock-update-server-port 3000 --output-dir "$out"
             rm -f "$out"/*.dmg "$out"/*.dmg.blockmap
@@ -127,6 +128,7 @@ jobs:
           node scripts/update-release-package-versions.ts "$version"
           vp run build:desktop:bundle
           node scripts/brand/check.ts apps/server/dist apps/desktop/dist-electron
+          node apps/desktop/scripts/verify-preload-bundle.mjs
           node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
             --build-version "$version" --skip-build --output-dir "$out"
           rm -f "$out"/*.dmg "$out"/*.dmg.blockmap

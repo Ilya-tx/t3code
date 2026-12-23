@@ -187,8 +187,8 @@ export default defineConfig({
       entry: ["src/preload.ts"],
       plugins: brandPlugins(),
       deps: {
-        // Sandboxed preloads cannot resolve imports inside ASAR; bundle Clerk's bridge.
-        alwaysBundle: (id) => id === "@clerk/electron" || id.startsWith("@clerk/electron/"),
+        // Sandboxed preloads cannot resolve imports inside ASAR; bundle all but Electron itself.
+        alwaysBundle: (id) => id !== "electron",
       },
     },
     {
