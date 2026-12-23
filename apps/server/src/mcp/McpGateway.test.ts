@@ -1139,6 +1139,49 @@ it.effect("ends the stdio startup deadline when the handshake completes", () =>
   }),
 );
 
+it.live("names a command server to the guard by its own name", () =>
+  Effect.gen(function* () {
+    const { route, services, gateway, servers } = yield* setup;
+    yield* route();
+    const seen: Array<string> = [];
+    const { handler } = yield* handlerFor(services, {
+      servers,
+      guard: Layer.succeed(
+        Guard.Guard,
+        Guard.Guard.of({
+          active: Effect.succeed(true),
+          instructions: () => Effect.succeed(""),
+          check: () => Effect.succeed({ verdict: "allow" }),
+          answered: () => Effect.succeed({ verdict: "allow" }),
+          checkMcp: ({ server }) =>
+            Effect.sync(() => {
+              seen.push(server);
+              return { verdict: "deny", ruleId: "no", reason: "Not here." };
+            }),
+        }),
+      ),
+    });
+    const routes = yield* gateway.stdio(threadA, "credential-a");
+    const local = yield* makeStdioRoute(
+      { name: "files", transport: { type: "stdio", command: "files-mcp", args: [], env: [] } },
+      () => {
+        throw new Error("not started");
+      },
+      undefined,
+      () => "ours",
+      Effect.void,
+    );
+    routes!.set("~1234", local);
+    yield* Effect.addFinalizer(() => Effect.sync(local.close));
+    const response = yield* call(handler, "/mcp/up/~1234", {
+      bearer: "session-a",
+      body: rpc("tools/call", 7, { name: "send", arguments: {} }),
+    });
+    assert.strictEqual(response.status, 200);
+    assert.deepStrictEqual(seen, ["files"]);
+  }).pipe(Effect.scoped),
+);
+
 it.live(
   "serves a stale catalog only to its session and shares one process for calls and refresh",
   () =>

@@ -220,7 +220,11 @@ const makeHandler = Effect.gen(function* () {
       );
       if (Option.isNone(read)) return HttpServerResponse.empty({ status: 413 });
       body = read.value;
-      const answer = yield* guardAnswer(scope.thread.threadId, name, body);
+      const answer = yield* guardAnswer(
+        scope.thread.threadId,
+        "handle" in route ? route.name : name,
+        body,
+      );
       if (answer !== undefined) return answer;
     }
 
