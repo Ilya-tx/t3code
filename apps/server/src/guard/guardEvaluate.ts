@@ -232,6 +232,13 @@ function seatLock(
   ) {
     return { what: "command", detail: "This seat may not run that command." };
   }
+  if (
+    seat.write === "deny" &&
+    (call.writePaths?.length ?? 0) > 0 &&
+    !areWritesAllowed(seat, call, places)
+  ) {
+    return { what: "write", detail: "This seat writes no files." };
+  }
   const max = seat.commands?.maxPerTurn;
   return max !== undefined && commandsUsed + guardCommandCount(call.command ?? "") > max
     ? {

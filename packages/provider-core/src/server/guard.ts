@@ -88,8 +88,8 @@ export function guardInstructionParts(text: string, maxBytes: number): ReadonlyA
  */
 export function guardCommandSegments(command: string): ReadonlyArray<string> {
   return command
-    .split(/&&|\|\||\|&|;|\||[\r\n]+|(?<![>&<])&(?![>&])/u)
-    .map((segment) => segment.replaceAll(/^[\s'"]+|[\s'"]+$/gu, ""))
+    .split(/&&|\|\||\|&|;|\||[\r\n]+|(?<![>&<])&(?![>&])|\$\(|`/u)
+    .map((segment) => segment.replaceAll(/^[\s'"(]+|[\s'")]+$/gu, ""))
     .filter((segment) => segment !== "");
 }
 
@@ -173,15 +173,33 @@ export const guardCommandPrograms = (command: string): ReadonlyArray<string> =>
     return program === undefined ? [] : [/^[\w./~+-]+$/u.test(program) ? program : "?"];
   });
 
+const QUOTED_OR_ESCAPED = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu;
+const REDIRECT =
+  /(&>>?|>>\|?|>\||>&|>)[ \t]*((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s<>|;&()'"\\])+)/gu;
+
+/** The word a shell makes of `raw`, without the escaped quotes of a command inside a command. */
+const shellWord = (raw: string) =>
+  raw
+    .replaceAll(
+      QUOTED_OR_ESCAPED,
+      (_, single?: string, double?: string, escaped?: string) =>
+        single ?? double?.replaceAll(/\\(["\\$`])/gu, "$1") ?? (escaped === "\n" ? "" : escaped!),
+    )
+    .replaceAll(/^["']+|["']+$/gu, "");
+
 /**
  * Files a shell command redirects output into. The rest of its words may be a pattern, a message
  * or an excluded name as easily as a file, so only `command` rules test them.
  */
 export const guardCommandWrites = (command: string): ReadonlyArray<string> => [
   ...new Set(
-    [...command.matchAll(/>{1,2}\|?\s*["']?([^\s"'<>|;&()]+)/gu)].flatMap(([, path]) =>
-      path === undefined || path === "/dev/null" ? [] : [path],
-    ),
+    [...command.matchAll(REDIRECT)].flatMap(([, operator, raw = ""]) => {
+      const word = shellWord(raw);
+      if (operator === ">&" && /^(?:\d+-?|-)$/u.test(word)) return [];
+      // In `ssh host "echo > /etc/hosts" && echo "done"` the quote after the path ends the command.
+      const beforeQuote = /\s/u.test(word) ? /^[^'"\\]+(?=['"])/u.exec(raw)?.[0] : undefined;
+      return [word, beforeQuote ?? ""].filter((path) => path !== "" && path !== "/dev/null");
+    }),
   ),
 ];
 
