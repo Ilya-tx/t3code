@@ -5,6 +5,7 @@
   tx_switch.py room <bytes>     read only: is there room, with this much still to download
   tx_switch.py go               back up, stop T3, start TX, prove it, or go back by itself
   tx_switch.py back <folder>    undo a finished switch from its backup folder; "last" finds it
+  tx_switch.py accept           keep a TX that runs well although its switch was cut off at the end
   tx_switch.py which            wait for a running switch, then say TX, old or nothing
 
 Run from a plain terminal, never from a chat: stopping T3 ends every chat.
@@ -46,13 +47,17 @@ def why(error):
 
 
 def read_note(folder):
-    """What the switch wrote down before it changed anything, or a stop that names the folder."""
+    """What the switch wrote down before it changed anything. A damaged note is made again from the backup."""
     try:
         was = json.loads((folder / "before.json").read_text())
         was["version"], was["step"], was["counts"]["chats"]
         return was
     except (OSError, ValueError, KeyError, TypeError):
-        raise Stop(f"the note of the switch in {folder} cannot be read, so nothing was changed. The backup of the chats is {folder / DB.name}") from None
+        try:
+            backup = folder / DB.name
+            return {"version": BOX.kept(folder), "step": step(backup), "counts": counts(backup), "changed": True}
+        except (OSError, LookupError, StopIteration, ValueError, sqlite3.Error):
+            raise Stop(f"the switch in {folder} left neither a readable note nor a whole backup, so nothing was changed") from None
 
 
 def write_note(folder, was, **more):
@@ -85,6 +90,8 @@ def alone(seconds=0):
 def last_switch():
     """The newest backup taken from the old app; a second try never hides it."""
     for note in sorted(path("backups").glob("tx-switch-*/before.json"), reverse=True):
+        if not (note.parent / DB.name).exists():
+            continue  # it stopped before the backup, so before any change
         was = read_note(note.parent)
         if was.get("changed") and not was.get("undone") and was["version"] != NEW:
             return note.parent
@@ -107,6 +114,7 @@ def query(sql, db=DB, args=()):
 
 
 step = lambda db=DB: query("select max(migration_id) from effect_sql_migrations", db)[0][0]
+WINDOW = "select 1 from auth_sessions where subject = 'desktop-bootstrap' and last_connected_at >= ? limit 1"
 COUNTS = {
     "projects": "select count(*) from projection_projects where deleted_at is null",
     "chats": "select count(*) from orchestration_v2_projection_threads where deleted_at is null",
@@ -127,7 +135,8 @@ def counts(db=DB):
 
 
 def fewer(before, after):
-    return {k: (v, after[k]) for k, v in before.items() if v is not None and (after[k] is None or after[k] < v)}
+    """What went missing. Not the scheduled tasks: one that runs once is gone after it ran."""
+    return {k: (v, after[k]) for k, v in before.items() if k != "scheduled tasks" and v is not None and (after[k] is None or after[k] < v)}
 
 
 def busy():
@@ -147,11 +156,13 @@ def named(chats):
 
 
 def served():
-    """(version, database step) of whatever answers on this home, or None."""
+    """(version, database step) of the app that serves this home, or None."""
     try:
         origin = json.loads((DATA / "server-runtime.json").read_text())["origin"]
         with urllib.request.urlopen(f"{origin}/.well-known/t3/environment", timeout=5) as r:
             text = r.read().decode()
+        if f'"{(DATA / "environment-id").read_text().strip()}"' not in text:
+            return None  # another program on that address
         return re.search(r'"serverVersion":"([^"]+)"', text)[1], int(re.search(r'"databaseMigration":(\d+)', text)[1])
     except Exception:
         return None
@@ -220,14 +231,39 @@ SMALL = [p for p in ("settings.json", "client-settings.json", "desktop-settings.
                      "keybindings.json", "server-runtime.json", "environment-id", "themes", "secrets")]
 
 
-def wait(what, test, seconds):
-    end = time.time() + seconds
-    while time.time() < end:
+def asked():
+    """macOS shows a password window, and the app waits for the answer."""
+    return MAC and subprocess.run(["pgrep", "-x", "SecurityAgent"], capture_output=True).returncode == 0
+
+
+def wait(what, test, seconds, asking=0):
+    """Until test gives something. With a password window open it waits up to `asking` seconds instead."""
+    began, told = time.time(), False
+    while time.time() - began < (max(seconds, asking) if told else seconds):
         got = test()
         if got:
             return got
+        if asking and not told and asked():
+            say("If macOS asks for your password in a window of its own, answer it. The app waits for it.")
+            told = True
         time.sleep(1)
-    raise Stop(f"{what}: nothing after {seconds}s")
+    raise Stop(f"{what}: nothing after {time.time() - began:.0f}s")
+
+
+def replace_file(src, dst):
+    """In one move, so a cut-off leaves the old file or the new one."""
+    dst = dst.resolve()  # a link stays a link
+    part = dst.with_name(dst.name + ".part")
+    shutil.copy2(src, part)
+    os.replace(part, dst)
+
+
+def rewrite(file, text):
+    file = file.resolve()
+    part = file.with_name(file.name + ".part")
+    shutil.copy2(file, part)  # keeps the permissions
+    part.write_text(text)
+    os.replace(part, file)
 
 
 # --- the two machines -------------------------------------------------------------------------------
@@ -250,9 +286,22 @@ class Linux:
         return self.old() == NEW
 
     def tx_here(self):
-        """Whether anything here starts TX. Its versions begin with the year, those of T3 Code with 0."""
-        found = re.findall(r'(?:versions/|"activeVersion": *")(\d+)\.', "".join(f.read_text() for f in (self.unit_file, self.state, self.launcher)))
-        return any(int(year) >= 26 for year in found)
+        """Whether TX is what starts here. The service and the command only read the state file, so it alone
+        decides. TX versions begin with the year, those of T3 Code with 0."""
+        try:
+            return int(self.old().split(".")[0]) >= 26
+        except (OSError, ValueError, LookupError):
+            return True  # nothing that starts: only the backup can say what belongs here
+
+    def kept(self, backup):
+        return next((backup / "program").iterdir()).name
+
+    def mend(self, backup):
+        """T3 Code is what starts, but a cut-off may have left TX in the files around it."""
+        for f in (self.unit_file, self.launcher):
+            if not f.exists() or f"versions/{NEW}/" in f.read_text():
+                replace_file(backup / f.name, f)
+        self.ctl("daemon-reload", check=False)
 
     @property
     def start_by_hand(self):
@@ -293,10 +342,10 @@ class Linux:
 
     def place(self, backup):
         old = self.old()
-        text = self.unit_file.read_text()
-        self.unit_file.write_text(text.replace(f"versions/{old}/", f"versions/{NEW}/").replace("Description=T3 Code server", "Description=TX server"))
-        self.state.write_text(json.dumps({"protocol": json.loads(self.state.read_text())["protocol"], "activeVersion": NEW}, indent=2) + "\n")
-        self.launcher.write_text(self.launcher.read_text().replace(f"versions/{old}/", f"versions/{NEW}/"))
+        rewrite(self.unit_file, self.unit_file.read_text().replace(f"versions/{old}/", f"versions/{NEW}/").replace("Description=T3 Code server", "Description=TX server"))
+        rewrite(self.launcher, self.launcher.read_text().replace(f"versions/{old}/", f"versions/{NEW}/"))
+        # Last, because it decides which version runs.
+        rewrite(self.state, json.dumps({"protocol": json.loads(self.state.read_text())["protocol"], "activeVersion": NEW}, indent=2) + "\n")
         tx = self.launcher.with_name("tx")
         if not os.path.lexists(tx):
             tx.symlink_to(self.launcher.name)
@@ -307,12 +356,12 @@ class Linux:
         self.ctl("start", self.unit)
 
     def unplace(self, backup):
-        for f in (self.unit_file, self.state, self.launcher):
-            shutil.copy2(backup / f.name, f)
         kept = next((backup / "program").iterdir())
         if not (self.versions / kept.name / "t3").exists():
             shutil.rmtree(self.versions / kept.name, ignore_errors=True)
             clone(kept, self.versions / kept.name)
+        for f in (self.unit_file, self.launcher, self.state):  # the one that decides comes last
+            replace_file(backup / f.name, f)
         tx = self.launcher.with_name("tx")
         if tx.is_symlink() and os.readlink(tx) == self.launcher.name:
             tx.unlink()
@@ -346,6 +395,13 @@ class Mac:
 
     def tx_here(self):
         return self.new_app.exists() or not self.old_app.exists()
+
+    def kept(self, backup):
+        there = backup / self.old_app.name
+        return self.info(there if there.exists() else self.old_app)["CFBundleShortVersionString"]
+
+    def mend(self, backup):
+        pass
 
     @property
     def start_by_hand(self):
@@ -406,7 +462,10 @@ class Mac:
             wait("the app did not close", closed, 5)
 
     def place(self, backup):
-        os.rename(self.old_app, backup / self.old_app.name)
+        try:
+            os.rename(self.old_app, backup / self.old_app.name)
+        except PermissionError:
+            raise Stop("macOS does not let this window move apps. Allow it in System Settings > Privacy & Security > App Management, then run this again") from None
         os.rename(next(self.staged.glob("*.app")), self.new_app)
         waiting = pathlib.Path(os.path.expanduser(CFG["updater_cache"]))
         if waiting.exists():
@@ -418,14 +477,7 @@ class Mac:
 
     def window(self, since):
         """A server that answers is not enough: the window has to reach the chats, which the server notes."""
-        began, told = time.time(), False
-        while not query("select 1 from auth_sessions where subject = 'desktop-bootstrap' and last_connected_at >= ? limit 1", args=(since,)):
-            if not told and subprocess.run(["pgrep", "-x", "SecurityAgent"], capture_output=True).returncode == 0:
-                say("If macOS asks for your password in a window of its own, answer it. TX waits for it.")
-                told = True
-            if time.time() - began > CFG.get("window_patience", 600 if told else 120):
-                raise Stop("the TX window did not open the chats")
-            time.sleep(1)
+        wait("the TX window did not open the chats", lambda: query(WINDOW, args=(since,)), CFG.get("window_patience", 120), asking=900)
         say("the TX window has opened the chats")
 
     def unplace(self, backup):
@@ -515,7 +567,24 @@ def free_reserve(backup):
 
 def never_left(was):
     """After a cut-off switch T3 Code can still be in its place, by now with newer chats than the backup."""
-    return not BOX.tx_here() and (step() == was["step"] or served() is not None)
+    if BOX.tx_here():
+        return False
+    try:
+        return BOX.old() != was["version"] or step() == was["step"]  # another version: it updated itself since
+    except sqlite3.DatabaseError:
+        return False
+
+
+def start_old():
+    """T3 Code again, with everything as it is. Says so only when it answers."""
+    try:
+        if not served():
+            BOX.start()
+        wait("it does not answer", lambda: (s := served()) and s[0] != NEW, CFG.get("patience", 300), asking=900)
+        return True
+    except Exception as error:
+        say(f"T3 Code is in its place with its chats, but {why(error)}. Wait a few minutes, or start it: {BOX.start_by_hand}")
+        return False
 
 
 def go_back(backup):
@@ -537,20 +606,15 @@ def put_back(backup):
         signal.signal(sig, signal.SIG_IGN)
     free_reserve(backup)
     was = read_note(backup)
-    answers = lambda: (s := served()) and s[0] != NEW and s
-    if was.get("changed") and never_left(was):
+    if never_left(was):
+        BOX.mend(backup)
         write_note(backup, was, undone=True)
-        if not served():
-            BOX.start()
-            wait("the old app did not answer", answers, CFG.get("patience", 300))
+        if not start_old():
+            raise SystemExit(1)
         say("the old app never left its place; its chats and settings stay as they are now")
         return
     say("going back to the old app")
     BOX.stop(force=True)
-    if not was.get("changed"):
-        BOX.start()
-        say("nothing had been changed; the old app was started again")
-        return
     aside = backup / f"from-tx-{time.strftime('%H%M%S')}"
     move_database(DB, aside / DB.name)
     # The search list belongs to the database it was read from; the next TX builds its own.
@@ -577,7 +641,7 @@ def put_back(backup):
     # Chats made from here on belong to the old app, so this backup never goes back again.
     write_note(backup, was, undone=True)
     BOX.start()
-    got = wait("the old app did not answer", lambda: (s := served()) and s[0] == was["version"] and s, CFG.get("patience", 300))
+    got = wait("the old app did not answer", lambda: (s := served()) and s[0] == was["version"] and s, CFG.get("patience", 300), asking=900)
     lost = fewer(was["counts"], counts())
     if got[1] != was["step"] or lost:
         say(f"WARNING: the old app runs at database step {got[1]}, but something is missing: {lost}")
@@ -588,12 +652,19 @@ def put_back(backup):
 
 def ask_back(backup):
     """Say what going back costs, and get a yes."""
-    was, now = read_note(backup), counts() if DB.exists() else {}
+    was = read_note(backup)
     if was.get("undone"):
         raise Stop(f"this switch was already undone. If T3 Code is not running, start it: {BOX.start_by_hand}")
-    if was.get("changed") and never_left(was):
+    if not was.get("changed"):
+        raise Stop("that switch stopped before it changed anything, so there is nothing to undo")
+    if never_left(was):
         return  # nothing is taken back, so there is nothing to ask
-    if was.get("changed") and now:
+    try:
+        now = counts() if DB.exists() else {}
+    except sqlite3.DatabaseError:
+        now = {}
+        say("The chats that are in place now cannot be read. Going back puts the backup from the switch there instead.")
+    if now:
         more = {k: now[k] - v for k, v in was["counts"].items() if v is not None and now.get(k) is not None and now[k] > v}
         say("Going back restores everything as it was at the switch.")
         say("Set aside, not deleted, but the old app cannot open it: " + (", ".join(f"{v} new {k}" for k, v in more.items()) or "nothing new") + ", and settings changed in TX.")
@@ -602,6 +673,29 @@ def ask_back(backup):
             if input("Type yes to go back: ").strip().lower() == "yes":
                 return
         raise Stop("nothing was changed")
+
+
+def idle():
+    wait("chats are still working", lambda: not busy(), CFG.get("chat_patience", 1800))
+
+
+def accept():
+    """A switch that was cut off after TX had started: TX stays when everything the switch checks is right."""
+    folder = last_switch()
+    was = read_note(folder)
+    try:
+        s = served()
+        fine = BOX.tx_here() and s and s[0] == NEW and s[1] == CFG["step"] and not fewer(was["counts"], counts())
+        if fine and MAC:
+            closed = (folder / "settings").stat().st_mtime  # copied between closing T3 Code and starting TX
+            fine = bool(query(WINDOW, args=(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(closed)),)))
+    except sqlite3.DatabaseError:
+        fine = False
+    if not fine:
+        raise Stop("the last switch was cut off half way. Put T3 Code back first: bash ~/.t3-switch/switch-to-tx.sh back")
+    write_note(folder, was, changed=True, finished=True)
+    free_reserve(folder)
+    say(f"the last switch was cut off, but TX {NEW} runs with all chats, so it stays")
 
 
 def go():
@@ -616,15 +710,22 @@ def go():
     if names:
         say("waiting for them to finish (up to 30 minutes; Ctrl-C stops here, nothing has changed)")
         say("a chat that waits for your answer counts too: answer it or stop it in T3 Code")
-        wait("chats are still working", lambda: not busy(), CFG.get("chat_patience", 1800))
+        idle()
     while (backup := path("backups") / f"tx-switch-{time.strftime('%Y%m%d-%H%M%S')}").exists():
         time.sleep(0.2)
     backup.mkdir(parents=True, mode=0o700)
     LOG = backup / "switch.log"
     say(f"backup folder: {backup}")
     say(f"to undo at any time: {undo(backup)}")
-    BOX.prepare(backup)
-    hold_reserve(backup)
+    try:
+        BOX.prepare(backup)
+        hold_reserve(backup)
+        if names := busy():
+            say(f"started meanwhile, so this waits again:\n{named(names)}")
+            idle()
+    except BaseException:
+        free_reserve(backup)
+        raise
     # Everything slow is done. From here T3 is away.
     if MAC:
         say("If macOS asks about \"t3code Safe Storage\": type your Mac password and choose Always Allow. It holds your saved connections.")
@@ -649,6 +750,7 @@ def go():
         was = {"version": BOX.old(), "step": step(backup / DB.name), "counts": counts(backup / DB.name)}
         if None in (was["counts"]["chats"], was["counts"]["projects"]):
             raise Stop("the backup cannot be read")
+        os.sync()  # the backup has to outlive a power cut before anything is changed
         write_note(backup, was, changed=True)
         changed = True
         BOX.place(backup)
@@ -662,7 +764,7 @@ def go():
         (DATA / "server-runtime.json").unlink(missing_ok=True)
         opened = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
         BOX.start()
-        got = wait("TX did not answer", lambda: (s := served()) and s[0] == NEW and s, CFG.get("patience", 300))
+        got = wait("TX did not answer", lambda: (s := served()) and s[0] == NEW and s, CFG.get("patience", 300), asking=900)
         if os.environ.get("TX_SWITCH_BREAK") == "prove":
             raise Stop("rehearsed failure")
         if got[1] != CFG["step"]:
@@ -674,8 +776,7 @@ def go():
         if MAC:
             BOX.window(opened)
         time.sleep(CFG.get("settle", 20))
-        if not served():
-            raise Stop("TX stopped answering")
+        wait("TX stopped answering", lambda: (s := served()) and s[0] == NEW, CFG.get("last_patience", 60))
         # From here TX stays, whatever happens to this window.
         for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
@@ -694,8 +795,8 @@ def go():
             go_back(backup)
         else:
             free_reserve(backup)
-            BOX.start()
-            say("nothing had been changed; the old app was started again")
+            if start_old():
+                say("nothing had been changed; the old app runs again")
         raise SystemExit(1)
     say(f"away for {time.time() - began - CFG.get('settle', 20):.0f} seconds")
     try:
@@ -710,7 +811,7 @@ def finish(backup, linked):
     if linked and (answering := links()) is not None:
         say(f"linked machines that answer: {answering}, before the switch {linked}")
         if answering < linked:
-            say("WARNING: TX does not use T3 Connect. A link that went through it has to be made again, once both machines run TX")
+            say("A machine that is restarting answers again by itself. TX does not use T3 Connect: a link that went through it has to be made again, once both machines run TX")
     if CFG.get("test_backup", True):
         say("testing the backup (about two minutes; TX is already usable)")
         if (result := query("pragma quick_check", backup / DB.name)[0][0]) != "ok":
@@ -730,6 +831,9 @@ if __name__ == "__main__":
             if BOX.inside() and sys.argv[3:] != ["check"]:
                 raise Stop("this window belongs to T3, which has to close. Open a plain terminal window and run it there")
             room(int(sys.argv[2]))
+        elif mode == "accept":
+            with alone():
+                accept()
         elif mode == "which":
             which()
         elif mode == "go":
@@ -746,6 +850,6 @@ if __name__ == "__main__":
         else:
             print(__doc__)
             raise SystemExit(2)
-    except (Stop, OSError, KeyboardInterrupt) as error:
+    except (Stop, OSError, sqlite3.Error, KeyboardInterrupt) as error:
         say(f"STOPPED: {str(error) or 'Ctrl-C; nothing was changed'}")
         raise SystemExit(1)

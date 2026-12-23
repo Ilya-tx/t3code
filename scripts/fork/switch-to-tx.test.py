@@ -67,6 +67,7 @@ class World:
         for d in (self.home, self.bin, self.files):
             d.mkdir()
         self.out, self.asked, self.cut, self.ranges, self.up = "", [], [], True, True
+        self.looks, self.pause = 0, None  # TX takes 6 seconds for this one of its answers
         self.board = self.home / "work/board/board.jsonl"
         self.board.parent.mkdir(parents=True)
         self.board.write_text("{}\n")
@@ -89,6 +90,9 @@ class World:
             def do_GET(self):
                 name = pathlib.Path(self.path).name
                 if "well-known" in self.path:
+                    world.looks += NEW in (world.running.read_text() if world.running.exists() else "")
+                    if world.looks == world.pause:
+                        time.sleep(6)
                     text = world.running.read_bytes() if world.running.exists() else b""
                     self.wfile.write(self.answer(200 if text else 503, text))
                 elif not world.up:
@@ -122,7 +126,7 @@ class World:
         # The fork's release from before TX is newer on the page, but no TX release.
         self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
-                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "test_backup": False})}
+                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "test_backup": False})}
         self.start()
 
     def entry(self, version, names, day):
@@ -139,7 +143,7 @@ class World:
         silent-<version> keeps it from answering, one named no-window keeps the app's window away."""
         return f"""[ -f "{self.root}/silent-$v" ] && exit 0; s=161; [ $v = {NEW} ] && s={STEP}
           "{sys.executable}" -c "import os,sqlite3;c=sqlite3.connect('{self.data}/statev2.sqlite');c.execute('update effect_sql_migrations set migration_id=$s');os.path.exists('{self.root}/no-window') or c.execute(\\"insert into auth_sessions values('desktop-bootstrap',strftime('%Y-%m-%dT%H:%M:%fZ','now'))\\");c.commit()"
-          echo '{{"origin":"{self.url}"}}' > "{self.data}/server-runtime.json"; echo "{{\\"serverVersion\\":\\"$v\\",\\"databaseMigration\\":$s}}" > "{self.running}" """
+          echo '{{"origin":"{self.url}"}}' > "{self.data}/server-runtime.json"; echo "{{\\"environmentId\\":\\"e\\",\\"serverVersion\\":\\"$v\\",\\"databaseMigration\\":$s}}" > "{self.running}" """
 
     def machine(self):
         if MAC:
@@ -389,6 +393,7 @@ def TX_that_fails_brings_T3_Code_back(w):
 def a_switch_cut_off_half_way_has_to_go_back_first(w):
     assert w.run() == 0
     w.note(finished=None)
+    subprocess.run(["osascript"] if MAC else ["systemctl", "--user", "stop", "x"], env=w.env, capture_output=True)
     assert w.run() == 1 and "cut off half way" in w.last and w.backups == 1
     assert w.run("back") == 0 and w.old and w.run() == 0 and w.new
 
@@ -441,12 +446,90 @@ def a_way_back_that_fails_says_what_to_do(w):
     assert w.run("back") == 0 and w.old and w.messages == 2 and not list(w.kit.glob("*/reserve"))
 
 @test
-def a_damaged_note_is_named(w):
+def a_damaged_note_is_made_again_from_the_backup(w):
     assert w.run() == 0
-    note = w.note()
-    note.write_text("")
-    assert w.run("back") == 1 and w.new and str(note.parent) in w.last and "Traceback" not in w.last
-    assert w.run() == 1 and w.new and str(note.parent) in w.last and "Traceback" not in w.last
+    empty = w.kit / "tx-switch-20991231-000000"  # stopped before its backup, so it changed nothing
+    empty.mkdir()
+    (empty / "before.json").write_text("")
+    for text in ("", "[]", '{"changed":true}'):
+        sorted(w.kit.glob("tx-switch-2*/before.json"))[0].write_text(text)
+        assert w.run() == 0 and w.new and "so it stays" in w.last and "already on this machine" in w.last, text
+        sorted(w.kit.glob("tx-switch-2*/before.json"))[0].write_text(text)
+        assert w.run("back") == 0 and w.old and w.run() == 0 and w.new, text
+        shutil.rmtree(sorted(w.kit.glob("tx-switch-2*"))[0])
+
+@test
+def a_switch_cut_off_at_its_end_keeps_a_healthy_TX(w):
+    assert w.run() == 0
+    w.note(finished=None)
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    assert w.run() == 0 and w.new and w.messages == 3 and "so it stays" in w.last
+    assert w.run() == 0 and "so it stays" not in w.last
+
+@test
+def damaged_chats_in_TX_do_not_stop_the_way_back(w):
+    assert w.run() == 0
+    (w.data / "statev2.sqlite").write_bytes(b"garbage!" * 2000)
+    assert w.run("back") == 0 and w.old and w.messages == 2 and "cannot be read" in w.last
+
+@test
+def cut_off_and_then_T3_Code_updated_itself(w):
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None)
+    if MAC:
+        plist = w.old_app / "Contents/Info.plist"
+        plist.write_bytes(plist.read_bytes().replace(OLD.encode(), b"0.1.18"))
+        subprocess.run(["osascript"], env=w.env, capture_output=True)
+        w.stub("open", (w.bin / "open").read_text().replace(f"v={OLD}", "v=0.1.18").replace("s=161", "s=165"))
+    else:
+        subprocess.run(["systemctl", "--user", "stop", "x"], env=w.env, check=True)
+        for f in (w.unit, w.launcher, w.home / ".t3/runtime/service-state.json"):
+            f.write_text(f.read_text().replace(OLD, "0.1.18"))
+        w.stub("systemctl", (w.bin / "systemctl").read_text().replace("s=161", "s=165"))
+    w.write("update effect_sql_migrations set migration_id=165")
+    w.write("insert into orchestration_v2_projection_messages values(7),(8),(9)")
+    assert w.run("back", answers=[]) == 0 and w.messages == 5 and w.now()[0] == "0.1.18" and w.now()[2] == 165
+
+@test
+def cut_off_between_two_files_of_the_service(w):
+    if MAC:
+        return "SKIP  the Mac has no service"
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None)
+    w.write("insert into orchestration_v2_projection_messages values(7),(8),(9)")
+    for f in (w.unit, w.launcher):  # the file that decides which version runs was not written yet
+        f.write_text(f.read_text().replace(OLD, NEW))
+    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 5
+    w.launcher.unlink()
+    w.note(undone=None)
+    assert w.run("back", answers=[]) == 0 and w.old and w.messages == 5
+
+@test
+def one_slow_answer_does_not_send_TX_back(w):
+    w.pause = 2
+    assert w.run() == 0 and w.new
+
+@test
+def a_chat_started_while_unpacking_is_waited_for(w):
+    name = "ditto" if MAC else "tar"
+    (w.root / "add.py").write_text(f"import sqlite3\nc = sqlite3.connect({str(w.data / 'statev2.sqlite')!r})\nc.execute(\"insert into orchestration_v2_projection_runs values('a','running')\")\nc.commit()\n")
+    w.stub(name, f"""case "$*" in *-x*) "{sys.executable}" "{w.root}/add.py";; esac; exec {shutil.which(name)} "$@" """)
+    env = {"TX_SWITCH_TEST": w.env["TX_SWITCH_TEST"][:-1] + ', "chat_patience": 1}'}
+    assert w.run(**env) == 1 and w.old and "started meanwhile" in w.last and "FAILED" not in w.last and not list(w.kit.glob("*/reserve"))
+
+@test
+def T3_Code_that_does_not_start_again_is_not_called_running(w):
+    w.stub("cp", f"""case "$*" in *tx-switch-*/statev2.sqlite) touch "{w.root}/silent-{OLD}"; exit 1;; esac; exec {shutil.which("cp")} "$@" """)
+    assert w.run() == 1 and "runs again" not in w.last and "does not answer" in w.last and "start it: " in w.last
+
+@test
+def another_program_on_the_old_address_is_not_T3_Code(w):
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None)
+    subprocess.run(["osascript"] if MAC else ["systemctl", "--user", "stop", "x"], env=w.env, capture_output=True)
+    (w.data / "server-runtime.json").write_text(json.dumps({"origin": w.url}))
+    w.running.write_text('{"environmentId":"other","serverVersion":"0.1.18","databaseMigration":161}')
+    assert w.run("back", answers=[]) == 0 and w.old
 
 @test
 def chats_that_are_not_finished_are_named(w):
@@ -499,6 +582,7 @@ def boards(w):
     second.parent.mkdir(parents=True)
     second.write_text("{}\n")
     assert w.run() == 1 and w.old and "bash -s -- --board '" in w.last
+    assert w.run("--version", NEW) == 1 and f"bash -s -- --version '{NEW}' --board '" in w.last, "it forgot the other option"
     assert w.run("--board", str(w.home / "nowhere")) == 1 and w.old and "no board file" in w.last
     assert w.run("--board", "none") == 0 and w.new and not (w.data / "board/location").exists()
 

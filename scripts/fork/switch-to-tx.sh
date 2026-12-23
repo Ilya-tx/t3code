@@ -67,10 +67,11 @@ with open(folder / "lock", "w") as f:
     try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: stop("A switch is running in another window. Wait for it to end.")
 for b in sorted(folder.glob("tx-switch-*/before.json"), reverse=True):
-    try: was = json.loads(b.read_text())
-    except (OSError, ValueError): stop(f"The note of an earlier switch in {b.parent} cannot be read. If that switch is over, move the folder away and run this again.")
-    if was.get("changed") and not was.get("undone") and not was.get("finished"):
-        stop("The last switch was cut off half way. Put T3 Code back first: bash ~/.t3-switch/switch-to-tx.sh back")
+    try:
+        was = json.loads(b.read_text())
+        was["counts"]
+    except (OSError, ValueError, TypeError, LookupError): was = {"changed": (b.parent / "statev2.sqlite").exists()}  # damaged; tx_switch.py reads the backup
+    if was.get("changed") and not was.get("undone") and not was.get("finished"): print("cut"); raise SystemExit
     if was.get("changed"): break
 
 cfg = {"home": str(user / ".t3"), "version": version, "backups": str(folder)}
@@ -167,6 +168,7 @@ main() {
       go | check | back) mode=$1 ;;
       --version | --app | --service | --board)
         [ $# -ge 2 ] || stop "$1 needs a value."
+        AGAIN="$AGAIN $1 '$2'"  # so a printed command keeps what was given
         case "$1" in --version) version=${2#v} ;; --app) app=${2%/} ;; --service) service=$2 ;; --board) board=$2 ;; esac
         shift ;;
       *) stop "Unknown word: $1. Use check, back or nothing." ;;
@@ -221,6 +223,10 @@ main() {
   done <<<"${lines#*$'\n'}"
 
   state=$(settle "$box" "$version" "$GET/tx-release.json" "$GET/$package" "$app" "$service" "$board") || stop "Nothing was changed."
+  if [ "$state" = cut ]; then
+    switch accept </dev/null || exit 1
+    state=tx
+  fi
   if [ "$state" = tx ]; then
     say "TX is already on this machine. Nothing to do."
     [ "$box" = mac ] && say "A new version shows as a button in the app." || say "To get the newest version: tx update"
