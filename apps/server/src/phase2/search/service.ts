@@ -19,6 +19,7 @@ import { sessionSnippet } from "./snippet.ts";
 
 const DEFAULT_LIMIT = 20;
 const MAX_DOC_CHARS = 4_096;
+const INDEX_VERSION = 2;
 const ROWS_PER_BATCH = 200;
 const EVENTS_PER_BATCH = 200;
 const PAUSE_BETWEEN_BATCHES = "25 millis";
@@ -69,10 +70,14 @@ const START: Position = {
   built: 0,
 };
 
+const notRolledBack = (table: string) =>
+  `NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS runs
+    WHERE runs.run_id = ${table}.run_id AND runs.status = 'rolled_back')`;
+
 // Document ids are main-database rowids, doubled so messages are even and turn items odd.
 const messageSource = `
   SELECT rowid * 2 AS id, thread_id AS threadId, 'message' AS kind, created_at AS createdAt,
-    CASE WHEN streaming = 0 AND json_valid(payload_json)
+    CASE WHEN streaming = 0 AND json_valid(payload_json) AND ${notRolledBack("orchestration_v2_projection_messages")}
       THEN substr(COALESCE(search_text, json_extract(payload_json, '$.text')), 1, ${MAX_DOC_CHARS})
     END AS text
   FROM orchestration_v2_projection_messages`;
@@ -85,6 +90,7 @@ const itemSource = `
       WHEN 'file_change' THEN 'file' WHEN 'proposed_plan' THEN 'plan' ELSE type
     END AS kind,
     CASE WHEN status NOT IN ('pending', 'running', 'waiting') AND json_valid(payload_json)
+      AND ${notRolledBack("orchestration_v2_projection_turn_items")}
       THEN substr(CASE type
         WHEN 'command_execution' THEN
           concat_ws(char(10), payload_json ->> '$.description', payload_json ->> '$.input')
@@ -241,21 +247,39 @@ const make = Effect.gen(function* () {
   ) {
     let position = from;
     while (position.event < heads.event) {
-      const events = yield* sql<{ readonly sequence: number; readonly id: string }>`
-        SELECT sequence, payload_json ->> '$.id' AS id FROM orchestration_events
+      const events = yield* sql<{
+        readonly sequence: number;
+        readonly type: string;
+        readonly id: string;
+      }>`
+        SELECT sequence, event_type AS type, payload_json ->> '$.id' AS id FROM orchestration_events
         WHERE sequence > ${position.event} AND sequence <= ${heads.event}
           AND application_event_version = 2
-          AND event_type IN ('message.updated', 'turn-item.updated')
+          AND (
+            event_type IN ('message.updated', 'turn-item.updated')
+            OR (event_type = 'run.updated' AND payload_json ->> '$.status' = 'rolled_back')
+          )
         ORDER BY sequence LIMIT ${EVENTS_PER_BATCH}
       `.pipe(NodeSqliteClient.readOnly);
-      const ids = toJson([...new Set(events.map((event) => event.id))]);
+      const ids = toJson([
+        ...new Set(events.filter((event) => event.type !== "run.updated").map((event) => event.id)),
+      ]);
+      const rolledBackRuns = toJson([
+        ...new Set(events.filter((event) => event.type === "run.updated").map((event) => event.id)),
+      ]);
       const rows = yield* sql<SourceRow>`
         SELECT * FROM (${sql.literal(messageSource)}
-          WHERE message_id IN (SELECT value FROM json_each(${ids}))
+          WHERE (
+            message_id IN (SELECT value FROM json_each(${ids}))
+            OR run_id IN (SELECT value FROM json_each(${rolledBackRuns}))
+          )
             AND rowid <= ${position.messageRow})
         UNION ALL
         SELECT id, threadId, kind, createdAt, text FROM (${sql.literal(itemSource)}
-          WHERE turn_item_id IN (SELECT value FROM json_each(${ids}))
+          WHERE (
+            turn_item_id IN (SELECT value FROM json_each(${ids}))
+            OR run_id IN (SELECT value FROM json_each(${rolledBackRuns}))
+          )
             AND rowid <= ${position.itemRow}
             AND type IN ${sql.literal(INDEXED_ITEM_TYPES)})
       `.pipe(NodeSqliteClient.readOnly);
@@ -296,6 +320,8 @@ const make = Effect.gen(function* () {
       const index = yield* opened;
       const heads = yield* readHeads;
       let position = yield* readPosition(index);
+      const [versionRow] = yield* index<{ readonly user_version: number }>`PRAGMA user_version`;
+      const indexVersion = versionRow?.user_version ?? 0;
       const rows = yield* rowsAt(position);
       const moved = rows.messageId !== position.messageId || rows.itemId !== position.itemId;
       // The newest row was deleted earlier, so nothing is left to tell whether rows were renumbered.
@@ -303,7 +329,11 @@ const make = Effect.gen(function* () {
         (position.messageRow > 0 && position.messageId === null) ||
         (position.itemRow > 0 && position.itemId === null);
       if (
-        position.event === 0 ||
+        indexVersion !== INDEX_VERSION ||
+        (position.event === 0 &&
+          position.built === 0 &&
+          position.messageRow === 0 &&
+          position.itemRow === 0) ||
         // An older copy of the database was put back.
         position.event > heads.event ||
         ((moved || unknown) && position.schema !== heads.schema)
@@ -314,6 +344,7 @@ const make = Effect.gen(function* () {
             yield* index`DELETE FROM docs`;
             yield* index`DELETE FROM threads`;
             yield* index`DELETE FROM position`;
+            yield* index`PRAGMA user_version = ${index.literal(String(INDEX_VERSION))}`;
           }),
         );
         // Rows are read later than this, so only later events can change what they said.
@@ -341,9 +372,12 @@ const make = Effect.gen(function* () {
         WHERE deleted_at IS NULL
           ${input.projectIds === undefined ? sql`` : sql`AND ${sql.in("project_id", input.projectIds)}`}
       `.pipe(NodeSqliteClient.readOnly);
-      const matches = yield* index<{ readonly id: number }>`
-        SELECT id, MIN(rank) AS best FROM (
-          SELECT docs.id, docs.thread, body.rank FROM body JOIN docs ON docs.id = body.rowid
+      const matches = yield* index<{ readonly id: number; readonly threadId: string }>`
+        SELECT id, threadId, MIN(rank) AS best FROM (
+          SELECT docs.id, threads.id AS threadId, docs.thread, body.rank
+          FROM body
+          JOIN docs ON docs.id = body.rowid
+          JOIN threads ON threads.n = docs.thread
           WHERE body MATCH ${matchExpression(input.query)} LIMIT -1
         )
         WHERE thread IN (
@@ -370,13 +404,14 @@ const make = Effect.gen(function* () {
         ) AS source
         JOIN orchestration_v2_projection_threads AS threads
           ON threads.thread_id = source.threadId AND threads.deleted_at IS NULL
+          ${input.projectIds === undefined ? sql`` : sql`AND ${sql.in("threads.project_id", input.projectIds)}`}
       `.pipe(NodeSqliteClient.readOnly);
       const rowById = new Map(rows.map((row) => [row.id, row]));
       const heads = position.built === 1 ? undefined : yield* readHeads;
       return {
-        hits: matches.flatMap(({ id }) => {
+        hits: matches.flatMap(({ id, threadId: indexedThreadId }) => {
           const row = rowById.get(id);
-          if (row === undefined || row.text === null) return [];
+          if (row === undefined || row.text === null || row.threadId !== indexedThreadId) return [];
           const { threadId, projectId, title, kind, createdAt } = row;
           const snippet = sessionSnippet(scrubSecrets(row.text), input.query);
           return [

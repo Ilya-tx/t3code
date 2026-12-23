@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { searchOffline } from "./offline.ts";
 import * as SessionSearch from "./service.ts";
 
 const AT = "2026-12-01T10:00:00.000Z";
@@ -57,11 +58,13 @@ const seedMessage = Effect.fnUntraced(function* (
   threadId: string,
   text: string,
   streaming = 0,
+  runId: string | null = null,
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO orchestration_v2_projection_messages ${sql.insert({
     message_id: id,
     thread_id: threadId,
+    run_id: runId,
     role: "assistant",
     streaming,
     created_at: AT,
@@ -76,11 +79,13 @@ const seedItem = Effect.fnUntraced(function* (
   type: string,
   payload: Record<string, unknown>,
   status = "completed",
+  runId: string | null = null,
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO orchestration_v2_projection_turn_items ${sql.insert({
     turn_item_id: id,
     thread_id: threadId,
+    run_id: runId,
     ordinal: 1,
     type,
     status,
@@ -89,8 +94,13 @@ const seedItem = Effect.fnUntraced(function* (
   })}`;
 });
 
-/** What the event store records when a stored message or turn item changes. */
-const seedEvent = Effect.fnUntraced(function* (eventType: string, id: string, version: number) {
+/** What the event store records when a stored message, turn item, or run changes. */
+const seedEvent = Effect.fnUntraced(function* (
+  eventType: string,
+  id: string,
+  version: number,
+  extra: Record<string, unknown> = {},
+) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`INSERT INTO orchestration_events ${sql.insert({
     event_id: `event-${id}-${version}`,
@@ -100,7 +110,7 @@ const seedEvent = Effect.fnUntraced(function* (eventType: string, id: string, ve
     event_type: eventType,
     occurred_at: AT,
     actor_kind: "agent",
-    payload_json: JSON.stringify({ id }),
+    payload_json: JSON.stringify({ id, ...extra }),
     metadata_json: "{}",
     application_event_version: 2,
   })}`;
@@ -311,5 +321,187 @@ describe("SessionSearch", () => {
       yield* sessions.sync;
       assert.deepStrictEqual(yield* index`SELECT COUNT(*) AS n FROM docs`, [{ n: 250 }]);
     }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.effect("drops a stale rowid hit when another thread reuses that row before sync", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sessions = yield* SessionSearch.SessionSearch;
+      yield* seedThread("thread-a", { project: projectA });
+      yield* seedThread("thread-b", { project: projectB });
+      yield* seedMessage("m1", "thread-a", "alpha");
+      yield* seedMessage("m2", "thread-b", "zebra");
+      yield* seedEvent("message.updated", "m2", 1);
+      yield* sessions.sync;
+
+      yield* sql`DELETE FROM orchestration_v2_projection_messages WHERE message_id = 'm2'`;
+      yield* seedMessage("m3", "thread-a", "private project-a text");
+
+      assert.deepStrictEqual(yield* threadsFor("zebra", [projectB]), []);
+      assert.deepStrictEqual(yield* threadsFor("zebra"), []);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "redacts a quoted secret cut by the document length limit and rebuilds older indexes once",
+    () =>
+      Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const sessions = yield* SessionSearch.SessionSearch;
+        yield* seedThread("t1");
+        const prefix = "a ".repeat(2035);
+        yield* seedMessage("m1", "t1", `${prefix}{"api_key":"hunter2leaked99999999999999999999"}`);
+        yield* seedEvent("message.updated", "m1", 1);
+        yield* sessions.sync;
+        assert.deepStrictEqual(yield* threadsFor("hunter2leaked"), []);
+
+        const index = yield* Layer.build(
+          NodeSqliteClient.layer({ filename: `${stateDir}/search-v3.sqlite` }),
+        ).pipe(Effect.map((services) => Context.get(services, SqlClient.SqlClient)));
+        yield* index`PRAGMA user_version = 0`;
+        yield* index`INSERT INTO body (rowid, text) VALUES (999, 'staleunscrubbed')`;
+        yield* sessions.sync;
+        assert.deepStrictEqual(
+          yield* index`SELECT rowid FROM body WHERE body MATCH 'staleunscrubbed'`,
+          [],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.effect("excludes rolled-back runs and drops already-indexed rows after a rollback", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const sessions = yield* SessionSearch.SessionSearch;
+      yield* seedThread("t1");
+      yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+        run_id: "run-done",
+        thread_id: "t1",
+        ordinal: 1,
+        status: "completed",
+        provider: "codex",
+        provider_instance_id: "codex",
+        requested_at: AT,
+        completed_at: AT,
+        payload_json: JSON.stringify({ id: "run-done", status: "completed" }),
+      })}`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+        run_id: "run-old-rb",
+        thread_id: "t1",
+        ordinal: 2,
+        status: "rolled_back",
+        provider: "codex",
+        provider_instance_id: "codex",
+        requested_at: AT,
+        completed_at: AT,
+        payload_json: JSON.stringify({ id: "run-old-rb", status: "rolled_back" }),
+      })}`;
+      yield* seedMessage("m1", "t1", "indexedbeforeunwind", 0, "run-done");
+      yield* seedItem(
+        "i1",
+        "t1",
+        "command_execution",
+        { input: "cmdbeforeunwind" },
+        "completed",
+        "run-done",
+      );
+      yield* seedMessage("m2", "t1", "alreadyrewoundmsg", 0, "run-old-rb");
+      yield* seedItem(
+        "i2",
+        "t1",
+        "command_execution",
+        { input: "alreadyrewoundcmd" },
+        "completed",
+        "run-old-rb",
+      );
+      yield* seedEvent("message.updated", "m1", 1);
+      yield* sessions.sync;
+
+      assert.deepStrictEqual(yield* threadsFor("indexedbeforeunwind"), ["t1:message"]);
+      assert.deepStrictEqual(yield* threadsFor("cmdbeforeunwind"), ["t1:command"]);
+      assert.deepStrictEqual(yield* threadsFor("alreadyrewoundmsg"), []);
+      assert.deepStrictEqual(yield* threadsFor("alreadyrewoundcmd"), []);
+
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'rolled_back' WHERE run_id = 'run-done'`;
+      yield* seedEvent("run.updated", "run-done", 2, { status: "rolled_back" });
+      yield* sessions.sync;
+
+      assert.deepStrictEqual(yield* threadsFor("indexedbeforeunwind"), []);
+      assert.deepStrictEqual(yield* threadsFor("cmdbeforeunwind"), []);
+      const index = yield* Layer.build(
+        NodeSqliteClient.layer({ filename: `${stateDir}/search-v3.sqlite` }),
+      ).pipe(Effect.map((services) => Context.get(services, SqlClient.SqlClient)));
+      assert.deepStrictEqual(yield* index`SELECT id FROM docs`, []);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.effect("does not rebuild a built index when the event log is empty", () =>
+    Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const sessions = yield* SessionSearch.SessionSearch;
+      yield* seedThread("t1");
+      yield* seedMessage("m1", "t1", "alpha");
+      yield* sessions.sync;
+
+      const index = yield* Layer.build(
+        NodeSqliteClient.layer({ filename: `${stateDir}/search-v3.sqlite` }),
+      ).pipe(Effect.map((services) => Context.get(services, SqlClient.SqlClient)));
+      yield* index`CREATE TABLE wipe_count (n INTEGER)`;
+      yield* index`INSERT INTO wipe_count VALUES (0)`;
+      yield* index`CREATE TRIGGER count_wipes AFTER DELETE ON docs BEGIN UPDATE wipe_count SET n = n + 1; END`;
+
+      yield* sessions.sync;
+      yield* sessions.sync;
+      assert.deepStrictEqual(yield* index`SELECT n FROM wipe_count`, [{ n: 0 }]);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
+
+  it.effect("matches the deepest containing project root when searching offline by path", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const dbLayer = SqlitePersistence.layerFromPath(config.dbPath).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const sessions = yield* SessionSearch.SessionSearch;
+        yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+          VALUES (${projectA}, 'Outer', '/repo/myproj', '[]', ${AT}, ${AT}),
+                 (${projectB}, 'Inner', '/repo/myproj/nested', '[]', ${AT}, ${AT})`;
+        yield* seedThread("t-outer", { project: projectA });
+        yield* seedThread("t-inner", { project: projectB });
+        yield* seedMessage("m1", "t-outer", "needleword");
+        yield* seedMessage("m2", "t-inner", "needleword");
+        yield* seedEvent("message.updated", "m2", 1);
+        yield* sessions.sync;
+      }).pipe(
+        Effect.provide(
+          SessionSearch.layer.pipe(
+            Layer.provideMerge(ServerConfig.layer(config)),
+            Layer.provideMerge(dbLayer),
+          ),
+        ),
+      );
+      const outer = yield* searchOffline(config, { query: "needleword" }, ["/repo/myproj/src"]);
+      assert.deepStrictEqual(
+        outer.hits.map((hit) => hit.threadId),
+        ["t-outer"],
+      );
+      const inner = yield* searchOffline(config, { query: "needleword" }, [
+        "/repo/myproj/nested/pkg",
+      ]);
+      assert.deepStrictEqual(
+        inner.hits.map((hit) => hit.threadId),
+        ["t-inner"],
+      );
+      const sibling = yield* searchOffline(config, { query: "needleword" }, ["/repo/myproj-other"]);
+      assert.deepStrictEqual(sibling.hits, []);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest("/workspace/offline-search", { prefix: "t3-offline-search-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
   );
 });
