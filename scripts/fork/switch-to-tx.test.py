@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Runs the real switch-to-tx.sh and tx_switch.py on a made-up T3 Code, with a stand-in for GitHub.
+
+  python3 scripts/fork/switch-to-tx.test.py [words from a test name]
+
+On Linux it plays the service, on a Mac the app. Everything lies in a temp folder: no real home, app,
+service, keychain or network. No program is ever run from inside the made-up apps.
+"""
+import contextlib, hashlib, http.server, io, json, os, pathlib, platform, plistlib, pty, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = pathlib.Path(__file__).resolve().parent
+MAC = platform.system() == "Darwin"
+OLD, NEW, STEP = "0.1.17", "26.12.2", 181
+PACKAGE = f"TX-{NEW}-arm64.zip" if MAC else f"t3-{NEW}-linux-x64.tar.gz"
+
+
+def typed(answers, command):
+    """A terminal window of its own, with somebody who answers each question."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(command[0], command)
+    seen = b""
+    while True:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        os.write(1, data)
+        seen += data
+        if re.search(rb"Type yes to [a-z ]+: $", seen) and answers:
+            os.write(fd, answers.pop(0).encode() + b"\n")
+            seen = b""
+    raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) if hasattr(os, "waitstatus_to_exitcode") else os.waitpid(pid, 0)[1] >> 8)
+
+
+def database(file, projects):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(file)) as c:
+        c.executescript("""create table effect_sql_migrations(migration_id int); insert into effect_sql_migrations values(161);
+          create table projection_projects(workspace_root, deleted_at);
+          create table orchestration_v2_projection_threads(thread_id, title, deleted_at); insert into orchestration_v2_projection_threads values('a','A',null);
+          create table orchestration_v2_projection_messages(x); insert into orchestration_v2_projection_messages values(1),(2);
+          create table orchestration_v2_projection_runs(thread_id,status); create table peer_environment_links(x); create table scheduled_tasks(x);""")
+        c.executemany("insert into projection_projects values(?,null)", [(str(p),) for p in projects])
+        c.commit()
+
+
+def fake_app(folder, name, version, bid):
+    contents = folder / name / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "MacOS/prog").write_text("not a program")
+    (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "prog", "CFBundleShortVersionString": version, "CFBundleIdentifier": bid}))
+    return folder / name
+
+
+class World:
+    """One machine with T3 Code on it, and one GitHub."""
+
+    def __init__(self):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="txkit-")).resolve()
+        self.home, self.bin, self.files = self.root / "home", self.root / "bin", self.root / "github"
+        self.kit, self.data = self.home / ".t3-switch", self.home / ".t3/userdata"
+        for d in (self.home, self.bin, self.files):
+            d.mkdir()
+        self.out, self.asked, self.cut, self.ranges, self.up = "", [], [], True, True
+        self.board = self.home / "work/board/board.jsonl"
+        self.board.parent.mkdir(parents=True)
+        self.board.write_text("{}\n")
+        database(self.data / "statev2.sqlite", [self.home / "work", self.home / "other"])
+        (self.data / "environment-id").write_text("e")
+        (self.data / "settings.json").write_text("before")
+        self.running = self.root / "running"
+        world = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+
+            def answer(self, code, body, **headers):
+                self.send_response(code)
+                for k, v in {"content-length": len(body), **headers}.items():
+                    self.send_header(k.replace("_", "-"), str(v))
+                self.end_headers()
+                return body
+
+            def do_GET(self):
+                name = pathlib.Path(self.path).name
+                if "well-known" in self.path:
+                    text = world.running.read_bytes() if world.running.exists() else b""
+                    self.wfile.write(self.answer(200 if text else 503, text))
+                elif not world.up:
+                    self.answer(503, b"")
+                elif self.path == "/releases":
+                    self.wfile.write(self.answer(200, json.dumps(world.releases).encode()))
+                elif not (world.files / name).is_file():
+                    self.answer(404, b"")
+                else:
+                    data = (world.files / name).read_bytes()
+                    start = int((re.match(r"bytes=(\d+)-", self.headers.get("range", "")) or [0, 0])[1])
+                    world.asked.append((name, start))
+                    if start and start >= len(data):
+                        return self.answer(416, b"")
+                    if start and world.ranges:
+                        data = self.answer(206, data[start:], content_range=f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    else:
+                        data = self.answer(200, data)
+                    if name == PACKAGE and world.cut:
+                        data = data[:world.cut.pop(0)]
+                        self.close_connection = True
+                    self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.handle_error = lambda *a: None  # curl hangs up on purpose in some tests
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.stub("python3", f'exec "{sys.executable}" "$@"')  # the Python that runs the tests
+        self.machine()
+        self.release(NEW)
+        # The fork's release from before TX is newer on the page, but no TX release.
+        self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
+        self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
+                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "test_backup": False})}
+        self.start()
+
+    def entry(self, version, names, day):
+        size = lambda n: (self.files / n).stat().st_size if (self.files / n).exists() else 1
+        return {"tag_name": f"v{version}", "draft": False, "prerelease": True, "published_at": f"{day}T00:00:00Z",
+                "assets": [{"name": n, "size": size(n), "state": "uploaded", "browser_download_url": f"{self.url}/f/{n}"} for n in names]}
+
+    def stub(self, name, body):
+        (self.bin / name).write_text("#!/bin/bash\n" + body + "\n")
+        (self.bin / name).chmod(0o755)
+
+    def answers(self):
+        """Shell lines: the version in $v now answers, and TX has upgraded the database."""
+        return f"""s=161; [ $v = {NEW} ] && s={STEP}
+          "{sys.executable}" -c "import sqlite3;c=sqlite3.connect('{self.data}/statev2.sqlite');c.execute('update effect_sql_migrations set migration_id=$s');c.commit()"
+          echo '{{"origin":"{self.url}"}}' > "{self.data}/server-runtime.json"; echo "{{\\"serverVersion\\":\\"$v\\",\\"databaseMigration\\":$s}}" > "{self.running}" """
+
+    def machine(self):
+        if MAC:
+            self.old_app = fake_app(self.root / "Applications", "T3 Code (Beta).app", OLD, "old.id")
+            self.stub("open", f"""a="$1"; (exec -a "$a/Contents/MacOS/prog" /bin/sleep 999) >/dev/null 2>&1 & echo $! > "{self.root}/pid"; case "$a" in *TX.app) v={NEW};; *) v={OLD};; esac\n{self.answers()}""")
+            self.stub("osascript", f"""rm -f "{self.running}"; kill -9 $(cat "{self.root}/pid")""")
+            for name in ("codesign", "security", "xattr"):
+                self.stub(name, "exit 0")
+        else:
+            versions = self.home / ".t3/runtime/versions"
+            (versions / OLD).mkdir(parents=True)
+            (versions / OLD / "t3").write_text("old program")
+            (self.home / ".t3/runtime/service-state.json").write_text(json.dumps({"protocol": 4, "activeVersion": OLD}))
+            self.unit = self.home / ".config/systemd/user/t3code.service"
+            self.unit.parent.mkdir(parents=True)
+            self.unit.write_text(f"[Unit]\nDescription=T3 Code server\n[Service]\nEnvironment=T3CODE_HOME={self.home}/.t3\nExecStart={versions}/{OLD}/t3 __service-launcher\n")
+            self.launcher = self.home / ".local/bin/t3"
+            self.launcher.parent.mkdir(parents=True)
+            self.launcher.write_text(f"#!/bin/sh\nexec '{versions}/{OLD}/t3' \"$@\"\n")
+            self.stub("systemctl", f"""case "$2" in start) v=$(sed -n 's#^ExecStart=.*/versions/\\([^/]*\\)/t3.*#\\1#p' "{self.unit}")\n{self.answers()};;
+              stop) rm -f "{self.running}";; show) [ -f "{self.running}" ] && echo 77 || echo 0;; esac""")
+            self.stub("fuser", "exit 1")
+
+    def start(self):
+        subprocess.run(["open", self.old_app] if MAC else ["systemctl", "--user", "start", "x"], env=self.env, check=True)
+
+    def release(self, version, filler=6_000_000):
+        noise = os.urandom(filler)  # large enough to be downloaded as a package
+        if MAC:
+            tree = fake_app(self.root / "made", "TX.app", version, "new.id")
+            (tree / "Contents/noise").write_bytes(noise)
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", tree, self.files / PACKAGE], check=True)
+            shutil.rmtree(self.root / "made")
+        else:
+            with tarfile.open(self.files / PACKAGE, "w:gz") as t:
+                for name, data in (("t3", f"#!/bin/sh\necho {version}\n".encode()), ("noise", noise)):
+                    item = tarfile.TarInfo(f"t3-{version}/{name}")
+                    item.size, item.mode = len(data), 0o755
+                    t.addfile(item, io.BytesIO(data))
+        for name in ("switch-to-tx.sh", "tx_switch.py"):
+            shutil.copy(HERE / name, self.files)
+        (self.files / "tx-release.json").write_text(json.dumps({"version": version, "step": STEP, "unpacked": {PACKAGE: filler}}))
+        self.sums()
+
+    def sums(self, leave_out=()):
+        (self.files / "SHA256SUMS").write_text("".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in sorted(self.files.iterdir()) if f.name not in ("SHA256SUMS", *leave_out)))
+
+    def run(self, *words, answers=("yes",), wrap=None, saved=False, terminal=True, **env):
+        """The command as the owner pastes it: through a pipe. Returns the exit code, keeps the text in self.last."""
+        line = f'/bin/bash "{self.kit}/switch-to-tx.sh" "$@"' if saved else f'set -o pipefail; cat "{HERE}/switch-to-tx.sh" | /bin/bash -s -- "$@"'
+        command = [*(wrap or []), "/bin/bash", "-c", line, "x", *words]
+        if terminal:
+            command = [sys.executable, __file__, "--typed", json.dumps(list(answers)), *command]
+        p = subprocess.run(command, env={**self.env, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90, start_new_session=True)
+        self.last = p.stdout.replace("\r\n", "\n")
+        self.out += f"\n$ {' '.join(words) or '(no words)'} -> {p.returncode}\n{self.last}"
+        return p.returncode
+
+    def now(self):
+        """Which app answers, which one is installed, at which database step."""
+        text = json.loads(self.running.read_text())["serverVersion"] if self.running.exists() else None
+        with contextlib.closing(sqlite3.connect(self.data / "statev2.sqlite")) as c:
+            step = c.execute("select migration_id from effect_sql_migrations").fetchone()[0]
+        if MAC:
+            place = "+".join(sorted(p.name for p in (self.root / "Applications").iterdir()))
+        else:
+            place = "+".join(sorted({re.search(r"versions/([^/]+)/", f.read_text())[1] for f in (self.unit, self.launcher)}))
+        return text, place, step
+
+    old = property(lambda self: self.now() == (OLD, "T3 Code (Beta).app" if MAC else OLD, 161))
+    new = property(lambda self: self.now() == (NEW, "TX.app" if MAC else NEW, STEP))
+    backups = property(lambda self: len(list(self.kit.glob("tx-switch-*"))))
+    got = property(lambda self: [a for a in self.asked if a[0] == PACKAGE])
+
+    def close(self):
+        self.server.shutdown()
+        for pid in subprocess.run(["pgrep", "-f", str(self.root)], capture_output=True, text=True).stdout.split():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid), signal.SIGKILL)
+
+
+TESTS = {}
+def test(f): TESTS[f.__name__.replace("_", " ")] = f; return f
+
+
+@test
+def switches_with_one_yes(w):
+    assert w.run() == 0 and w.new and w.backups == 1
+    assert (w.data / "board/location").read_text() == f"{w.board}\n", "the shared board was not found"
+    assert w.last.count("Type yes") == 1 and "now runs TX" in w.last
+
+@test
+def a_bad_checksum_is_refused_then_works_once_it_is_right(w):
+    good = (w.files / PACKAGE).read_bytes()
+    (w.files / PACKAGE).write_bytes(good[:-9] + b"tampered!")
+    assert w.run() == 1 and w.old and not w.backups and "does not match its checksum" in w.last and "Type yes" not in w.last
+    assert not list(w.kit.glob("release/*.part")) and not (w.kit / "release" / PACKAGE).exists()
+    (w.files / PACKAGE).write_bytes(good)
+    assert w.run() == 0 and w.new
+
+@test
+def a_changed_script_in_the_release_is_refused(w):
+    (w.files / "tx_switch.py").write_text("print('something else')")
+    assert w.run() == 1 and w.old and "tx_switch.py does not match its checksum" in w.last and not (w.kit / "tx_switch.py").exists()
+
+@test
+def a_missing_file_in_the_release_is_refused(w):
+    for name in (PACKAGE, "tx_switch.py", "SHA256SUMS", "tx-release.json"):
+        kept, w.releases[1]["assets"] = w.releases[1]["assets"], [a for a in w.releases[1]["assets"] if a["name"] != name]
+        assert w.run() == 1 and w.old and f"missing: {name}" in w.last, name
+        w.releases[1]["assets"] = kept
+
+@test
+def a_file_without_a_checksum_is_refused(w):
+    w.sums(leave_out=[PACKAGE])
+    assert w.run() == 1 and w.old and "no checksum" in w.last and not w.got
+
+@test
+def no_TX_release_yet(w):
+    w.releases.pop()
+    assert w.run() == 1 and w.old and "There is no TX release yet" in w.last
+    w.releases.clear()
+    assert w.run() == 1 and w.old and "There is no TX release yet" in w.last
+
+@test
+def GitHub_does_not_answer(w):
+    w.up = False
+    assert w.run() == 1 and w.old and "GitHub does not answer" in w.last
+
+@test
+def the_newest_or_the_named_release(w):
+    names = [a["name"] for a in w.releases[1]["assets"]]
+    w.releases.append(w.entry("26.12.1", [n.replace(NEW, "26.12.1") for n in names], "2026-12-22"))
+    w.releases.append({**w.entry("26.12.9", names, "2026-12-31"), "draft": True})
+    assert w.run("check", "--version", "26.11.1") == 1 and "no TX release 26.11.1" in w.last
+    assert w.run("check", "--version", "26.12.1") == 1 and f"no checksum for {PACKAGE.replace(NEW, '26.12.1')}" in w.last
+    assert w.run("--version", "v" + NEW) == 0 and w.new
+
+@test
+def too_little_disk_stops_before_the_download(w):
+    assert w.run(TX_SWITCH_TEST='{"unpacked": 1000000000000000}') == 1 and w.old and not w.got and not w.backups
+    assert "GB free" in w.last and "GB needed" in w.last
+
+@test
+def inside_T3_it_refuses(w):
+    if MAC:
+        line = f'cat "{HERE}/switch-to-tx.sh" | /bin/bash -s -- "$@"; exit ${{PIPESTATUS[1]}}'
+        wrap = ["/bin/bash", "-c", f'exec -a "{w.old_app}/Contents/MacOS/prog" /bin/bash -c \'"$@"; exit $?\' x "$@"', "x"]
+    else:
+        wrap = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=t3code-kit-test-{os.getpid()}-{time.time_ns()}"]
+        # The stand-in for systemctl must not be in the way of the real systemd-run; it talks to the user's own manager.
+        if subprocess.run([*wrap, "true"], capture_output=True).returncode:
+            return "SKIP  no user systemd here"
+        wrap[-1] += "b"
+    assert w.run(wrap=wrap) == 1 and w.old and not w.got and "belongs to T3" in w.last
+    assert w.run("check", wrap=wrap) == 0 and w.old and "belongs to T3" in w.last
+    assert w.run() == 0 and w.new
+    assert w.run("back", wrap=wrap) == 1 and w.new and "plain terminal" in w.last
+
+@test
+def answering_no_changes_nothing(w):
+    for word in ("no", "", "yess"):
+        assert w.run(answers=[word]) == 0 and w.old and not w.backups and "Nothing was changed" in w.last
+    assert len(w.got) == 1, "the package was downloaded again"
+
+@test
+def running_it_twice_is_safe(w):
+    assert w.run() == 0 and w.new
+    settings = (w.kit / "switch.json").read_text()
+    assert w.run() == 0 and w.new and w.backups == 1 and "already on this machine" in w.last and "Type yes" not in w.last
+    assert (w.kit / "switch.json").read_text() == settings
+
+@test
+def back_and_forth(w):
+    assert w.run("back") == 1 and "no switch to undo" in w.last
+    assert w.run() == 0 and w.new
+    (w.data / "settings.json").write_text("changed in TX")
+    assert w.run("back", answers=["no"]) == 1 and w.new
+    assert w.run("back") == 0 and w.old and (w.data / "settings.json").read_text() == "before"
+    assert w.run("back") == 1 and w.old and "no switch to undo" in w.last
+    assert w.run() == 0 and w.new and w.backups == 2
+
+@test
+def back_without_the_internet(w):
+    assert w.run() == 0 and w.new
+    w.up = False
+    assert w.run("back", saved=True) == 0 and w.old and "runs T3 Code again" in w.last
+
+@test
+def back_after_TX_updated_itself(w):
+    assert w.run() == 0
+    if MAC:
+        plist = w.root / "Applications/TX.app/Contents/Info.plist"
+        plist.write_bytes(plistlib.dumps({**plistlib.loads(plist.read_bytes()), "CFBundleShortVersionString": "26.12.3"}))
+    else:
+        for f in (w.unit, w.launcher, w.home / ".t3/runtime/service-state.json"):
+            f.write_text(f.read_text().replace(NEW, "26.12.3"))
+    w.running.write_text(w.running.read_text().replace(NEW, "26.12.3"))
+    assert w.run() == 0 and w.backups == 1 and "already on this machine" in w.last
+    assert w.run("back") == 0 and w.old
+
+@test
+def a_cut_off_download_goes_on(w):
+    w.cut = [2_000_000, 1_000_000]
+    assert w.run() == 0 and w.new and [at for _, at in w.got] == [0, 2_000_000, 3_000_000], w.got
+
+@test
+def a_download_that_keeps_breaking_goes_on_next_time(w):
+    w.cut = [1_000_000] * 5
+    assert w.run() == 1 and w.old and "goes on from there" in w.last
+    assert w.run() == 0 and w.new and w.got[-1][1] == 5_000_000, w.got
+
+@test
+def a_server_that_cannot_go_on_starts_again(w):
+    w.cut, w.ranges = [2_000_000], False
+    assert w.run() == 0 and w.new
+
+@test
+def check_only_looks(w):
+    assert w.run("check", terminal=False) == 0 and w.old and not w.backups and "This was only a look" in w.last
+
+@test
+def without_a_window_to_ask_in_it_refuses(w):
+    assert w.run(terminal=False) == 1 and w.old and not w.asked and "terminal window" in w.last
+
+@test
+def TX_that_fails_brings_T3_Code_back(w):
+    assert w.run(TX_SWITCH_BREAK="prove") == 1 and w.old and "did not go through" in w.last
+    assert w.run() == 0 and w.new
+
+@test
+def a_switch_cut_off_half_way_has_to_go_back_first(w):
+    assert w.run() == 0
+    note = next(w.kit.glob("tx-switch-*/before.json"))
+    note.write_text(json.dumps({k: v for k, v in json.loads(note.read_text()).items() if k != "finished"}))
+    assert w.run() == 1 and "cut off half way" in w.last and w.backups == 1
+    assert w.run("back") == 0 and w.old and w.run() == 0 and w.new
+
+@test
+def a_switch_in_another_window(w):
+    import fcntl
+    w.kit.mkdir()
+    with open(w.kit / "lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        assert w.run() == 1 and w.old and "another window" in w.last
+    assert w.run() == 0 and w.new
+
+@test
+def more_than_one_T3_Code_has_to_be_named(w):
+    if MAC:
+        fake_app(w.root / "Applications", "T3 Code.app", "0.1.18", "other.id")
+        assert w.run() == 1 and "--app" in w.last and w.now()[0] == OLD
+        assert w.run("--app", str(w.old_app)) == 0 and w.now() == (NEW, "T3 Code.app+TX.app", STEP)
+    else:
+        (w.unit.parent / "second.service").write_text(w.unit.read_text())
+        assert w.run() == 1 and "--service" in w.last and w.old
+        assert w.run("--service", "t3code") == 0 and w.new
+
+@test
+def boards(w):
+    second = w.home / "other/board/board.jsonl"
+    second.parent.mkdir(parents=True)
+    second.write_text("{}\n")
+    assert w.run() == 1 and w.old and "--board" in w.last
+    assert w.run("--board", str(w.home / "nowhere")) == 1 and w.old and "no board file" in w.last
+    assert w.run("--board", "none") == 0 and w.new and not (w.data / "board/location").exists()
+
+@test
+def half_a_script_does_nothing(w):
+    text = (HERE / "switch-to-tx.sh").read_bytes()
+    for part in (3, 2, 1.2, 1.01):
+        subprocess.run(["/bin/bash", "-s"], input=text[:int(len(text) / part)], env=w.env, capture_output=True, start_new_session=True)
+        assert w.old and not w.kit.exists(), part
+
+@test
+def nothing_to_switch(w):
+    if MAC:
+        os.rename(w.old_app, w.root / "away.app")
+    else:
+        w.unit.unlink()
+    assert w.run() == 1 and re.search("not installed|No T3 Code service", w.last)
+
+
+def attempt(name):
+    began = time.time()
+    world = World()
+    try:
+        note = TESTS[name](world) or "PASS"
+    except Exception as error:
+        line = error.__traceback__.tb_next.tb_lineno if error.__traceback__.tb_next else 0
+        note = f"FAIL  line {line}: {type(error).__name__} {error}\n   now {world.now()}, downloads {world.got}\n{world.out}\n  "
+    world.close()
+    shutil.rmtree(world.root, ignore_errors=True)
+    return f"{note}  {name} ({time.time() - began:.0f}s)"
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--typed"]:
+        typed(json.loads(sys.argv[2]), sys.argv[3:])
+    chosen = [n for n in TESTS if all(word in n for word in sys.argv[1:])]
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(attempt, chosen))
+    print("\n".join(results))
+    failed = sum(r.startswith("FAIL") for r in results)
+    print(f"{len(results) - failed} of {len(results)} fine on {'a Mac' if MAC else 'Linux'}")
+    sys.exit(1 if failed or not results else 0)
