@@ -41,7 +41,7 @@ const API_KEY_PREFIX =
   /\b(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-(?:live-|test-|proj-|ant-api\d*-)?[A-Za-z0-9_-]{8,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g;
 
 const SENSITIVE_PATH =
-  /(?<![A-Za-z0-9._-])(?:~|(?:\/[A-Za-z0-9._-]+)+)\/(?:\.t3\/userdata(?:\/[^\s"'`\\]*)?|\.ssh\/(?:id_[A-Za-z0-9_.-]+|authorized_keys|known_hosts|config)|\.aws\/credentials|\.gnupg(?:\/[^\s"'`\\]*)?)/g;
+  /(?:(?<![A-Za-z0-9._-])|(?<=(?:^|\s)-[A-Za-z]))(?:~|(?:\/[A-Za-z0-9._-]+)+)\/(?:\.t3\/userdata(?:\/[^\s"'`\\]*)?|\.ssh\/(?:id_[A-Za-z0-9_.-]+|authorized_keys|known_hosts|config)|\.aws\/credentials|\.gnupg(?:\/[^\s"'`\\]*)?)/g;
 
 const REPLACEMENTS = [
   [PRIVATE_KEY_BLOCK, REDACTED],

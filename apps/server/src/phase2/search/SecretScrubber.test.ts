@@ -45,6 +45,8 @@ describe("scrubSecrets", () => {
 
   it("hides private paths, also behind file://", () => {
     assert.strictEqual(scrubSecrets("cat /home/kim/.ssh/id_rsa"), "cat [redacted]");
+    assert.strictEqual(scrubSecrets("ssh -i/home/kim/.ssh/id_rsa x"), "ssh -i[redacted] x");
+    assert.strictEqual(scrubSecrets("ssh -i~/.ssh/id_rsa x"), "ssh -i[redacted] x");
     assert.strictEqual(scrubSecrets("file:///home/kim/.ssh/id_rsa"), "file://[redacted]");
     assert.strictEqual(scrubSecrets("file:///home/kim/.aws/credentials"), "file://[redacted]");
   });
