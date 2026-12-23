@@ -245,9 +245,11 @@ def put_database(src, dst):
     if pathlib.Path(f"{part}-wal").exists():  # the last edits are in a file of their own; take them in
         with contextlib.closing(sqlite3.connect(part, timeout=20)) as c:
             c.execute("pragma wal_checkpoint(truncate)")
-    if pathlib.Path(f"{part}-wal").exists():
-        raise Stop("the last edits of the backup could not be taken in")
-    pathlib.Path(f"{part}-shm").unlink(missing_ok=True)
+    for tail in ("-wal", "-shm"):  # the SQLite of macOS leaves both behind, the first one empty
+        left = pathlib.Path(f"{part}{tail}")
+        if tail == "-wal" and left.exists() and left.stat().st_size:
+            raise Stop("the last edits of the backup could not be taken in")
+        left.unlink(missing_ok=True)
     os.replace(part, dst)
 
 
@@ -664,6 +666,8 @@ def go_back(backup, agreed=True):
         if read_note(backup).get("undone"):
             say(f"T3 Code is back in its place with its chats, but it does not answer yet. Wait a few minutes, or start it: {BOX.start_by_hand}")
         else:
+            if (s := served()) and is_tx(s[0]):
+                say("TX is still open. Close it yourself")
             say(f"T3 Code is not running yet. If the disk is full, free some space. Then run: {undo(backup)}")
         raise SystemExit(1) from None
 
@@ -689,7 +693,7 @@ def put_back(backup, agreed=True):
     write_note(backup, was)  # first, because from here nothing may be running
     BOX.stop(force=True)
     aside = max(backup.glob("from-tx-*"), default=None)
-    if not aside or DB.exists() or not pathlib.Path(f"{DB}-wal").exists():  # else a cut left the second file of its chats here
+    if not aside or DB.exists() or not pathlib.Path(f"{DB}-wal").exists() or (aside / f"{DB.name}-wal").exists():  # else a cut left the second file of its chats here
         while (aside := backup / f"from-tx-{time.strftime('%Y%m%d-%H%M%S')}").exists():
             time.sleep(0.2)
     move_database(DB, aside / DB.name)

@@ -54,6 +54,7 @@ def typed(answers, command):
 def database(file, projects):
     file.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(file)) as c:
+        c.execute("pragma journal_mode=wal")  # as the real one
         c.executescript("""create table effect_sql_migrations(migration_id int); insert into effect_sql_migrations values(161);
           create table projection_projects(workspace_root, deleted_at);
           create table orchestration_v2_projection_threads(thread_id, title, deleted_at); insert into orchestration_v2_projection_threads values('a','A',null);

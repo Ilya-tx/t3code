@@ -264,10 +264,14 @@ try {
     }),
   );
   const runSwitch = async (name, extra = {}) => {
-    const swap = NodeChildProcess.spawn("python3", [NodePath.join(here, "tx_switch.py"), "go"], {
-      env: { ...process.env, TX_SWITCH_CONFIG: config, ...extra },
-      stdio: "inherit",
-    });
+    const swap = NodeChildProcess.spawn(
+      "/usr/bin/python3",
+      [NodePath.join(here, "tx_switch.py"), "go"],
+      {
+        env: { ...process.env, TX_SWITCH_CONFIG: config, ...extra },
+        stdio: "inherit",
+      },
+    );
     const swapped = new Promise((resolve) => swap.on("exit", resolve));
     const watch = setInterval(() => {
       if (dialogOpen()) {
@@ -312,17 +316,12 @@ try {
   quit("com.t3tools.t3code");
   await sleep(6000);
   const unpacked = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tx-check-"));
-  const versions = [first, second].map((version) => {
-    const zip = `TX-${version}-${process.env.ARCH ?? "arm64"}.zip`;
-    const folder = NodePath.join(unpacked, version);
-    NodeFS.mkdirSync(folder);
-    const packed = NodePath.join(builds, `app-${version}`, zip);
-    NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, folder]);
-    return NodePath.join(folder, "TX.app");
-  });
+  const zip = `TX-${first}-${process.env.ARCH ?? "arm64"}.zip`;
+  const packed = NodePath.join(builds, `app-${first}`, zip);
+  NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, unpacked]);
   closeQuestion();
   newKey();
-  allowAlways([oldApp, versions[0]]);
+  allowAlways([oldApp, NodePath.join(unpacked, "TX.app")]);
   NodeFS.rmSync(unpacked, { recursive: true });
   NodeFS.rmSync(NodePath.join(home, ".t3/userdata/connection-catalog.json"), { force: true });
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);

@@ -147,6 +147,9 @@ jobs:
           df -h /
       - name: Switch, compare, update
         run: node scripts/fork/mac-check.mjs builds shots
+      - name: Test the switch with the Python of macOS
+        if: always()
+        run: /usr/bin/python3 scripts/fork/switch-to-tx.test.py
       # An Intel Mac cannot open this one. It is kept for a supervised first start elsewhere.
       - name: Build the Apple silicon app on an Intel Mac
         if: runner.arch == 'X64' && inputs.builds_from == ''
