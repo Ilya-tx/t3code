@@ -5,6 +5,7 @@
 
 On Linux it plays the service, on a Mac the app. Everything lies in a temp folder: no real home, app,
 service, keychain or network. No program is ever run from inside the made-up apps.
+The runs cannot reach the real app or service either, and they end when the tests are cut off.
 """
 import contextlib, hashlib, http.server, io, json, os, pathlib, platform, plistlib, pty, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,20 @@ HERE = pathlib.Path(__file__).resolve().parent
 MAC = platform.system() == "Darwin"
 OLD, NEW, STEP = "0.1.17", "26.12.2", 181
 PACKAGE = f"TX-{NEW}-arm64.zip" if MAC else f"t3-{NEW}-linux-x64.tar.gz"
+
+# What the tests and all they start may not do on a Mac: open, control or stop anything of the person at it.
+BOX = """(version 1) (allow default) (deny appleevent-send) (deny signal) (allow signal (target same-sandbox))
+  (deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl") (literal "/usr/bin/security"))
+  (allow process-exec (literal "/bin/ps") (with no-sandbox))
+  (deny file-read* file-write* (subpath "HOME/.t3")) (deny file-write* (subpath "/Applications") (subpath "HOME/Applications") (subpath "HOME/Library"))"""
+
+
+def out_of_reach(env):
+    """Without its stand-ins a run would find the real tools. They must not work for it."""
+    for tool, *words in (["/usr/bin/osascript", "-e", "1"], ["/usr/bin/open", "-h"]) if MAC else ([shutil.which("systemctl"), "--user", "show", "-p", "Version"],):
+        with contextlib.suppress(PermissionError):
+            if tool and subprocess.run([tool, *words], env=env, capture_output=True).returncode == 0:
+                raise SystemExit(f"These tests could reach the real apps and services of this computer with {tool}.")
 
 
 def typed(answers, command):
@@ -62,6 +77,8 @@ class World:
 
     def __init__(self):
         self.root = pathlib.Path(tempfile.mkdtemp(prefix="txkit-")).resolve()
+        # However the tests end, what they started ends with them: this waits for the pipe to close.
+        self.guard = subprocess.Popen(["/bin/sh", "-c", 'read -r _; for i in 1 2 3 4 5; do pkill -9 -f "$0/"; sleep 0.2; done', self.root], stdin=subprocess.PIPE, start_new_session=True)
         self.home, self.bin, self.files = self.root / "home", self.root / "bin", self.root / "github"
         self.kit, self.data = self.home / ".t3-switch", self.home / ".t3/userdata"
         for d in (self.home, self.bin, self.files):
@@ -128,13 +145,10 @@ class World:
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
                     "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "closing": 2, "test_backup": False})}
         if not MAC:
-            # Without its stand-in, a run that was cut off would find the real systemctl. It gets no way to the
-            # real services, and the stand-in has a name that no real service has.
+            # No way to the real services; the stand-in also has a name that no real service has.
             nowhere = self.root / "no-systemd"
             self.env.update(XDG_RUNTIME_DIR=str(nowhere), DBUS_SESSION_BUS_ADDRESS=f"unix:path={nowhere}")
-            real = shutil.which("systemctl")
-            if real and subprocess.run([real, "--user", "show", "-p", "Version"], env=self.env, capture_output=True).returncode == 0:
-                raise SystemExit("These tests could reach the real services of this computer.")
+        out_of_reach(self.env)
         self.start()
 
     def entry(self, version, names, day):
@@ -218,8 +232,8 @@ class World:
 
     def run(self, *words, answers=("yes",), wrap=None, saved=False, terminal=True, **env):
         """The command as the owner pastes it: through a pipe. Returns the exit code, keeps the text in self.last."""
-        line = f'/bin/bash "{self.kit}/switch-to-tx.sh" "$@"' if saved else f'set -o pipefail; cat "{HERE}/switch-to-tx.sh" | /bin/bash -s -- "$@"'
-        command = [*(wrap or []), "/bin/bash", "-c", line, "x", *words]
+        line = f'/bin/bash "{self.kit}/switch-to-tx.sh" "$@"' if saved else f'set -o pipefail; cat "{HERE}/switch-to-tx.sh" | (exec -a "$0" /bin/bash -s -- "$@")'
+        command = [*(wrap or []), "/bin/bash", "-c", line, f"{self.root}/run", *words]
         if terminal:
             command = [sys.executable, __file__, "--typed", json.dumps(list(answers)), *command]
         p = subprocess.run(command, env={**self.env, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90, start_new_session=True)
@@ -258,6 +272,7 @@ class World:
 
     def close(self):
         self.server.shutdown()
+        self.guard.communicate()
         for pid in subprocess.run(["pgrep", "-f", str(self.root)], capture_output=True, text=True).stdout.split():
             with contextlib.suppress(OSError):
                 os.kill(int(pid), signal.SIGKILL)
@@ -758,6 +773,24 @@ def half_a_script_does_nothing(w):
         assert w.old and not w.kit.exists(), part
 
 @test
+def tests_that_are_cut_off_leave_nothing_running(w):
+    inner = w.root / "inner"
+    inner.mkdir()
+    running = lambda: subprocess.run(["pgrep", "-f", f"{inner}/"], capture_output=True, text=True).stdout.split()
+    for wait in (0, 1, 2.5):
+        p = subprocess.Popen([sys.executable, __file__, "a chat started while unpacking"], env={**os.environ, "TMPDIR": str(inner)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(200):
+            if running():
+                break
+            time.sleep(0.1)
+        time.sleep(wait)
+        assert running(), "nothing was running"
+        p.kill()
+        p.wait()
+        time.sleep(2)
+        assert not running(), f"still running after {wait} s"
+
+@test
 def nothing_to_switch(w):
     if MAC:
         os.rename(w.old_app, w.root / "away.app")
@@ -786,6 +819,9 @@ def attempt(name):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--typed"]:
         typed(json.loads(sys.argv[2]), sys.argv[3:])
+    if MAC and "TX_KIT_BOX" not in os.environ:
+        profile = BOX.replace("HOME", os.path.expanduser("~"))
+        os.execve("/usr/bin/sandbox-exec", ["sandbox-exec", "-p", profile, sys.executable, *sys.argv], {**os.environ, "TX_KIT_BOX": "1"})
     chosen = [n for n in TESTS if all(word in n for word in sys.argv[1:])]
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(attempt, chosen))
