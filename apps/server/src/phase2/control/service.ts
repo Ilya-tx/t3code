@@ -548,6 +548,13 @@ const make = Effect.gen(function* () {
           return decoded.value;
         }
 
+        if (input.parentThreadId === input.childThreadId) {
+          return yield* new AuthorityDeniedError({
+            action: "registerParentEdge",
+            reason: "A thread cannot be its own parent.",
+            threadId: input.parentThreadId,
+          });
+        }
         const callerParentEdge = yield* findParentEdgeForChild(input.parentThreadId);
         let authorityToPersist = derivedAuthority;
         if (callerParentEdge !== undefined) {

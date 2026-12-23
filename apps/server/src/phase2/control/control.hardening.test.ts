@@ -1813,70 +1813,86 @@ describe("Phase 2 Pod A — Hardening Regression Suite", () => {
       }).pipe(Effect.provide(makeControlLayer())),
   );
 
-  it.effect("refuses registering a two-step or three-step parent edge loop", () =>
-    Effect.gen(function* () {
-      const control = yield* ControlService.TaskControlService;
+  it.effect(
+    "refuses a thread as its own parent, and two-step and three-step loops of parents",
+    () =>
+      Effect.gen(function* () {
+        const control = yield* ControlService.TaskControlService;
 
-      // Two-step loop: A -> B followed by B -> A.
-      const a = ThreadId.make("thread-loop-2-a");
-      const b = ThreadId.make("thread-loop-2-b");
-      yield* control.registerParentEdge({
-        edgeId: ParentEdgeId.make("edge-loop-2-ab"),
-        parentThreadId: a,
-        childThreadId: b,
-        explicitWorkspaceGrants: ["/repo"],
-        worktreeLease: "/repo",
-        childCeiling: "auto",
-        activeGuardPolicy: "allow",
-      });
-      const twoStepErr = yield* control
-        .registerParentEdge({
-          edgeId: ParentEdgeId.make("edge-loop-2-ba"),
-          parentThreadId: b,
-          childThreadId: a,
+        // Two-step loop: A -> B followed by B -> A.
+        const a = ThreadId.make("thread-loop-2-a");
+        const b = ThreadId.make("thread-loop-2-b");
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-loop-2-ab"),
+          parentThreadId: a,
+          childThreadId: b,
           explicitWorkspaceGrants: ["/repo"],
           worktreeLease: "/repo",
           childCeiling: "auto",
           activeGuardPolicy: "allow",
-        })
-        .pipe(Effect.flip);
-      assert.strictEqual(twoStepErr._tag, "AuthorityDeniedError");
+        });
+        const twoStepErr = yield* control
+          .registerParentEdge({
+            edgeId: ParentEdgeId.make("edge-loop-2-ba"),
+            parentThreadId: b,
+            childThreadId: a,
+            explicitWorkspaceGrants: ["/repo"],
+            worktreeLease: "/repo",
+            childCeiling: "auto",
+            activeGuardPolicy: "allow",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(twoStepErr._tag, "AuthorityDeniedError");
 
-      // Three-step loop: X -> Y -> Z followed by Z -> X.
-      const x = ThreadId.make("thread-loop-3-x");
-      const y = ThreadId.make("thread-loop-3-y");
-      const z = ThreadId.make("thread-loop-3-z");
-      yield* control.registerParentEdge({
-        edgeId: ParentEdgeId.make("edge-loop-3-xy"),
-        parentThreadId: x,
-        childThreadId: y,
-        explicitWorkspaceGrants: ["/repo"],
-        worktreeLease: "/repo",
-        childCeiling: "auto",
-        activeGuardPolicy: "allow",
-      });
-      yield* control.registerParentEdge({
-        edgeId: ParentEdgeId.make("edge-loop-3-yz"),
-        parentThreadId: y,
-        childThreadId: z,
-        explicitWorkspaceGrants: ["/repo"],
-        worktreeLease: "/repo",
-        childCeiling: "auto",
-        activeGuardPolicy: "allow",
-      });
-      const threeStepErr = yield* control
-        .registerParentEdge({
-          edgeId: ParentEdgeId.make("edge-loop-3-zx"),
-          parentThreadId: z,
-          childThreadId: x,
+        // Three-step loop: X -> Y -> Z followed by Z -> X.
+        const x = ThreadId.make("thread-loop-3-x");
+        const y = ThreadId.make("thread-loop-3-y");
+        const z = ThreadId.make("thread-loop-3-z");
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-loop-3-xy"),
+          parentThreadId: x,
+          childThreadId: y,
           explicitWorkspaceGrants: ["/repo"],
           worktreeLease: "/repo",
           childCeiling: "auto",
           activeGuardPolicy: "allow",
-        })
-        .pipe(Effect.flip);
-      assert.strictEqual(threeStepErr._tag, "AuthorityDeniedError");
-    }).pipe(Effect.provide(makeControlLayer())),
+        });
+        yield* control.registerParentEdge({
+          edgeId: ParentEdgeId.make("edge-loop-3-yz"),
+          parentThreadId: y,
+          childThreadId: z,
+          explicitWorkspaceGrants: ["/repo"],
+          worktreeLease: "/repo",
+          childCeiling: "auto",
+          activeGuardPolicy: "allow",
+        });
+        const threeStepErr = yield* control
+          .registerParentEdge({
+            edgeId: ParentEdgeId.make("edge-loop-3-zx"),
+            parentThreadId: z,
+            childThreadId: x,
+            explicitWorkspaceGrants: ["/repo"],
+            worktreeLease: "/repo",
+            childCeiling: "auto",
+            activeGuardPolicy: "allow",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(threeStepErr._tag, "AuthorityDeniedError");
+
+        const own = ThreadId.make("thread-loop-1");
+        const ownErr = yield* control
+          .registerParentEdge({
+            edgeId: ParentEdgeId.make("edge-loop-1"),
+            parentThreadId: own,
+            childThreadId: own,
+            explicitWorkspaceGrants: ["/repo"],
+            worktreeLease: "/repo",
+            childCeiling: "auto",
+            activeGuardPolicy: "allow",
+          })
+          .pipe(Effect.flip);
+        assert.strictEqual(ownErr._tag, "AuthorityDeniedError");
+      }).pipe(Effect.provide(makeControlLayer())),
   );
 
   it.effect(
