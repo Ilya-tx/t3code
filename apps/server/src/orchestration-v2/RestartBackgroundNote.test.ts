@@ -504,4 +504,36 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
     }),
     { retryTaskIds: new Set([taskB, taskC]), delayMs: 30_000 },
   );
+
+  // Cross-parent coalesced attempts count toward a contributing task's retry limit regardless of wake parentRunId.
+  const otherParentId = RunId.make("run:other-parent");
+  const crossAttempt1 = deliveryRun(7);
+  const crossAttempt2 = deliveryRun(8);
+  const crossAttempt3 = deliveryRun(9);
+  const crossMessages = [
+    deliveryMessage(7, 1, [taskA, taskB]),
+    {
+      id: MessageId.make("message:8"),
+      delegatedCompletion: { parentRunId: otherParentId, generation: 1, taskIds: [taskB] },
+    },
+    deliveryMessage(9, 2, [taskA, taskB]),
+  ];
+  assert.deepEqual(
+    delegatedDeliveryStartRetry(crossAttempt2, otherParentId, [taskB], {
+      runs: [parent, crossAttempt1, crossAttempt2],
+      messages: crossMessages,
+      providerTurns: [],
+      turnItems: [errorItem(crossAttempt2.id, "provider_error")],
+    }),
+    { retryTaskIds: new Set([taskB]), delayMs: 30_000 },
+  );
+  assert.deepEqual(
+    delegatedDeliveryStartRetry(crossAttempt3, parent.id, [taskA, taskB], {
+      runs: [parent, crossAttempt1, crossAttempt2, crossAttempt3],
+      messages: crossMessages,
+      providerTurns: [],
+      turnItems: [errorItem(crossAttempt3.id, "provider_error")],
+    }),
+    { retryTaskIds: new Set([taskA]), delayMs: 30_000 },
+  );
 });

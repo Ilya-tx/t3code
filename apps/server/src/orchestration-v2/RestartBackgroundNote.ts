@@ -606,9 +606,14 @@ export function delegatedDeliveryStartRetry(
   ) {
     return;
   }
+  const deliveryTaskIdSet = new Set(deliveryTaskIds);
   const messageTaskIdsById = new Map<MessageId, ReadonlySet<NodeId>>();
   for (const message of projection.messages) {
-    if (message.delegatedCompletion?.parentRunId === parentRunId) {
+    if (
+      message.delegatedCompletion !== undefined &&
+      (message.delegatedCompletion.parentRunId === parentRunId ||
+        message.delegatedCompletion.taskIds.some((taskId) => deliveryTaskIdSet.has(taskId)))
+    ) {
       messageTaskIdsById.set(message.id, new Set(message.delegatedCompletion.taskIds));
     }
   }
