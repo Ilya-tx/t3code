@@ -286,13 +286,15 @@ const make = Effect.gen(function* () {
                   sql
                     .withTransaction(
                       Effect.gen(function* () {
-                        yield* sql`
+                        const freed = yield* sql`
                           DELETE FROM phase2_event_dedupe
                           WHERE task_id = ${input.taskId}
                             AND event_id = ${input.eventId}
                             AND state = 'ENQUEUED'
+                          RETURNING event_id
                         `;
-                        if (input.coalesceKey !== undefined) {
+                        // A newer event that took over also owns the ones coalesced since.
+                        if (freed.length > 0 && input.coalesceKey !== undefined) {
                           yield* sql`
                             DELETE FROM phase2_event_dedupe
                             WHERE task_id = ${input.taskId}

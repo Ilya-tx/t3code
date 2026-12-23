@@ -384,6 +384,57 @@ describe("AutomationTriggerService regression suite", () => {
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
+  it.effect("a late failure leaves the events a newer one has taken over", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+      const sql = yield* SqlClient.SqlClient;
+      const taskId = ScheduledTaskId.make("task:coalesce-late-failure");
+      yield* seedTask({ taskId, enabled: true });
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let calls = 0;
+      const scheduledLayer = Layer.succeed(ScheduledTaskService.ScheduledTaskService, {
+        runNow: () => {
+          calls += 1;
+          return calls > 1
+            ? Effect.void
+            : Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(Effect.fail(new Error("The run failed.") as never)),
+              );
+        },
+      } as unknown as ScheduledTaskService.ScheduledTaskService["Service"]);
+      const automationLayer = AutomationService.layer.pipe(
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+
+      yield* Effect.gen(function* () {
+        const automation = yield* AutomationService.AutomationTriggerService;
+        const send = (event: string) =>
+          Effect.gen(function* () {
+            return yield* automation.ingestEvent({
+              taskId,
+              eventId: AutomationEventId.make(event),
+              source: "ci",
+              coalesceKey: "branch:main",
+              occurredAt: DateTime.formatIso(yield* DateTime.now),
+            });
+          });
+        const first = yield* send("evt:late-1").pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("61 seconds");
+        expect((yield* send("evt:late-2")).outcome).toBe("ENQUEUED_SUPERVISED_TASK");
+        yield* TestClock.adjust("1 second");
+        expect((yield* send("evt:late-3")).outcome).toBe("COALESCED");
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(first);
+        yield* TestClock.adjust("60 seconds");
+        expect((yield* send("evt:late-3")).outcome).toBe("DEDUPED");
+        expect(calls).toBe(2);
+      }).pipe(Effect.provide(Layer.mergeAll(automationLayer, scheduledLayer)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
   it.effect(
     "preserves source and payloadSummary on ingestEvent without mutating job memory and rolls back context on failed dispatch",
     () =>
