@@ -3,6 +3,7 @@ import * as NodePath from "node:path";
 
 import type { GuardFile, GuardMatch, GuardRule, GuardSeat } from "@t3tools/contracts";
 import {
+  guardCommandMaybeWrites,
   guardCommandSegments,
   type GuardCall,
   type GuardDecision,
@@ -232,10 +233,12 @@ function seatLock(
   ) {
     return { what: "command", detail: "This seat may not run that command." };
   }
+  const maybe = guardCommandMaybeWrites(call.command ?? "");
+  const writePaths = (call.writePaths ?? []).filter((path) => !maybe.has(path));
   if (
     seat.write === "deny" &&
-    (call.writePaths?.length ?? 0) > 0 &&
-    !areWritesAllowed(seat, call, places)
+    writePaths.length > 0 &&
+    !areWritesAllowed(seat, { ...call, writePaths }, places)
   ) {
     return { what: "write", detail: "This seat writes no files." };
   }

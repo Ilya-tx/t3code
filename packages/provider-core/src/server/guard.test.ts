@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { guardCommandPrograms, guardCommandSegments, guardCommandWrites } from "./guard.ts";
+import {
+  guardCommandMaybeWrites,
+  guardCommandPrograms,
+  guardCommandSegments,
+  guardCommandWrites,
+} from "./guard.ts";
 
 describe("guardCommandSegments", () => {
   it.each<[string, ReadonlyArray<string>]>([
@@ -43,10 +48,25 @@ describe("guardCommandWrites", () => {
     ["echo x >| /etc/hosts", ["/etc/hosts"]],
     ["echo x >&2; echo y 2>&1; echo z >&-", []],
     ['ssh host "echo x > /etc/passwd" && ls', ["/etc/passwd"]],
-    ['ssh host "echo x > /etc/passwd" && echo "done"', ["/etc/passwd && echo done", "/etc/passwd"]],
+    ['ssh host "echo x > /etc/passwd" && echo "done"', ["/etc/passwd"]],
+    ['sh -c "echo x > /etc/passwd";echo"ok"', ["/etc/passwd"]],
+    ['echo "a -> b" && echo secret > /etc/passwd && echo "ok"', ["/etc/passwd", "b"]],
+    ["echo \"it's\" > /etc/passwd; echo 'x'", ["/etc/passwd"]],
     ['bash -c "echo x > \\"/etc/passwd\\""', ["/etc/passwd"]],
     ["echo x > /dev/null", []],
   ])("extracts redirect targets from %j", (command, writes) => {
     expect(guardCommandWrites(command)).toEqual(writes);
+  });
+});
+
+describe("guardCommandMaybeWrites", () => {
+  it.each<[string, ReadonlyArray<string>]>([
+    ['git log --format="%h -> %s"', ["%s"]],
+    ["jq '.count > 0' stats.json > out.json", ["0"]],
+    ['git push origin "a > b"', ["b"]],
+    ['echo "a > b" > b', []],
+    ['sudo bash -c "echo x > /etc/passwd"', []],
+  ])("tells text from redirects in %j", (command, maybe) => {
+    expect([...guardCommandMaybeWrites(command)]).toEqual(maybe);
   });
 });

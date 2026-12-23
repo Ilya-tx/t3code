@@ -134,7 +134,8 @@ export function antigravityGuardCall(
       command,
       ...(cwd === undefined ? {} : { cwd }),
       // The title may name an MCP tool, so the rules for its name and files apply as well.
-      ...(mcp === undefined ? {} : { ...mcp, paths: mcpPaths }),
+      ...mcp,
+      ...(mcp?.mcpServer === undefined ? {} : { paths: mcpPaths }),
       writePaths: guardCommandWrites(command),
       raw,
     };

@@ -174,34 +174,61 @@ export const guardCommandPrograms = (command: string): ReadonlyArray<string> =>
   });
 
 const QUOTED_OR_ESCAPED = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/gu;
-const REDIRECT =
-  /(&>>?|>>\|?|>\||>&|>)[ \t]*((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s<>|;&()'"\\])+)/gu;
+const QUOTED_OR_REDIRECT =
+  /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\[\s\S]|(&>>?|>>\|?|>\||>&|>)[ \t]*((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s<>|;&()'"\\])+)/gu;
 
-/** The word a shell makes of `raw`, without the escaped quotes of a command inside a command. */
+const unescapeQuoted = (text: string) => text.replaceAll(/\\(["\\$`])/gu, "$1");
+
+/** The word a shell makes of `raw`. */
 const shellWord = (raw: string) =>
-  raw
-    .replaceAll(
-      QUOTED_OR_ESCAPED,
-      (_, single?: string, double?: string, escaped?: string) =>
-        single ?? double?.replaceAll(/\\(["\\$`])/gu, "$1") ?? (escaped === "\n" ? "" : escaped!),
-    )
-    .replaceAll(/^["']+|["']+$/gu, "");
+  raw.replaceAll(
+    QUOTED_OR_ESCAPED,
+    (_, single?: string, double?: string, escaped?: string) =>
+      single ??
+      (double === undefined ? (escaped === "\n" ? "" : escaped!) : unescapeQuoted(double)),
+  );
+
+/** Files the command redirects into itself, and those only the text in its quotes would. */
+function redirects(command: string): { readonly own: Set<string>; readonly quoted: Set<string> } {
+  const own = new Set<string>();
+  const quoted = new Set<string>();
+  for (const [, single, double, operator, raw] of command.matchAll(QUOTED_OR_REDIRECT)) {
+    const inner = single ?? (double === undefined ? undefined : unescapeQuoted(double));
+    if (inner !== undefined) {
+      const within = redirects(inner);
+      for (const path of [...within.own, ...within.quoted]) quoted.add(path);
+    } else if (raw !== undefined) {
+      const path = shellWord(raw);
+      if (path === "" || path === "/dev/null") continue;
+      if (operator === ">&" && /^(?:\d+-?|-)$/u.test(path)) continue;
+      own.add(path);
+    }
+  }
+  return { own, quoted };
+}
 
 /**
- * Files a shell command redirects output into. The rest of its words may be a pattern, a message
- * or an excluded name as easily as a file, so only `command` rules test them.
+ * Files a shell command redirects output into, those a quoted command inside it names as well. The
+ * rest of its words may be a pattern, a message or an excluded name as easily as a file, so only
+ * `command` rules test them.
  */
-export const guardCommandWrites = (command: string): ReadonlyArray<string> => [
-  ...new Set(
-    [...command.matchAll(REDIRECT)].flatMap(([, operator, raw = ""]) => {
-      const word = shellWord(raw);
-      if (operator === ">&" && /^(?:\d+-?|-)$/u.test(word)) return [];
-      // In `ssh host "echo > /etc/hosts" && echo "done"` the quote after the path ends the command.
-      const beforeQuote = /\s/u.test(word) ? /^[^'"\\]+(?=['"])/u.exec(raw)?.[0] : undefined;
-      return [word, beforeQuote ?? ""].filter((path) => path !== "" && path !== "/dev/null");
-    }),
-  ),
-];
+export const guardCommandWrites = (command: string): ReadonlyArray<string> => {
+  const { own, quoted } = redirects(command);
+  return [...new Set([...own, ...quoted])];
+};
+
+const RUNS_QUOTED_TEXT = /(?:^|[\s/;&|(`])(?:(?:ba|z|da|k|c|fi|s)?sh|eval)\s/u;
+
+/**
+ * The redirects of `guardCommandWrites` that may be plain text, such as the arrow in
+ * `git log --format="%h -> %s"`. None when a shell may run what the quotes hold.
+ */
+export const guardCommandMaybeWrites = (command: string): ReadonlySet<string> =>
+  RUNS_QUOTED_TEXT.test(command)
+    ? new Set()
+    : (({ own, quoted }) => new Set([...quoted].filter((path) => !own.has(path))))(
+        redirects(command),
+      );
 
 const recordOf = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value) ? { ...value } : {};

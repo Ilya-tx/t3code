@@ -304,6 +304,22 @@ describe("evaluateGuard", () => {
       ),
       "deny seat:readonly:write",
     );
+    for (const [cmd, paths, expected] of [
+      ['git log --format="%h -> %s"', ["%s"], "allow"],
+      ["jq '.count > 0' stats.json", ["0"], "allow"],
+      [
+        'bash -c "echo x > /home/u/work/app.ts"',
+        ["/home/u/work/app.ts"],
+        "deny seat:readonly:write",
+      ],
+      [
+        'echo "a > b" > /home/u/work/app.ts',
+        ["/home/u/work/app.ts", "b"],
+        "deny seat:readonly:write",
+      ],
+    ] as const) {
+      assert.equal(evalWriteCmd("readonly", cmd, paths), expected);
+    }
     assert.equal(
       evalWriteCmd("patcher", "apply_patch patch.diff", ["/home/u/work/app.ts"]),
       "deny seat:patcher:write",

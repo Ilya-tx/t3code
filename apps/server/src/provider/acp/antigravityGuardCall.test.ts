@@ -183,4 +183,13 @@ describe("antigravityGuardCall", () => {
   ])("reads %s", (_name, toolCall, expected) => {
     expect(callOf(toolCall)).toMatchObject(expected);
   });
+
+  it("does not take the folder a command runs in for a file it names", () => {
+    const call = callOf({
+      kind: "execute",
+      title: "Running run_command",
+      rawInput: { CommandLine: "ls", Cwd: "/repo/.env-fixtures" },
+    });
+    expect(call.paths).toBeUndefined();
+  });
 });
