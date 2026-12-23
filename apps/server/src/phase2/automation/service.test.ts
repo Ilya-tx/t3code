@@ -6,6 +6,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -317,6 +318,70 @@ describe("AutomationTriggerService regression suite", () => {
         `;
         expect(dedupeRows).toEqual([]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("clears coalesced events recorded during a failed dispatch so retries can run", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(BASE_TIME));
+      const sql = yield* SqlClient.SqlClient;
+      const taskId = ScheduledTaskId.make("task:coalesce-rollback");
+      const nowIso = DateTime.formatIso(BASE_TIME);
+      yield* seedTask({ taskId, enabled: true });
+
+      const runNowStarted = yield* Deferred.make<void>();
+      const releaseRunNow = yield* Deferred.make<void>();
+      let calls = 0;
+      const scheduledLayer = Layer.succeed(ScheduledTaskService.ScheduledTaskService, {
+        runNow: () => {
+          calls += 1;
+          if (calls === 1) {
+            return Deferred.succeed(runNowStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseRunNow)),
+              Effect.andThen(Effect.fail(new Error("Schedule task is already running.") as never)),
+            );
+          }
+          return Effect.void;
+        },
+      } as unknown as ScheduledTaskService.ScheduledTaskService["Service"]);
+      const automationLayer = AutomationService.layer.pipe(
+        Layer.provideMerge(Layer.succeed(SqlClient.SqlClient, sql)),
+      );
+
+      yield* Effect.gen(function* () {
+        const automation = yield* AutomationService.AutomationTriggerService;
+        const firstFiber = yield* automation
+          .ingestEvent({
+            taskId,
+            eventId: AutomationEventId.make("evt:rollback-1"),
+            source: "ci",
+            coalesceKey: "branch:main",
+            occurredAt: nowIso,
+          })
+          .pipe(Effect.flip, Effect.forkChild);
+
+        yield* Deferred.await(runNowStarted);
+        const coalesced = yield* automation.ingestEvent({
+          taskId,
+          eventId: AutomationEventId.make("evt:rollback-2"),
+          source: "ci",
+          coalesceKey: "branch:main",
+          occurredAt: nowIso,
+        });
+        expect(coalesced.outcome).toBe("COALESCED");
+
+        yield* Deferred.succeed(releaseRunNow, undefined);
+        expect((yield* Fiber.join(firstFiber))._tag).toBe("AutomationDisabledError");
+
+        const retried = yield* automation.ingestEvent({
+          taskId,
+          eventId: AutomationEventId.make("evt:rollback-2"),
+          source: "ci",
+          coalesceKey: "branch:main",
+          occurredAt: nowIso,
+        });
+        expect(retried.outcome).toBe("ENQUEUED_SUPERVISED_TASK");
+      }).pipe(Effect.provide(Layer.mergeAll(automationLayer, scheduledLayer)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect(

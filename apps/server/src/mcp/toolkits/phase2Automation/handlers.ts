@@ -35,7 +35,11 @@ const assertCallerWithinTaskLimits = Effect.fn(
   "Phase2AutomationHandlers.assertCallerWithinTaskLimits",
 )(function* (
   taskId: ScheduledTaskId,
-  options: { readonly allowMissingTask?: boolean; readonly localMemory?: boolean } = {},
+  options: {
+    readonly allowMissingTask?: boolean;
+    readonly localMemory?: boolean;
+    readonly forbidSelfIngest?: boolean;
+  } = {},
 ) {
   const caller = yield* loadCaller();
   // The ordinary write gate admits full-access links. Job notes stay on their own host.
@@ -66,6 +70,17 @@ const assertCallerWithinTaskLimits = Effect.fn(
     return yield* new OrchestratorMcpFailure({
       code: "task_not_found",
       message: `Scheduled task ${taskId} was not found.`,
+    });
+  }
+
+  if (
+    options.forbidSelfIngest &&
+    task.thread_id !== null &&
+    caller.scope.thread?.threadId === task.thread_id
+  ) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "A thread cannot ingest events into a task bound to itself.",
     });
   }
 
@@ -118,6 +133,7 @@ const handlers = {
       Effect.gen(function* () {
         yield* assertCallerWithinTaskLimits(input.taskId, {
           allowMissingTask: input.action !== "disable",
+          forbidSelfIngest: input.action === "ingest",
         });
         const automation = yield* AutomationService.AutomationTriggerService;
         if (input.action === "disable") {

@@ -940,17 +940,17 @@ export const layer = Layer.effect(
       );
 
     // Independent test harnesses may omit phase2 tables; skip cleanup when the table is absent.
-    const hasPhase2JobMemoriesTable = () =>
+    const hasPhase2Table = (table: "phase2_job_memories" | "phase2_event_dedupe") =>
       sql<{ readonly name: string }>`
         SELECT name FROM sqlite_schema
-        WHERE type = 'table' AND name = 'phase2_job_memories'
+        WHERE type = 'table' AND name = ${table}
         LIMIT 1
       `.pipe(Effect.map((rows) => rows.length > 0));
 
     const deleteTaskMemory = Effect.fn("ScheduledTaskService.deleteTaskMemory")(function* (
       id: ScheduledTaskId,
     ) {
-      if (yield* hasPhase2JobMemoriesTable()) {
+      if (yield* hasPhase2Table("phase2_job_memories")) {
         yield* sql`DELETE FROM phase2_job_memories WHERE task_id = ${id}`;
       }
     });
@@ -961,6 +961,9 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             yield* sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`;
             yield* deleteTaskMemory(id);
+            if (yield* hasPhase2Table("phase2_event_dedupe")) {
+              yield* sql`DELETE FROM phase2_event_dedupe WHERE task_id = ${id}`;
+            }
             yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`;
           }),
         )
@@ -2772,9 +2775,15 @@ export const layer = Layer.effect(
             DELETE FROM scheduled_task_webhook_deliveries
             WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
           `;
-            if (yield* hasPhase2JobMemoriesTable()) {
+            if (yield* hasPhase2Table("phase2_job_memories")) {
               yield* sql`
               DELETE FROM phase2_job_memories
+              WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
+            `;
+            }
+            if (yield* hasPhase2Table("phase2_event_dedupe")) {
+              yield* sql`
+              DELETE FROM phase2_event_dedupe
               WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE thread_id = ${threadId})
             `;
             }

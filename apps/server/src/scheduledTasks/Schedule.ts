@@ -239,9 +239,7 @@ export function evaluateMissedRunSlots(input: EvaluateMissedRunsInput): Evaluate
   const coalescedCount = eligible.length;
   let selectedSlot: IsoDateTime | null = null;
   if (coalescedCount > 0 && input.policy.coalescePolicy !== "skip") {
-    const picked =
-      input.policy.coalescePolicy === "latest" ? eligible[coalescedCount - 1] : eligible[0];
-    selectedSlot = picked?.iso ?? null;
+    selectedSlot = eligible[coalescedCount - 1]?.iso ?? null;
   }
 
   return {

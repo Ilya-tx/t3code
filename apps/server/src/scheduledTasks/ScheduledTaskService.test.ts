@@ -1926,10 +1926,84 @@ it.effect("delete and deleteForThread remove associated phase2_job_memories tran
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "delete and deleteForThread remove associated phase2_event_dedupe rows transactionally",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project:dedupe-cleanup");
+      const threadA = ThreadId.make("thread:dedupe-cleanup-a");
+      const threadB = ThreadId.make("thread:dedupe-cleanup-b");
+      const deletedTaskId = ScheduledTaskId.make("task:dedupe-cleanup-delete");
+      const threadATaskId = ScheduledTaskId.make("task:dedupe-cleanup-thread-a");
+      const threadBTaskId = ScheduledTaskId.make("task:dedupe-cleanup-thread-b");
+      const layer = makeScheduledTaskServiceLayer({
+        sql,
+        scheduler: { register: () => Effect.void },
+      });
+
+      yield* Effect.gen(function* () {
+        yield* seedThread(threadA, projectId);
+        yield* seedThread(threadB, projectId);
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const baseInput = {
+          prompt: "Check status",
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+        yield* service.upsert({ ...baseInput, id: deletedTaskId, title: "Deleted task" });
+        yield* service.upsert({
+          ...baseInput,
+          id: threadATaskId,
+          title: "Thread A task",
+          threadId: threadA,
+        });
+        yield* service.upsert({
+          ...baseInput,
+          id: threadBTaskId,
+          title: "Thread B task",
+          threadId: threadB,
+        });
+
+        const expiresAt = DateTime.formatIso(DateTime.addDuration(yield* DateTime.now, 60_000));
+        for (const taskId of [deletedTaskId, threadATaskId, threadBTaskId]) {
+          yield* sql`
+          INSERT INTO phase2_event_dedupe (task_id, event_id, coalesce_key, state, expires_at)
+          VALUES (${taskId}, 'evt:1', NULL, 'ENQUEUED', ${expiresAt})
+        `;
+        }
+
+        yield* service.delete({ id: deletedTaskId });
+        const afterDelete = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+        SELECT task_id FROM phase2_event_dedupe ORDER BY task_id ASC
+      `;
+        assert.deepEqual(
+          afterDelete.map((row) => row.task_id),
+          [threadATaskId, threadBTaskId],
+        );
+
+        yield* service.deleteForThread(threadA);
+        const afterThreadDelete = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+        SELECT task_id FROM phase2_event_dedupe ORDER BY task_id ASC
+      `;
+        assert.deepEqual(
+          afterThreadDelete.map((row) => row.task_id),
+          [threadBTaskId],
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("delete and deleteForThread succeed when phase2_job_memories table is absent", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`DROP TABLE IF EXISTS phase2_job_memories`;
+    yield* sql`DROP TABLE IF EXISTS phase2_event_dedupe`;
 
     const projectId = ProjectId.make("project:no-phase2-table");
     const threadId = ThreadId.make("thread:no-phase2-table");

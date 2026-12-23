@@ -197,4 +197,19 @@ describe("scheduled task schedule calculation", () => {
     expect(mondays[0]).toBe(iso(at(2021, 7, 12, 9)));
     expect(mondays.at(-1)).toBe(iso(at(2026, 6, 1, 9)));
   });
+
+  it("run_once selects the newest eligible missed slot while counting older missed slots", () => {
+    const result = evaluateMissedRunSlots({
+      taskId: ScheduledTaskId.make("scheduled-task:run-once-newest"),
+      now: "2026-07-01T09:20:05.000Z",
+      scheduledSlots: [
+        "2026-07-01T09:11:00.000Z",
+        "2026-07-01T09:15:00.000Z",
+        "2026-07-01T09:20:00.000Z",
+      ],
+      policy: { graceMs: 600_000, spreadMs: 90_000, coalescePolicy: "run_once" },
+    });
+    expect(result.coalescedCount).toBe(3);
+    expect(result.selectedSlot).toBe("2026-07-01T09:20:00.000Z");
+  });
 });
