@@ -3,7 +3,6 @@ import {
   type ApprovalResponseInput,
   type ApprovalResponseResult,
   AuthorityDeniedError,
-  CommandId,
   EffectiveAuthority,
   EffectClass,
   LeaseGeneration,
@@ -15,16 +14,19 @@ import {
   type ParentEdge,
   ParentEdgeId,
   ParentEdgeState,
-  type ProviderApprovalDecision,
   type ReconcileEdgeInput,
   type ReconcileEdgeResult,
   ReviewEdgeSummary,
-  type RuntimeRequestId,
   StaleLeaseError,
   TaskControlError,
+} from "@t3tools/contracts/phase2/control";
+import {
+  CommandId,
+  type RuntimeRequestId,
   ThreadId,
   TrimmedNonEmptyString,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

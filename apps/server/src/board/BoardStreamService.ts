@@ -16,7 +16,6 @@ import {
   type BoardSnapshotResponse,
   type BoardStreamEvent,
   type BoardVerifierMeta,
-  type EnvironmentId,
   BoardAuditMeta as BoardAuditMetaSchema,
   BoardBestOfTwoMeta as BoardBestOfTwoMetaSchema,
   BoardBreakerMeta as BoardBreakerMetaSchema,
@@ -24,7 +23,8 @@ import {
   BoardMediaMeta as BoardMediaMetaSchema,
   BoardPointerMeta as BoardPointerMetaSchema,
   BoardVerifierMeta as BoardVerifierMetaSchema,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentChat";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";

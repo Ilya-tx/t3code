@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type * as Effect from "effect/Effect";
 
 /** One tool call in the shape every provider's calls are normalised to. */

@@ -1,12 +1,12 @@
 import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
-  SessionSearchInput,
-  SessionSearchResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { SessionSearchInput, SessionSearchResult } from "@t3tools/contracts/phase2/search";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { Tool, Toolkit } from "effect/ai";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
 import * as SessionSearch from "../../../phase2/search/service.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";

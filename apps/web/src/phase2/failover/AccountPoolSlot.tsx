@@ -2,16 +2,14 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   AccountHandleId,
-  PROVIDER_DISPLAY_NAMES,
-  type EnvironmentId,
   type FailoverStatus,
   type FailoverStatusInput,
-  type ProviderDriverKind,
-  type ProviderInstanceId,
   type SetAccountPinInput,
-  type ThreadId,
-} from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+} from "@t3tools/contracts/phase2/failover";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { T, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { useContext, useEffect, useState } from "react";

@@ -1,4 +1,4 @@
-import type { IngestAutomationEventInput } from "@t3tools/contracts";
+import type { IngestAutomationEventInput } from "@t3tools/contracts/phase2/automation";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 

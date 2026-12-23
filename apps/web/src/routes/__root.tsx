@@ -1,7 +1,7 @@
+import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
 import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { reportClientError } from "~/lib/clientErrorReporting";
-import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
-import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
+import type { ServerLifecycleWelcomePayload } from "@t3tools/contracts/server";
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   Outlet,

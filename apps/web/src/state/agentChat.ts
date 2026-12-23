@@ -11,19 +11,18 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { environmentEndpointUrl } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
   BOARD_STREAM_PATH,
   BoardStreamEvent,
   type BoardPostRequest,
   type BoardSnapshotQuery,
-  type EnvironmentId,
-  type MessageId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/agentChat";
+import type { EnvironmentId, MessageId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { mSource as m, msg } from "gt-react";
 
 import {

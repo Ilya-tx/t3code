@@ -1,14 +1,11 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { getCloudSpeechKeys, prepareReadAloud } from "@t3tools/client-runtime/voice-input";
-import {
-  CLOUD_SPEECH_PROVIDER_NAMES,
-  type EnvironmentId,
-  type ReadAloudSettings,
-  type RunId,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { CLOUD_SPEECH_PROVIDER_NAMES } from "@t3tools/contracts/speech";
+import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
+import type { ReadAloudSettings } from "@t3tools/contracts/readAloud";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { READ_ALOUD_MAX_REPLY_CHARS } from "@t3tools/shared/readAloud";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { getMessages, msg } from "gt-react";
 
 import { toastManager } from "../components/ui/toast";

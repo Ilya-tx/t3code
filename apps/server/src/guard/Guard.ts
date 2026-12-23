@@ -1,7 +1,8 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Avoid retaining raw MCP arguments in synchronous admission checks.
 import * as NodeCrypto from "node:crypto";
 
-import { GuardFile, type ThreadId } from "@t3tools/contracts";
+import { GuardFile } from "@t3tools/contracts/guard";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   guardArgumentPaths,
   guardCommandPrograms,

@@ -8,14 +8,13 @@ import {
   type EvaluateMissedRunsResult,
   type IngestAutomationEventInput,
   type IngestAutomationEventResult,
-  type IsoDateTime,
   JobMemoryLimitError,
   type JobMemorySpec,
   PHASE2_JOB_MEMORY_MAX_BYTES,
   type ReadJobMemoryInput,
-  type ScheduledTaskId,
   type WriteJobMemoryInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/automation";
+import type { IsoDateTime, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

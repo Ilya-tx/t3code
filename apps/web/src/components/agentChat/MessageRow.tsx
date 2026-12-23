@@ -1,4 +1,4 @@
-import type { AgentOrgTier } from "@t3tools/contracts";
+import type { AgentOrgTier } from "@t3tools/contracts/agentChat";
 import { part, plural, useGT } from "gt-react";
 import { ChevronRightIcon, CornerUpLeftIcon, UserRoundIcon } from "lucide-react";
 

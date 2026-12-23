@@ -7,11 +7,9 @@ import {
   type OwnerOnlyAction,
   ParentEdgeId,
   type ParentEdgeState,
-  ProjectId,
-  RuntimeRequestId,
   type TaskControlError,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/control";
+import { ProjectId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

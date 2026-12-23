@@ -1,6 +1,6 @@
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import { type ClientErrorSource, sendingTelemetryTier } from "@t3tools/contracts";
 import { MAKERS_SERVICES } from "@t3tools/shared/makersServices";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { type ClientErrorSource, sendingTelemetryTier } from "@t3tools/contracts/server";
 import { extractAppStackFrames, scrubErrorTag } from "@t3tools/shared/telemetryScrub";
 
 import { getClientTelemetryTier } from "~/cloud/publicConfig";
@@ -11,6 +11,18 @@ import { primaryServerConfigAtom, serverEnvironment } from "~/state/server";
 // One report per error class and place in a session; the server throttles across sessions.
 const reported = new Set<string>();
 const MAX_REPORTED = 50;
+
+/**
+ * What a report says about an error: its class and app frames. Undefined when there is no error
+ * value, as in the `error` event browsers fire for a ResizeObserver loop.
+ */
+export function describeClientError(error: unknown) {
+  if (error === null || error === undefined) return undefined;
+  return {
+    errorTag: scrubErrorTag(error instanceof Error ? error.name : typeof error),
+    appFrames: extractAppStackFrames(error),
+  };
+}
 
 /**
  * Reports an error to the primary host as its class and app frames, never its message. It leaves
@@ -24,8 +36,9 @@ export function reportClientError(source: ClientErrorSource, error: unknown): vo
   if (environmentId === null || status === undefined || sendingTelemetryTier(status) !== "full") {
     return;
   }
-  const errorTag = scrubErrorTag(error instanceof Error ? error.name : typeof error);
-  const appFrames = extractAppStackFrames(error);
+  const described = describeClientError(error);
+  if (described === undefined) return;
+  const { errorTag, appFrames } = described;
   const key = `${source}|${errorTag}|${appFrames[0] ?? ""}`;
   if (reported.has(key) || reported.size >= MAX_REPORTED) return;
   reported.add(key);

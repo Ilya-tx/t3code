@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- guard path matching normalizes POSIX and platform paths with node:path.
 import * as NodePath from "node:path";
 
-import type { GuardFile, GuardMatch, GuardRule, GuardSeat } from "@t3tools/contracts";
+import type { GuardFile, GuardMatch, GuardRule, GuardSeat } from "@t3tools/contracts/guard";
 import {
   guardCommandWrites,
   guardCommandSegments,

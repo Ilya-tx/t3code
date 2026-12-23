@@ -5,13 +5,10 @@ import {
   AccountPinRefusedError,
   type FailoverStatus,
   type FailoverStatusInput,
-  NonNegativeInt,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
   type SetAccountPinInput,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/failover";
+import { NonNegativeInt, RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

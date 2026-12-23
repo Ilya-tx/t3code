@@ -5,8 +5,8 @@ import {
   type IngestAutomationEventInput,
   type IngestAutomationEventResult,
   PHASE2_JOB_MEMORY_MAX_BYTES,
-  ScheduledTaskId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/automation";
+import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

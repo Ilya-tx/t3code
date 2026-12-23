@@ -1,7 +1,8 @@
 import * as Effect from "effect/Effect";
-import { EnvironmentId, type CloudSpeechKeys } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { CloudSpeechKeys } from "@t3tools/contracts/speech";
 import * as Option from "effect/Option";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, vi } from "vite-plus/test";
 
 const fake = vi.hoisted(() => ({

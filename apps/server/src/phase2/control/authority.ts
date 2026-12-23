@@ -4,8 +4,8 @@ import {
   LeaseGeneration,
   type OwnerOnlyAction,
   type ParentEdgeState,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/phase2/control";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 
 const ALL_OWNER_ONLY_ACTIONS: ReadonlyArray<OwnerOnlyAction> = [
   "live_deploy_restart",

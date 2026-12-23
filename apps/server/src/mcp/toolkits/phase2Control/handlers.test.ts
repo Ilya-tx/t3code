@@ -1,18 +1,20 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   EffectiveAuthority,
-  EnvironmentId,
   LeaseGeneration,
   OperationId,
   type OperationReceipt,
   type OwnerOnlyAction,
   ParentEdgeId,
+} from "@t3tools/contracts/phase2/control";
+import {
+  EnvironmentId,
   ProjectId,
-  ProviderInstanceId,
   type RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

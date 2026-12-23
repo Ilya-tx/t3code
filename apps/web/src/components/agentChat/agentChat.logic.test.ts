@@ -2,16 +2,15 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import type { BoardEntry, BoardHostTelemetry } from "@t3tools/contracts/agentChat";
 import {
-  type BoardEntry,
-  type BoardHostTelemetry,
   EnvironmentId,
   MessageId,
   ProjectId,
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 

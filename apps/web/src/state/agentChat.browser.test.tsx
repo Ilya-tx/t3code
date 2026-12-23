@@ -1,17 +1,17 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { PendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
+import { AuthOrchestrationOperateScope, type AuthSessionState } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
-  type AuthSessionState,
   EnvironmentId,
   ProjectId,
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { createRef, useImperativeHandle, type Ref } from "react";
 import { expect, it, vi } from "vite-plus/test";
 

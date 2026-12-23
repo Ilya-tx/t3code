@@ -16,13 +16,9 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScopedThreadRef,
-  TaskFolder,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ChevronDownIcon,
@@ -48,6 +44,7 @@ import { useThreadRepositoryPins, useThreadRepositoryPinsStore } from "~/threadR
 import { GitActionsControl } from "../GitActionsControl";
 import { StartTruncatedPath } from "../StartTruncatedPath";
 import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuTrigger } from "../ui/menu";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { useDiffTotalFormat } from "./DiffStatLabel";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -108,6 +105,13 @@ const RepositorySection = memo(function RepositorySection(props: {
   const bodyId = `thread-repository-${props.sectionKey}`;
   const gt = useGT();
   const formatDiffTotal = useDiffTotalFormat();
+  const detail =
+    summary === null
+      ? (status.error ?? "")
+      : !summary.isRepository
+        ? gt`Not a Git repository`
+        : (summary.branch ?? gt`Detached HEAD`);
+  const detailDir = summary?.isRepository && summary.branch !== null ? "ltr" : "auto";
 
   return (
     <div
@@ -116,18 +120,44 @@ const RepositorySection = memo(function RepositorySection(props: {
       data-thread-details-repository-overflow={props.overflow || undefined}
       className="flex flex-col"
     >
-      <ThreadDetailsControl
-        size="sm"
-        variant="ghost"
-        part="row"
-        multiline={showsPullRequestWithCounts}
-        {...(expandable
-          ? {
-              "aria-expanded": expanded,
-              "aria-controls": expanded ? bodyId : undefined,
-              onClick: () => props.onToggle(props.sectionKey),
-            }
-          : { render: <div /> })}
+      <SharedTooltipTrigger
+        side="left"
+        // Rows sit 8px inside the card; clear its edge instead of overlapping it.
+        sideOffset={16}
+        render={
+          <ThreadDetailsControl
+            size="sm"
+            variant="ghost"
+            part="row"
+            multiline={showsPullRequestWithCounts}
+            {...(expandable
+              ? {
+                  "aria-expanded": expanded,
+                  "aria-controls": expanded ? bodyId : undefined,
+                  onClick: () => props.onToggle(props.sectionKey),
+                }
+              : {
+                  role: "group",
+                  "aria-label": detail
+                    ? gt`${{ label: props.name }}: ${{ value: detail }}`
+                    : props.name,
+                  className: "cursor-default [&:active:not([aria-haspopup])]:scale-100",
+                  render: <div tabIndex={0} />,
+                })}
+          />
+        }
+        label={
+          <div className="flex flex-col gap-0.5">
+            <span dir={textDirection(props.name)} className="font-medium">
+              {props.name}
+            </span>
+            {detail ? (
+              <span dir={detailDir} className="text-muted-foreground">
+                {detail}
+              </span>
+            ) : null}
+          </div>
+        }
       >
         <Chevron
           className={cn(THREAD_DETAILS_PANEL_CHEVRON_CLASS, !expandable && "invisible")}
@@ -141,12 +171,8 @@ const RepositorySection = memo(function RepositorySection(props: {
             >
               {props.name}
             </span>
-            <span dir="ltr" className="ms-1.5 font-normal text-muted-foreground">
-              {summary === null
-                ? (status.error ?? "")
-                : !summary.isRepository
-                  ? gt`Not a Git repository`
-                  : (summary.branch ?? gt`Detached HEAD`)}
+            <span dir={detailDir} className="ms-1.5 font-normal text-muted-foreground">
+              {detail}
             </span>
           </span>
           {summary?.isRepository ? (
@@ -173,7 +199,7 @@ const RepositorySection = memo(function RepositorySection(props: {
             </span>
           ) : null}
         </span>
-      </ThreadDetailsControl>
+      </SharedTooltipTrigger>
       {expanded ? (
         <div id={bodyId} className="flex flex-col ps-4">
           {props.showActions ? (

@@ -4,7 +4,7 @@ import {
   formatModelSelectionEffort,
   formatSelectedEffort,
 } from "@t3tools/client-runtime/state/thread-execution";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { useGT, useMessages } from "gt-react";
 
 import {

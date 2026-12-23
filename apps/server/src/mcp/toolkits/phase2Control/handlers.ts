@@ -1,4 +1,5 @@
-import { AuthorityDeniedError, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { AuthorityDeniedError } from "@t3tools/contracts/phase2/control";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Effect from "effect/Effect";
 
 import * as ControlService from "../../../phase2/control/service.ts";

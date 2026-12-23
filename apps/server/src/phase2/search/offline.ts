@@ -1,4 +1,5 @@
-import { type ProjectId, SessionSearchError, type SessionSearchInput } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { SessionSearchError, type SessionSearchInput } from "@t3tools/contracts/phase2/search";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
