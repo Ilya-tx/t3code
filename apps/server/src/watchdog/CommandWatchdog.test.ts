@@ -247,6 +247,44 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("CommandWatchdo
     }).pipe(Effect.scoped, Effect.provide(services)),
   );
 
+  it.live(
+    "cancelling a timed-out command during its kill window stops the process without waking",
+    () =>
+      Effect.gen(function* () {
+        const { watchdog, wakes, dir } = yield* setup;
+        const pidFile = NodePath.join(dir, "trap.pid");
+        const holdGate = makeGate(dir, "hold");
+        const termGate = makeGate(dir, "got-term");
+        const result = yield* watchdog.run({
+          threadId,
+          command: `trap 'printf term > "${termGate.path}"' TERM; echo $$ > "${pidFile}"; while true; do cat "${holdGate.path}" > /dev/null; done`,
+          cwd: dir,
+          waitSeconds: 1,
+          timeoutSeconds: 2,
+        });
+        expect(result.status).toBe("backgrounded");
+        if (result.status !== "backgrounded") return;
+
+        // Unblocks the instant timeoutSeconds fires SIGTERM and enters the 2s forceKillAfter window.
+        yield* Effect.promise(() => NodeFS.promises.readFile(termGate.path, "utf8"));
+        const pid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+
+        const cancelledCount = yield* watchdog.cancelForThread(threadId);
+        const view = yield* watchdog.cancel({ threadId, taskId: result.taskId });
+        expect({
+          cancelledCount,
+          status: view.status,
+          processExitedAtCancel: /^(Z.*)?$/.test(processState(pid)),
+          wakeCount: yield* Queue.size(wakes),
+        }).toEqual({
+          cancelledCount: 1,
+          status: "cancelled",
+          processExitedAtCancel: true,
+          wakeCount: 0,
+        });
+      }).pipe(Effect.scoped, Effect.provide(services)),
+  );
+
   it.live("concurrent starts never pass the per-thread limit", () =>
     Effect.gen(function* () {
       const { watchdog, dir } = yield* setup;

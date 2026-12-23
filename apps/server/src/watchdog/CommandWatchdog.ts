@@ -425,9 +425,6 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
         Effect.timeoutOption(Duration.seconds(timeoutSeconds)),
       );
       if (Option.isNone(exited)) {
-        yield* Effect.sync(() => {
-          if (task.status === "running") task.status = "timed_out";
-        });
         yield* task.kill;
       }
       yield* Fiber.joinAll([stdoutFiber, stderrFiber]).pipe(
@@ -508,6 +505,8 @@ export const make = Effect.fn("CommandWatchdog.make")(function* (options: MakeOp
     const stopping = yield* Effect.sync(() => markCancelled(task));
     if (stopping) {
       yield* task.kill;
+    }
+    if (stopping || task.status === "cancelled") {
       yield* Deferred.await(task.done).pipe(Effect.timeoutOption("5 seconds"));
     }
     return view(task, true);
