@@ -189,12 +189,19 @@ export const wrap = Effect.fn("FencedSessions.wrap")(function* (
       if (pending !== undefined) {
         for (const staleId of pending) {
           const closing = detach(threadId, staleId).pipe(
-            Effect.andThen(Effect.sync(() => pending.delete(staleId))),
+            Effect.andThen(
+              Effect.sync(() => {
+                // Read again: a drain may have added sessions while this one closed.
+                const left = new Set(undrained.get(threadId));
+                left.delete(staleId);
+                if (left.size === 0) undrained.delete(threadId);
+                else undrained.set(threadId, left);
+              }),
+            ),
           );
           // Another account's session is fenced off already, so one that will not close can wait.
           yield* staleId === providerSessionId ? closing : closing.pipe(Effect.ignore);
         }
-        if (pending.size === 0) undrained.delete(threadId);
       }
       const runtime = yield* inner.open(input);
       for (const id of opened.keys()) if (!(yield* inner.isLive(id))) opened.delete(id);
