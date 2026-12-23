@@ -599,7 +599,7 @@ def free_reserve(backup):
 def never_left(was):
     """After a cut-off switch T3 Code can still be in its place, by now with newer chats than the backup.
     Once TX has had the chats, T3 Code may refuse them, and only the backup is sure to open in it."""
-    if "--backup" in sys.argv or BOX.tx_here():
+    if "--backup" in sys.argv or BOX.tx_here() or (was.get("returning") and not was.get("restored")):
         return False
     if (s := served()) and not is_tx(s[0]):
         return True  # it runs, so the chats it has are the ones in use
@@ -636,10 +636,10 @@ def start_old(backup=None):
         return False
 
 
-def go_back(backup):
+def go_back(backup, agreed=True):
     """The way back. If it fails too, the last line says what runs and what is left to do."""
     try:
-        put_back(backup)
+        put_back(backup, agreed)
     except Exception as error:
         say(f"STOPPED: {why(error)}")
         if read_note(backup).get("undone"):
@@ -649,7 +649,7 @@ def go_back(backup):
         raise SystemExit(1) from None
 
 
-def put_back(backup):
+def put_back(backup, agreed=True):
     # Nothing may cut this short: half a way back is the one state without a working app.
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, signal.SIG_IGN)
@@ -663,9 +663,14 @@ def put_back(backup):
             write_note(backup, was, undone=True)
         say("the old app is in its place and runs; its chats and settings stay as they are now")
         return
+    if not agreed:
+        raise Stop("T3 Code answered a moment ago and does not now. Nothing was changed")
     say("going back to the old app")
     BOX.stop(force=True)
-    aside = backup / f"from-tx-{time.strftime('%H%M%S')}"
+    was.update(returning=True, restored=False)
+    write_note(backup, was)
+    while (aside := backup / f"from-tx-{time.strftime('%Y%m%d-%H%M%S')}").exists():
+        time.sleep(0.2)
     move_database(DB, aside / DB.name)
     # The search list belongs to the database it was read from; the next TX builds its own.
     move_database(DB.with_name("search-v3.sqlite"), aside / "search-v3.sqlite")
@@ -712,7 +717,7 @@ def ask_back(backup):
     if not was.get("changed"):
         raise Stop("that switch stopped before it changed anything, so there is nothing to undo")
     if never_left(was):
-        return  # nothing is taken back, so there is nothing to ask
+        return False  # nothing is taken back, so there is nothing to ask
     try:
         now = counts() if DB.exists() else {}
     except sqlite3.DatabaseError as error:
@@ -727,8 +732,9 @@ def ask_back(backup):
     if "--yes" not in sys.argv:
         with contextlib.suppress(EOFError):
             if input("Type yes to go back: ").strip().lower() == "yes":
-                return
+                return True
         raise Stop("nothing was changed")
+    return True
 
 
 def idle():
@@ -742,7 +748,7 @@ def accept():
     try:
         if not BOX.tx_here() or (MAC and BOX.old_app.exists()):
             raise Stop("TX is not in its place")
-        if was.get("restored"):
+        if was.get("returning"):
             raise Stop("the way back stopped in the middle")
         if not served():
             say("the last switch was cut off; starting TX to see whether it is complete")
@@ -915,8 +921,7 @@ if __name__ == "__main__":
             if BOX.inside():
                 raise Stop("run this from a plain terminal window")
             with alone():
-                ask_back(folder)
-                go_back(folder)
+                go_back(folder, ask_back(folder))
         else:
             print(__doc__)
             raise SystemExit(2)

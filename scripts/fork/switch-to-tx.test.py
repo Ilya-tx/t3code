@@ -127,6 +127,14 @@ class World:
         self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
                     "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "closing": 2, "test_backup": False})}
+        if not MAC:
+            # Without its stand-in, a run that was cut off would find the real systemctl. It gets no way to the
+            # real services, and the stand-in has a name that no real service has.
+            nowhere = self.root / "no-systemd"
+            self.env.update(XDG_RUNTIME_DIR=str(nowhere), DBUS_SESSION_BUS_ADDRESS=f"unix:path={nowhere}")
+            real = shutil.which("systemctl")
+            if real and subprocess.run([real, "--user", "show", "-p", "Version"], env=self.env, capture_output=True).returncode == 0:
+                raise SystemExit("These tests could reach the real services of this computer.")
         self.start()
 
     def entry(self, version, names, day):
@@ -157,7 +165,7 @@ class World:
             (versions / OLD).mkdir(parents=True)
             (versions / OLD / "t3").write_text("old program")
             (self.home / ".t3/runtime/service-state.json").write_text(json.dumps({"protocol": 4, "activeVersion": OLD}))
-            self.unit = self.home / ".config/systemd/user/t3code.service"
+            self.unit = self.home / ".config/systemd/user/txkit-stand-in.service"
             self.unit.parent.mkdir(parents=True)
             self.unit.write_text(f"[Unit]\nDescription=T3 Code server\n[Service]\nEnvironment=T3CODE_HOME={self.home}/.t3\nExecStart={versions}/{OLD}/t3 __service-launcher\n")
             self.launcher = self.home / ".local/bin/t3"
@@ -325,11 +333,12 @@ def inside_T3_it_refuses(w):
         line = f'cat "{HERE}/switch-to-tx.sh" | /bin/bash -s -- "$@"; exit ${{PIPESTATUS[1]}}'
         wrap = ["/bin/bash", "-c", f'exec -a "{w.old_app}/Contents/MacOS/prog" /bin/bash -c \'"$@"; exit $?\' x "$@"', "x"]
     else:
-        wrap = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=t3code-kit-test-{os.getpid()}-{time.time_ns()}"]
-        # The stand-in for systemctl must not be in the way of the real systemd-run; it talks to the user's own manager.
-        if subprocess.run([*wrap, "true"], capture_output=True).returncode:
+        # Only systemd-run itself talks to the user's own manager, not what it starts.
+        bus = lambda env: ["env", *(f"{k}={env.get(k, '')}" for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"))]
+        scope = lambda end: ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit=t3code-kit-test-{os.getpid()}-{time.time_ns()}{end}"]
+        if subprocess.run([*scope("a"), "true"], capture_output=True).returncode:
             return "SKIP  no user systemd here"
-        wrap[-1] += "b"
+        wrap = [*bus(os.environ), *scope("b"), *bus(w.env)]
     assert w.run(wrap=wrap) == 1 and w.old and not w.got and "belongs to T3" in w.last
     assert w.run("check", wrap=wrap) == 0 and w.old and "belongs to T3" in w.last
     assert w.run() == 0 and w.new
@@ -568,9 +577,18 @@ def T3_Code_installed_by_hand_that_opens_the_chats_keeps_them(w):
     assert w.run("back", answers=[]) == 0 and w.messages == 3 and w.now()[0] == "0.1.19", w.last
 
 @test
+def cut_off_on_the_way_back_still_puts_the_backup_in_place(w):
+    # T3 Code is in its place, but the chats it would open are not sure to be its own yet.
+    assert w.run() == 0 and w.run("back") == 0
+    w.note(finished=None, undone=None, restored=None)
+    w.write("insert into orchestration_v2_projection_messages values(7)")
+    assert w.run("back") == 0 and w.old and w.messages == 2, w.last
+    assert len(list(w.kit.glob("*/from-tx-*"))) == 2
+
+@test
 def T3_Code_in_its_place_that_stays_silent_can_get_the_backup(w):
     assert w.run() == 0 and w.run("back") == 0
-    w.note(finished=None, undone=None, restored=None, started=False)  # cut off before the swap
+    w.note(finished=None, undone=None, restored=None, returning=None, started=False)  # cut off before the swap
     w.write("insert into orchestration_v2_projection_messages values(7)")
     w.stop()
     (w.root / f"silent-{OLD}").touch()
@@ -667,7 +685,7 @@ def the_service_is_never_pointed_at_a_removed_version(w):
     if MAC:
         return "SKIP  the Mac has no service"
     assert w.run() == 0 and w.run("back") == 0
-    w.note(finished=None, undone=None, restored=None, started=False)
+    w.note(finished=None, undone=None, restored=None, returning=None, started=False)
     versions = w.home / ".t3/runtime/versions"
     os.rename(versions / OLD, versions / "0.1.18")
     for f in (w.unit, w.launcher):
@@ -720,7 +738,7 @@ def more_than_one_T3_Code_has_to_be_named(w):
     else:
         (w.unit.parent / "second.service").write_text(w.unit.read_text())
         assert w.run() == 1 and "bash -s -- --service '" in w.last and w.old
-        assert w.run("--service", "t3code") == 0 and w.new
+        assert w.run("--service", "txkit-stand-in") == 0 and w.new
 
 @test
 def boards(w):

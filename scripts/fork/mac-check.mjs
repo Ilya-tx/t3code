@@ -1,11 +1,17 @@
 // mac-check.mjs <builds> <shots>: on a throwaway Mac, let a switch to TX fail and go back, then switch,
 // then update TX from a local feed. Exits 1 when a saved sign-in or the new version is missing.
+// Nobody answers when macOS asks who may use the key of the saved sign-ins, so the second switch
+// gets the key in the state it has after the password and "Always Allow".
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { chromium } from "playwright-core";
+
+if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted")
+  throw new Error("Only for a throwaway Mac of GitHub: this changes the keychain and the apps.");
 
 const [builds, shots] = process.argv.slice(2).map((entry) => NodePath.resolve(entry));
 const [first, second] = ["26.12.90", "26.12.91"];
@@ -77,6 +83,57 @@ const cli = (...args) =>
     timeout: 60_000,
   });
 
+/** Runs macOS's keychain tool. It never waits for an answer on the screen. */
+const security = (...args) => {
+  const done = NodeChildProcess.spawnSync("security", args, { encoding: "utf8", timeout: 30_000 });
+  if (done.status !== 0)
+    throw new Error(`security ${args[0]}: ${(done.stderr || String(done.error)).trim()}`);
+  return done.stdout + done.stderr;
+};
+const keychain = NodePath.join(home, "Library/Keychains/check.keychain-db");
+const password = "check";
+/** A keychain with a known password, where the apps keep their key from now on. */
+function useOwnKeychain() {
+  const before = [...security("list-keychains", "-d", "user").matchAll(/"([^"]+)"/g)];
+  security("create-keychain", "-p", password, keychain);
+  security("set-keychain-settings", keychain); // it never locks by itself
+  security("unlock-keychain", "-p", password, keychain);
+  security("list-keychains", "-d", "user", "-s", keychain, ...before.map((match) => match[1]));
+  security("default-keychain", "-d", "user", "-s", keychain);
+}
+/** The signature macOS remembers for an app that no developer account signed. */
+function codeHash(app) {
+  const shown = NodeChildProcess.spawnSync("codesign", ["-dvvv", app], { encoding: "utf8" });
+  const hash = /^CDHash=([0-9a-f]{40})$/m.exec(shown.stderr)?.[1];
+  if (!hash) throw new Error(`no signature on ${app}: ${shown.stderr.slice(0, 300)}`);
+  return hash;
+}
+/** A new key that these apps may use without a question. What was locked with the old one is lost. */
+function allowAlways(apps) {
+  const service = "t3code Safe Storage";
+  const account = /"acct"<blob>="([^"]+)"/.exec(
+    security("find-generic-password", "-s", service, keychain),
+  )?.[1];
+  if (!account) throw new Error("the key has no account name");
+  security("delete-generic-password", "-s", service, keychain);
+  const key = NodeCrypto.randomBytes(16).toString("base64");
+  security("add-generic-password", "-s", service, "-a", account, "-w", key, "-A", keychain);
+  const allowed = ["apple-tool:", "apple:", ...apps.map((app) => `cdhash:${codeHash(app)}`)];
+  security(
+    "set-generic-password-partition-list",
+    "-s",
+    service,
+    "-a",
+    account,
+    "-S",
+    allowed.join(","),
+    "-k",
+    password,
+    keychain,
+  );
+  say("the key now belongs to", account, allowed.join(" "));
+}
+
 const signIn = (from) =>
   Promise.race([
     from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
@@ -146,6 +203,7 @@ try {
       throw new Error(`the old app is ${oldVersion} from ${commit}, not the one in use`);
     say("PASS old app is the one in use", commit);
   }
+  useOwnKeychain();
   NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
   let { browser, page } = await connect("old");
   await look(page, "old");
@@ -238,6 +296,32 @@ try {
     "the old app is the same version",
     plist(oldApp, "CFBundleShortVersionString") === oldVersion,
   );
+  await browser.close();
+
+  // From here somebody has typed the password and chosen "Always Allow".
+  quit("com.t3tools.t3code");
+  await sleep(6000);
+  const unpacked = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tx-check-"));
+  const versions = [first, second].map((version) => {
+    const zip = `TX-${version}-${process.env.ARCH ?? "arm64"}.zip`;
+    const folder = NodePath.join(unpacked, version);
+    NodeFS.mkdirSync(folder);
+    const packed = NodePath.join(builds, `app-${version}`, zip);
+    NodeChildProcess.execFileSync("ditto", ["-x", "-k", packed, folder]);
+    return NodePath.join(folder, "TX.app");
+  });
+  allowAlways([oldApp, ...versions]);
+  NodeFS.rmSync(unpacked, { recursive: true });
+  NodeFS.rmSync(NodePath.join(home, ".t3/userdata/connection-catalog.json"), { force: true });
+  NodeChildProcess.spawnSync("sudo", ["-n", "pkill", "-x", "SecurityAgent"]); // the open question
+  NodeChildProcess.execFileSync("open", [oldApp, ...debug]);
+  ({ browser, page } = await connect("old-allowed"));
+  await sleep(4000);
+  await page.evaluate((text) => window.desktopBridge.setConnectionCatalog(text), savedMachines);
+  await page.reload();
+  await look(page, "old-allowed");
+  const allowed = await signIn(page);
+  expect("the old app saves a sign-in with the new key", holds(allowed), allowed.slice(0, 80));
   await browser.close();
 
   const code = await runSwitch("switch");

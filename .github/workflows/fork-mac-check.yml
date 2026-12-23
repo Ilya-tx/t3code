@@ -10,12 +10,18 @@ on:
           Which free Macs to ask for, as a JSON list. Apple silicon: xcode-27, macos-26, macos-15.
           Intel: macos-26-intel, macos-15-intel.
         default: '["xcode-27","macos-26","macos-15"]'
+      builds_from:
+        description: >-
+          Number of an earlier run whose apps to use again, when only the switch or this test
+          changed since. Empty builds them.
+        default: ""
 
 concurrency:
   group: fork-mac-check-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -56,20 +62,41 @@ jobs:
         with:
           install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
           save-pnpm-store: true
+      # Everything an app is built from: all files except the switch, this test and the workflows.
+      - name: Note what the apps are built from
+        run: |
+          mkdir -p builds
+          git ls-tree -r HEAD | grep -vE $'\t(scripts/fork/|\.github/)' | shasum -a 256 > "$RUNNER_TEMP/source"
+          cat "$RUNNER_TEMP/source"
+      - name: Use the apps of an earlier run
+        if: inputs.builds_from != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ inputs.builds_from }}
+          MAC: ${{ matrix.mac }}
+        run: |
+          set -euo pipefail
+          gh run download "$FROM" --name "builds-$MAC" --dir builds
+          cmp builds/source "$RUNNER_TEMP/source"
+          ditto -x -k builds/old/*.zip /Applications
+          ls -d /Applications/T3*.app
       - name: Cache resource monitor
+        if: inputs.builds_from == ''
         id: resource_monitor_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: native/resource-monitor/target/${{ env.RUST_TARGET }}/release/t3-resource-monitor
           key: resource-monitor-${{ env.RUST_TARGET }}-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
       - name: Build resource monitor
-        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        if: inputs.builds_from == '' && steps.resource_monitor_cache.outputs.cache-hit != 'true'
         run: |
           rustup target add "$RUST_TARGET"
           cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RUST_TARGET"
       - name: Test the update installer
+        if: inputs.builds_from == ''
         run: cd apps/desktop && vp test run src/electron/MacBundleInstaller.test.ts
       - name: Build the app the owner runs now
+        if: inputs.builds_from == ''
         env:
           # As in the installed app, so an official update can be waiting during the switch.
           T3CODE_DESKTOP_UPDATE_REPOSITORY: pingdotgg/t3code
@@ -94,11 +121,15 @@ jobs:
           ditto -x -k "$RUNNER_TEMP"/old-app/*.zip /Applications
           ls -d /Applications/T3*.app
           cd "$GITHUB_WORKSPACE"
+          mkdir -p builds/old
+          cp "$RUNNER_TEMP"/old-app/*.zip builds/old/
           rm -rf "$old" "$RUNNER_TEMP/old-app"
           df -h /
       - name: Build two versions of TX
+        if: inputs.builds_from == ''
         run: |
           set -euo pipefail
+          cp "$RUNNER_TEMP/source" builds/source
           for version in 26.12.90 26.12.91; do
             out="builds/app-$version"
             node scripts/update-release-package-versions.ts "$version"
@@ -115,7 +146,7 @@ jobs:
         run: node scripts/fork/mac-check.mjs builds shots
       # An Intel Mac cannot open this one. It is kept for a supervised first start elsewhere.
       - name: Build the Apple silicon app on an Intel Mac
-        if: runner.arch == 'X64'
+        if: runner.arch == 'X64' && inputs.builds_from == ''
         env:
           T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
         run: |

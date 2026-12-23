@@ -257,8 +257,10 @@ main() {
   say "  3. TX $version takes its place and opens with the same chats and settings."
   say "  4. If anything is wrong, T3 Code comes back by itself."
   if [ "$box" = mac ]; then
-    say "macOS may ask two things. Whether this window may control T3 Code: allow it, that is how T3 Code is"
-    say "closed. And your password for \"t3code Safe Storage\": type it and choose Always Allow."
+    say "macOS may ask three things:"
+    say "  - Whether this window may control T3 Code. Allow it, that is how T3 Code is closed."
+    say "  - Your password for \"t3code Safe Storage\". Type it and choose Always Allow. TX waits for it."
+    say "  - Whether TX may find devices on your network. Allow it, for your other machine and your phone."
   fi
   say "Found: $where"
   [ "$board" = none ] && say "Shared board: none" || say "Shared board: $board"
