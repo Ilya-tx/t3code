@@ -213,7 +213,10 @@ export class ElectronUpdater extends Context.Service<
 >()("@t3tools/desktop/electron/ElectronUpdater") {}
 
 interface MacUpdaterInternals {
-  readonly downloadedUpdateHelper: { readonly file: string | null } | null;
+  readonly downloadedUpdateHelper: {
+    readonly file: string | null;
+    readonly versionInfo: { readonly version: string } | null;
+  } | null;
 }
 
 let stagedBundle: MacBundleInstaller.StagedBundle | undefined;
@@ -223,9 +226,12 @@ const prepareBundleInstall = async (
   bundlePath: string,
 ): Promise<MacBundleInstaller.StagedBundle | undefined> => {
   if (!(await MacBundleInstaller.needsBundleInstaller(bundlePath))) return undefined;
-  const zipPath = (autoUpdater as unknown as MacUpdaterInternals).downloadedUpdateHelper?.file;
-  if (!zipPath) throw new Error("The downloaded macOS update is unavailable.");
-  return MacBundleInstaller.stageBundle({ bundlePath, zipPath });
+  const download = (autoUpdater as unknown as MacUpdaterInternals).downloadedUpdateHelper;
+  if (!download?.file || !download.versionInfo) {
+    throw new Error("The downloaded macOS update is unavailable.");
+  }
+  const { version } = download.versionInfo;
+  return MacBundleInstaller.stageBundle({ bundlePath, zipPath: download.file, version });
 };
 
 const prepareInstall = (() => {

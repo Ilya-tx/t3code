@@ -97,7 +97,10 @@ run_tests() { # list, result
       const [json, directory, root] = process.argv.slice(1);
       const fs = require("node:fs"), path = require("node:path");
       if (!fs.existsSync(json)) { console.log(`${directory}\t\tthe tests did not start`); process.exit(); }
-      for (const file of JSON.parse(fs.readFileSync(json, "utf8")).testResults) {
+      const report = JSON.parse(fs.readFileSync(json, "utf8"));
+      if (!report.success && !report.testResults.some((file) => file.status === "failed"))
+        console.log(`${directory}\t\tthe run failed without naming a test`);
+      for (const file of report.testResults) {
         const name = path.relative(path.join(root, directory), file.name);
         const failed = file.assertionResults.filter((test) => test.status === "failed");
         for (const test of failed) console.log(`${directory}\t${name}\t${test.fullName}`);

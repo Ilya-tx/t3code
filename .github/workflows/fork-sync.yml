@@ -120,6 +120,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.merged &&
       github.event.pull_request.head.ref == 'update/upstream' &&
+      github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5

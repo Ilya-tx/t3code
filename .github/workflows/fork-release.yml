@@ -74,6 +74,7 @@ jobs:
               exit 1
             fi
             prerelease="${DISPATCH_PRERELEASE:-false}"
+            if [[ "$version" == *-* ]]; then prerelease="true"; fi
             build_mac_desktop="${DISPATCH_BUILD_MAC:-true}"
           else
             raw_tag="${GITHUB_REF_NAME}"
@@ -86,7 +87,7 @@ jobs:
               echo "Invalid semver tag: $raw_tag" >&2
               exit 1
             fi
-            if [[ "$version" =~ -(alpha|beta|rc|nightly|preview)(\.|$) ]]; then
+            if [[ "$version" == *-* ]]; then
               prerelease="true"
             else
               prerelease="false"
@@ -618,6 +619,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_REF: ${{ needs.resolve.outputs.ref }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+          MAC_INCLUDED: ${{ needs.mac_arm64.result == 'success' }}
         run: |
           set -euo pipefail
 
@@ -626,6 +628,9 @@ jobs:
           release_flags=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             release_flags+=(--prerelease --latest=false)
+          elif [[ "$MAC_INCLUDED" != "true" ]]; then
+            # Macs look for their update in the latest release.
+            release_flags+=(--prerelease=false --latest=false)
           else
             release_flags+=(--prerelease=false --latest)
           fi

@@ -48,6 +48,8 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+      - name: Test the update installer
+        run: cd apps/desktop && vp test run src/electron/MacBundleInstaller.test.ts
       - name: Build two versions of the app
         env:
           T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
