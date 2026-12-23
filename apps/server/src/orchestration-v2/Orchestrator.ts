@@ -10305,10 +10305,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       attachments: command.attachments,
     });
     const staleCommandWakesToCancel =
-      incomingHumanTurn &&
-      (!shouldQueue ||
-        queuedRunStop !== undefined ||
-        command.dispatchMode.type === "start_immediately")
+      incomingHumanTurn && (!shouldQueue || queuedRunStop !== undefined)
         ? staleQueuedCommandWakeRuns(projection, incomingRunCreationOrder(projection, releasedAt), {
             releasedRunIds,
           })
@@ -10734,16 +10731,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
-      for (const staleRun of staleCommandWakesToCancel) {
-        yield* emitQueuedRunCancellation({
-          command,
-          events,
-          projection,
-          run: releasedRunIds.has(staleRun.id) ? { ...staleRun, queueHeld: false } : staleRun,
-          now,
-        });
-      }
       if (queuedRunStop !== undefined) {
+        for (const staleRun of staleCommandWakesToCancel) {
+          yield* emitQueuedRunCancellation({
+            command,
+            events,
+            projection,
+            run: releasedRunIds.has(staleRun.id) ? { ...staleRun, queueHeld: false } : staleRun,
+            now,
+          });
+        }
         return yield* stopRunForQueuedCommand({
           command,
           events,
