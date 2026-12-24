@@ -162,7 +162,7 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     to: `PRIVACY_POLICY_URL = "${RELEASES}"`,
   },
   {
-    file: "/apps/web/src/components/settings/MultipleAccountsNote.tsx",
+    file: "/packages/client-runtime/src/newProvider.ts",
     from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider",
     to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider`,
   },
@@ -205,6 +205,17 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     file: "/packages/contracts/src/environmentHttp.ts",
     from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}",
     to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/t3-connect-troubleshooting.md#\${section}`,
+  },
+  {
+    file: "/packages/contracts/src/server.ts",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/updating.md#${section}",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/updating.md#\${section}`,
+  },
+  {
+    // Which "More info" links in a message can be opened: the guides above.
+    file: "/packages/client-runtime/src/state/server.ts",
+    from: 'T3_DOCS_PATH_PREFIX = "/pingdotgg/t3code/blob/main/docs/"',
+    to: `T3_DOCS_PATH_PREFIX = "/${CLI_RELEASE_REPOSITORY}/blob/main/docs/"`,
   },
   {
     file: "/packages/shared/src/connectAuth.ts",

@@ -14,8 +14,10 @@ const kept = [...KEPT_TEXT].sort((a, b) => b.length - a.length).map(escape);
 const MAKERS = "Connect|Tools|Chat|Code|Stack|team|account|relay|feedback";
 const NOT_CODE_BEFORE = "(?<!(?:Namespace|let|var|const|class|function|return|typeof|=) )";
 const PLAIN = `(?:(?<![\\w@/.:#%=-])|(?<=\\\\n))${NOT_CODE_BEFORE}T3(?! as [\\w$]+ ?[,}])(?=['’]s\\b|[ \\u00a0](?:(?!(?:${MAKERS}|extends|instanceof)\\b)[a-z$]|Server\\b|MCP\\b)|[.,;!?](?:["'\`\\s]|$))`;
+// "Managed by T3 Code · v1.2" names this app; the marker "T3 Code · " is followed by a label.
+const NOT_A_VERSION = "(?!v(?:[\"'`$]|$))";
 const PATTERN = new RegExp(
-  `(${kept.join("|")})|(T3[ \\u00a0-]Codes?\\b)|(${[...phrases.keys()].map(escape).join("|")})|(${PLAIN})`,
+  `(${kept.join("|")})${NOT_A_VERSION}|(T3[ \\u00a0-]Codes?\\b)|(${[...phrases.keys()].map(escape).join("|")})|(${PLAIN})`,
   "g",
 );
 

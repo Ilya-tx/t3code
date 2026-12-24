@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
+import { FILE_PATCHES } from "./brand.ts";
 import { brandPlugins, renameModule, splitModule } from "./plugin.ts";
 import { findLeftovers, messageKey, renameDeep, renameText, renameTranslations } from "./rename.ts";
 
@@ -164,6 +165,26 @@ it("reports what still shows the upstream name", () => {
     { segment: "WelcometoT3Code.TXisbasedon" },
   ]);
   expect(findLeftovers('x="Restart T3 and retry."')).toHaveLength(1);
+});
+
+it("finds the line of every patch in the source", () => {
+  const files = new Map<string, string>();
+  for (const { file, from, to } of FILE_PATCHES) {
+    const path = NodePath.join(import.meta.dirname, "../..", file);
+    const source = files.get(file) ?? NodeFS.readFileSync(path, "utf8");
+    expect(source, file).toContain(from);
+    files.set(
+      file,
+      source.replace(from, () => to),
+    );
+  }
+});
+
+it("renames a version line and keeps the label of a linked machine", () => {
+  expect(renameText("`Managed by T3 Code · v${version}.`")).toBe("`Managed by TX · v${version}.`");
+  expect(renameText("Géré par T3 Code · v")).toBe("Géré par TX · v");
+  expect(renameText('"T3 Code · "')).toBe('"T3 Code · "');
+  expect(renameText("Revoke T3 Code · … there")).toBe("Revoke T3 Code · … there");
 });
 
 it("fails the build when a patched line changed upstream", () => {
