@@ -1,7 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- A bundler plugin, read before any app code.
+import * as NodeFS from "node:fs";
+
 import { BRAND, FILE_PATCHES, KEPT_FILES } from "./brand.ts";
-import { renameText } from "./rename.ts";
+import { renameText, renameTranslations } from "./rename.ts";
 
 const modulePath = (id: string) => id.replace(/[?#].*$/, "").replaceAll("\\", "/");
+const TRANSLATION = /^(.*\/i18n\/translations\/)(?!en\.json$)[\w-]+\.json$/;
 const THIRD_PARTY = /\/node_modules\/(?!@t3tools\/)/;
 
 /**
@@ -24,6 +28,10 @@ export function brandPlugins() {
             if (!code.includes(patch.from))
               throw new Error(`brand: ${patch.file} no longer contains ${patch.from}`);
             code = code.replace(patch.from, () => patch.to);
+          }
+          const [, translations] = TRANSLATION.exec(path) ?? [];
+          if (translations !== undefined) {
+            code = renameTranslations(code, NodeFS.readFileSync(`${translations}en.json`, "utf8"));
           }
           return code === source ? null : { code, map: null };
         },

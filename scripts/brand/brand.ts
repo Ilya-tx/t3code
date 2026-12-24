@@ -55,6 +55,11 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     from: "you are running in T3 Code through",
     to: "you are running in T3 Code, which this app calls TX, through",
   },
+  {
+    file: "/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx",
+    from: 'text-muted-foreground">T3</span>',
+    to: 'text-muted-foreground">TX</span>',
+  },
   // Links that would install the official app over this one, or send our users to its makers.
   {
     file: "/apps/web/src/branding.ts",
@@ -326,6 +331,7 @@ export const PHRASES: ReadonlyArray<readonly [from: string, to: string]> = [
   ["T3 thread", "TX thread"],
   ["T3's browser", "TX's browser"],
   ["T3’s browser", "TX’s browser"],
+  ["<strong>T3</strong> Code", "<strong>TX</strong>"],
 ];
 
 /**
