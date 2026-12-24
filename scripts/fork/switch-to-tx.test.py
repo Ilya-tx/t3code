@@ -78,8 +78,8 @@ class World:
 
     def __init__(self):
         self.root = pathlib.Path(tempfile.mkdtemp(prefix="txkit-")).resolve()
-        # However the tests end, what they started ends with them: this waits for the pipe to close.
-        self.guard = subprocess.Popen(["/bin/sh", "-c", 'read -r _; for i in 1 2 3 4 5; do pkill -9 -f "$0/"; sleep 0.2; done', self.root], stdin=subprocess.PIPE, start_new_session=True)
+        # However the tests end, what they started and wrote goes with them: this waits for the pipe to close.
+        self.guard = subprocess.Popen(["/bin/sh", "-c", 'read -r _; for i in 1 2 3 4 5; do pkill -9 -f "$0/"; sleep 0.2; done; rm -rf "$0"', self.root], stdin=subprocess.PIPE, start_new_session=True)
         self.home, self.bin, self.files = self.root / "home", self.root / "bin", self.root / "github"
         self.kit, self.data = self.home / ".t3-switch", self.home / ".t3/userdata"
         for d in (self.home, self.bin, self.files):
@@ -144,7 +144,7 @@ class World:
         # The fork's release from before TX is newer on the page, but no TX release.
         self.releases = [self.entry("0.1.18", [f"t3-0.1.18-linux-x64.tar.gz", "SHA256SUMS"], "2026-12-30"), self.entry(NEW, [f.name for f in self.files.iterdir()], "2026-12-23")]
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}", "TX_API": f"{self.url}/releases", "TX_PAUSE": "0", "TX_APPS": str(self.root / "Applications"),
-                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "closing": 2, "test_backup": False})}
+                    "TX_SWITCH_TEST": json.dumps({"settle": 1, "patience": 6, "quit_patience": 3, "window_patience": 3, "last_patience": 15, "closing": 2, "test_backup": False, "reserve": 2_000_000})}
         if not MAC:
             # No way to the real services; the stand-in also has a name that no real service has.
             nowhere = self.root / "no-systemd"
@@ -175,6 +175,7 @@ class World:
             self.stub("osascript", f"""rm -f "{self.running}"; kill -9 $(cat "{self.root}/pid")""")
             for name in ("codesign", "security", "xattr"):
                 self.stub(name, "exit 0")
+            self.stub("pgrep", "exit 1")  # a real password window of macOS is not the business of the tests
         else:
             versions = self.home / ".t3/runtime/versions"
             (versions / OLD).mkdir(parents=True)
@@ -478,6 +479,22 @@ def TX_without_a_window_brings_T3_Code_back(w):
     assert w.run() == 1 and w.old and "the TX window did not open the chats" in w.last
     (w.root / "no-window").unlink()
     assert w.run() == 0 and w.new
+
+@test
+def TX_waits_while_macOS_asks_for_the_password(w):
+    if not MAC:
+        return "SKIP  only a Mac asks"
+    # The window opens the chats after the password, twice as late as TX gets without the question.
+    w.stub("pgrep", f"""[ -f "{w.root}/no-window" ]""")
+    (w.root / "no-window").touch()
+    def answer():
+        while not list(w.kit.glob("*/switch.log")) or "answers with" not in max(w.kit.glob("*/switch.log")).read_text():
+            time.sleep(0.1)
+        time.sleep(6)
+        w.write("insert into auth_sessions values('desktop-bootstrap',strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        (w.root / "no-window").unlink()
+    threading.Thread(target=answer, daemon=True).start()
+    assert w.run() == 0 and w.new and "answer it" in w.last, w.last
 
 @test
 def a_way_back_that_fails_says_what_to_do(w):
@@ -850,7 +867,7 @@ def tests_that_are_cut_off_leave_nothing_running(w):
         p.kill()
         p.wait()
         time.sleep(2)
-        assert not running(), f"still running after {wait} s"
+        assert not running() and not list(inner.iterdir()), f"something is left after {wait} s"
 
 @test
 def TX_takes_no_settings_from_an_agents_window(w):

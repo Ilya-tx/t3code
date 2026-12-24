@@ -26,7 +26,7 @@ NEW = CFG["version"]
 BUSY = ("preparing", "starting", "running", "waiting")
 GROWTH = 0.25  # of the database, see room()
 MARGIN = 1_000_000_000
-RESERVE = 200_000_000  # part of MARGIN, kept for the way back in case the disk fills up meanwhile
+RESERVE = CFG.get("reserve", 200_000_000)  # part of MARGIN, kept for the way back in case the disk fills up meanwhile
 LOG = None
 
 

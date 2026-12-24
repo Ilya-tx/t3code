@@ -55,6 +55,11 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     from: "you are running in T3 Code through",
     to: "you are running in T3 Code, which this app calls TX, through",
   },
+  {
+    file: "/apps/web/src/components/chat/ThreadDetailsMachineLoad.tsx",
+    from: 'text-muted-foreground">T3</span>',
+    to: 'text-muted-foreground">TX</span>',
+  },
   // Links that would install the official app over this one, or send our users to its makers.
   {
     file: "/apps/web/src/branding.ts",
@@ -157,7 +162,7 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     to: `PRIVACY_POLICY_URL = "${RELEASES}"`,
   },
   {
-    file: "/apps/web/src/components/settings/MultipleAccountsNote.tsx",
+    file: "/packages/client-runtime/src/newProvider.ts",
     from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider",
     to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/faq.md#can-i-add-a-bunch-of-accounts-for-one-provider`,
   },
@@ -200,6 +205,17 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
     file: "/packages/contracts/src/environmentHttp.ts",
     from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#${section}",
     to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/t3-connect-troubleshooting.md#\${section}`,
+  },
+  {
+    file: "/packages/contracts/src/server.ts",
+    from: "https://github.com/pingdotgg/t3code/blob/main/docs/user/updating.md#${section}",
+    to: `https://github.com/${CLI_RELEASE_REPOSITORY}/blob/main/docs/user/updating.md#\${section}`,
+  },
+  {
+    // Which "More info" links in a message can be opened: the guides above.
+    file: "/packages/client-runtime/src/state/server.ts",
+    from: 'T3_DOCS_PATH_PREFIX = "/pingdotgg/t3code/blob/main/docs/"',
+    to: `T3_DOCS_PATH_PREFIX = "/${CLI_RELEASE_REPOSITORY}/blob/main/docs/"`,
   },
   {
     file: "/packages/shared/src/connectAuth.ts",
@@ -319,13 +335,14 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
   },
 ];
 
-/** Phrases rewritten besides the full name. A bare "T3" is never touched. */
+/** Phrases rewritten besides the full name. `rename.ts` decides about a "T3" on its own. */
 export const PHRASES: ReadonlyArray<readonly [from: string, to: string]> = [
   ["T3 home", "TX home"],
   ["T3 server", "TX server"],
   ["T3 thread", "TX thread"],
   ["T3's browser", "TX's browser"],
   ["T3’s browser", "TX’s browser"],
+  ["<strong>T3</strong> Code", "<strong>TX</strong>"],
 ];
 
 /**
