@@ -1,15 +1,22 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Reads the translation files.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import { describe, expect, it } from "vite-plus/test";
 
-import { brandPlugins } from "./plugin.ts";
+import { brandPlugins, renameModule, splitModule } from "./plugin.ts";
 import { findLeftovers, messageKey, renameDeep, renameText, renameTranslations } from "./rename.ts";
 
+const translationPath = (language: string, app = "web") =>
+  NodePath.join(import.meta.dirname, `../../apps/${app}/src/i18n/translations/${language}.json`);
 const translations = (language: string, app = "web") =>
-  NodeFS.readFileSync(
-    new URL(`../../apps/${app}/src/i18n/translations/${language}.json`, import.meta.url),
-    "utf8",
+  NodeFS.readFileSync(translationPath(language, app), "utf8");
+
+/** What a bundler makes of a module: both plugins, one after the other. */
+const bundled = (path: string, source: string) =>
+  brandPlugins().reduce(
+    (code, plugin) => plugin.transform.handler(code, path)?.code ?? code,
+    source,
   );
 
 describe("renameText", () => {
@@ -84,6 +91,26 @@ it("renames a translation where its English text names this app", () => {
   });
 });
 
+it("renames text in a compiled module, never its code", () => {
+  // The React compiler names its variables T0, T1, T2, T3.
+  const compiled = (name: string) => `let T3; const é = "é"; // ${name} is on
+if ($[3] !== T3) { t1 = jsx(T3, { ...T3 , children: ["Restart ${name} and retry.", \`${name} runs \${T3 , T3 } now\`] }); }
+[T3, T2]; T3.displayName = 'In ${name}, too'; t2 = T3 ? T3 : T3!; /The ${name} server stopped/i;
+export { T3 };`;
+  for (const path of ["/x/apps/web/src/a.tsx", "/x/apps/web/src/a.ts"]) {
+    expect(renameModule(path, compiled("T3"))).toBe(compiled("TX"));
+  }
+  expect(renameModule("/x/a.tsx", "<p title='T3 is on'>Restart T3 now</p>")).toBe(
+    "<p title='TX is on'>Restart TX now</p>",
+  );
+  expect(() => renameModule("/x/a.ts", "'T3 Code' = (")).toThrow("cannot read /x/a.ts");
+});
+
+it("tells the code of a module from its text", () => {
+  const parts = splitModule("/x/a.ts", "f(T3, 'T3 is on'); // T3, too\n");
+  expect(parts).toEqual(["f(T3, ", "'T3 is on'", "); ", "// T3, too", "\n"]);
+});
+
 it.each(["web", "desktop", "mobile"])("keeps the makers' name in every language of %s", (app) => {
   const english = translations("en", app);
   const kept = Object.entries(JSON.parse(english) as Record<string, unknown>).filter(([, text]) =>
@@ -97,7 +124,7 @@ it.each(["web", "desktop", "mobile"])("keeps the makers' name in every language 
   for (const language of ["de", "es", "fr", "ja", "ko", "pl", "pt-BR", "ru", "sv", "zh"]) {
     const source = translations(language, app);
     const before = JSON.parse(source);
-    const after = JSON.parse(renameTranslations(source, english));
+    const after = JSON.parse(bundled(translationPath(language, app), source));
     for (const [key] of kept) {
       expect(names(after[key]), `${language}: ${JSON.stringify(after[key])}`).toEqual(
         names(before[key]),

@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
-import { brandPlugins } from "../../scripts/brand/plugin.ts";
+import { brandPlugins, renameModule } from "../../scripts/brand/plugin.ts";
 import { renameText } from "../../scripts/brand/rename.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
@@ -189,7 +189,8 @@ export default mergeConfig(
       define: {
         __T3CODE_SERVER_ASSETS__: renameText(JSON.stringify(serverAssets)),
         __T3CODE_PI_MCP_EXTENSION__: JSON.stringify(
-          renameText(
+          renameModule(
+            "mcpExtension.ts",
             NodeFS.readFileSync(
               new URL("../../packages/provider-pi/src/server/mcpExtension.ts", import.meta.url),
               "utf8",
