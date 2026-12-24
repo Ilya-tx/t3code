@@ -397,6 +397,18 @@ def the_command_tx_comes_and_goes_with_TX(w):
     assert w.run() == 0 and w.new and w.run("back") == 0 and w.old and tx.read_text() == "somebody else's"
 
 @test
+def a_folder_of_commands_that_cannot_change_costs_only_the_short_name(w):
+    if not MAC:
+        return "SKIP  the service has its launcher in it"
+    folder = w.home / ".local/bin"
+    assert w.run() == 0 and w.new
+    folder.chmod(0o555)
+    try:
+        assert w.run("back") == 0 and w.old and w.run() == 0 and w.new and w.run("back") == 0 and w.old
+    finally:
+        folder.chmod(0o755)
+
+@test
 def back_without_the_internet(w):
     assert w.run() == 0 and w.new
     w.up = False

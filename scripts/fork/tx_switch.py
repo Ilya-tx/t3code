@@ -304,16 +304,19 @@ def files_in(folder):
 # --- the two machines -------------------------------------------------------------------------------
 
 def add_command(t3):
-    """`tx` beside `t3`: the same program under its own name. Another `tx` stays as it is."""
-    tx = t3.with_name("tx")
-    if os.path.lexists(t3) and not os.path.lexists(tx):
-        tx.symlink_to(t3.name)
+    """`tx` beside `t3`: the same program under its own name. Another `tx` stays as it is. A folder
+    that cannot be changed costs the short name, never the switch or the way back."""
+    with contextlib.suppress(OSError):
+        tx = t3.with_name("tx")
+        if os.path.lexists(t3) and not os.path.lexists(tx):
+            tx.symlink_to(t3.name)
 
 
 def drop_command(t3):
-    tx = t3.with_name("tx")
-    if tx.is_symlink() and os.readlink(tx) == t3.name:
-        tx.unlink()
+    with contextlib.suppress(OSError):
+        tx = t3.with_name("tx")
+        if tx.is_symlink() and os.readlink(tx) == t3.name:
+            tx.unlink()
 
 
 class Linux:
@@ -522,7 +525,8 @@ class Mac:
         waiting = pathlib.Path(os.path.expanduser(CFG["updater_cache"]))
         if waiting.exists():
             os.rename(waiting, backup / "official-update-that-was-waiting")
-        add_command(self.command)
+        if os.path.realpath(self.command) == os.path.realpath(HOME / "bin/t3"):
+            add_command(self.command)
 
     def start(self):
         app = self.new_app if self.new_app.exists() else self.old_app

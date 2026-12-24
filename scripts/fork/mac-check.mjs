@@ -361,7 +361,7 @@ try {
   quit(plist(newApp, "CFBundleIdentifier"));
   for (let i = 0; i < 20 && running(newApp); i++) await sleep(1000);
   NodeChildProcess.spawnSync("pkill", ["-9", "-f", `${newApp}/Contents/`]); // a question of macOS can hold it
-  await sleep(2000);
+  await sleep(6000);
   const local = ["MOCK_UPDATES=true", "MOCK_UPDATE_SERVER_PORT=3000"];
   NodeChildProcess.execFileSync("open", [
     ...local.flatMap((entry) => ["--env", `T3CODE_DESKTOP_${entry}`]),
