@@ -106,6 +106,24 @@ export { T3 };`;
   expect(() => renameModule("/x/a.ts", "'T3 Code' = (")).toThrow("cannot read /x/a.ts");
 });
 
+it("reads a module without a script ending as code, and stops when it cannot", () => {
+  for (const id of ["virtual:x", "\0virtual:x", "/x/a.vue", "/x/data.json"]) {
+    expect(bundled(id, 'f(T3, "T3 is on");')).toBe('f(T3, "TX is on");');
+    expect(() => bundled(id, "T3 is on, and this is no code")).toThrow("cannot read");
+  }
+  expect(() => bundled("/x/a.css", ".T3 { content: 'T3 is on' }")).toThrow("cannot read");
+});
+
+it("renames a page and a JSON file, never a script or a key in them", () => {
+  const page = (name: string) => `<p>${name} is on</p><script>f(T3)</script>`;
+  expect(bundled("/x/a.html", page("T3"))).toBe(page("TX"));
+  expect(() => bundled("/x/a.html", "<script>f('T3 is on')</script>")).toThrow("changed its code");
+  expect(bundled("/x/package.json", '{ "t3": 1, "productName": "T3 Code" }')).toBe(
+    '{ "t3": 1, "productName": "TX" }',
+  );
+  expect(() => bundled("/x/a.json", '{ "T3 Code": 1 }')).toThrow("changed its keys");
+});
+
 it("tells the code of a module from its text", () => {
   const parts = splitModule("/x/a.ts", "f(T3, 'T3 is on'); // T3, too\n");
   expect(parts).toEqual(["f(T3, ", "'T3 is on'", "); ", "// T3, too", "\n"]);

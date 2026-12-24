@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import { parseSync } from "vite-plus";
 
 import { BRAND, FILE_PATCHES, KEPT_FILES } from "./brand.ts";
-import { renameText, renameTranslations } from "./rename.ts";
+import { renameDeep, renameText, renameTranslations } from "./rename.ts";
 
 const modulePath = (id: string) => id.replace(/[?#].*$/, "").replaceAll("\\", "/");
 const TRANSLATION = /^(.*\/i18n\/translations\/)(?!en\.json$)[\w-]+\.json$/;
@@ -27,7 +27,8 @@ function textNodes(node: unknown): Range[] {
 
 /** Splits a module: every second part is text or a comment, the parts between are code. */
 export function splitModule(path: string, source: string): string[] {
-  const { program, comments, errors } = parseSync(path, source);
+  // A module without a script ending, such as a virtual one, reaches the rename compiled.
+  const { program, comments, errors } = parseSync(SCRIPT.test(path) ? path : `${path}.jsx`, source);
   if (errors.length > 0) throw new Error(`brand: cannot read ${path}: ${errors[0]!.message}`);
   const parts: string[] = [];
   let done = 0;
@@ -45,12 +46,29 @@ const codeOf = (path: string, source: string) =>
     .filter((_, index) => index % 2 === 0)
     .join("\0");
 
+const scriptsOf = (html: string) => html.match(/<script[\s\S]*?<\/script/gi)?.join("\0");
+
+/** A page or a JSON file renamed, or null for code: some JSON arrives here compiled. */
+function renameData(path: string, source: string): string | null {
+  const renamed = renameText(source);
+  if (path.endsWith(".html")) {
+    if (scriptsOf(renamed) === scriptsOf(source)) return renamed;
+    throw new Error(`brand: renaming ${path} changed its code.`);
+  }
+  if (!path.endsWith(".json") || !/^\s*[[{]/.test(source)) return null;
+  const values = JSON.stringify(renameDeep(JSON.parse(source), renameText));
+  if (JSON.stringify(JSON.parse(renamed)) === values) return renamed;
+  throw new Error(`brand: renaming ${path} changed its keys.`);
+}
+
 /**
  * A module renamed inside its text only: in code a "T3" can be a variable, as the React compiler
- * names its own. A build that would change code stops here.
+ * names its own. A build that would change code, or holds a module it cannot read, stops here.
  */
 export function renameModule(path: string, source: string): string {
-  if (!SCRIPT.test(path) || renameText(source) === source) return renameText(source);
+  if (renameText(source) === source) return source;
+  const data = renameData(path, source);
+  if (data !== null) return data;
   const renamed = splitModule(path, source)
     .map((part, index) => (index % 2 === 0 ? part : renameText(part)))
     .join("");
