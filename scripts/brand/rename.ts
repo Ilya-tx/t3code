@@ -19,27 +19,28 @@ const PATTERN = new RegExp(
   "g",
 );
 
-/** `text` with the upstream product name replaced by ours. */
-export function renameText(text: string): string {
-  if (!text.includes("T3")) return text;
-  return text.replace(PATTERN, (match, keep?: string, name?: string) => {
+const rename = (text: string, plain: string): string =>
+  text.replace(PATTERN, (match, keep?: string, name?: string) => {
     if (keep !== undefined) return keep;
-    if (name === undefined) return phrases.get(match) ?? BRAND.name;
+    if (name === undefined) return phrases.get(match) ?? plain;
     return name.endsWith("s") ? `${BRAND.name}s` : BRAND.name;
   });
-}
+
+/** `text` with the upstream product name replaced by ours. */
+export const renameText = (text: string): string =>
+  text.includes("T3") ? rename(text, BRAND.name) : text;
 
 /** Every string in `value`, renamed. */
-export function renameDeep<T>(value: T): T {
-  if (typeof value === "string") return renameText(value) as T;
-  if (Array.isArray(value)) return value.map((entry) => renameDeep(entry)) as T;
+export function renameDeep<T>(value: T, renameString = renameText): T {
+  if (typeof value === "string") return renameString(value) as T;
+  if (Array.isArray(value)) return value.map((entry) => renameDeep(entry, renameString)) as T;
   if (
     typeof value === "object" &&
     value !== null &&
     Object.getPrototypeOf(value) === Object.prototype
   )
     return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [key, renameDeep(entry)]),
+      Object.entries(value).map(([key, entry]) => [key, renameDeep(entry, renameString)]),
     ) as T;
   return value;
 }
@@ -51,43 +52,43 @@ export const messageKey = (text: string): string =>
     .digest("hex")
     .slice(0, 16);
 
-const MAKERS_TEXT = new RegExp(`T3 (?:${MAKERS})\\b`);
 const PLAIN_ANYWHERE =
   /(?<![\w@/.])T3(?![\w./@]|[ \u00a0](?:Connect|Tools|Chat|Code|Stack)\b|[ -]?[Tt]eam)/g;
 
+/** The makers' name is left in an English text once ours is in, so it is meant in a translation too. */
+const namesMakers = (english: unknown) => /\bT3\b/.test(renameText(JSON.stringify(english ?? "")));
+
 /**
- * A translation file renamed. Other languages put the name anywhere, so the English text of a key
- * decides: where it names this app alone, every "T3" of the translation is this app.
- *
- * A `msg("…")` text is looked up while the app runs, by the hash of its English text as built, so
- * a renamed one is listed under that key too.
+ * Other languages put the name anywhere, so the English text of a key decides whom a "T3" means.
+ * A `msg("…")` text is looked up by the hash of its English as built, so it gets that key too.
  */
 export function renameTranslations(source: string, english: string): string {
   const texts = JSON.parse(english) as Record<string, unknown>;
-  const everywhere = (value: unknown): unknown => {
-    if (typeof value === "string") return renameText(value).replace(PLAIN_ANYWHERE, BRAND.name);
-    if (Array.isArray(value)) return value.map(everywhere);
-    if (typeof value !== "object" || value === null) return value;
-    return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [key, everywhere(entry)]),
-    );
-  };
   const renamed = Object.entries(JSON.parse(source) as Record<string, unknown>).flatMap(
     ([key, value]) => {
-      const text = JSON.stringify(texts[key] ?? "");
-      const ours = renameText(text) !== text && !MAKERS_TEXT.test(text.replaceAll("T3 Code", ""));
-      const entry = ours ? everywhere(value) : renameDeep(value);
       const before = texts[key];
-      const built = typeof before === "string" ? renameText(before) : before;
-      return typeof built !== "string" || built === before
-        ? [[key, entry]]
-        : [
+      const built = renameDeep(before);
+      const ours = JSON.stringify(built) !== JSON.stringify(before);
+      const entry = renameDeep(value, (text) => {
+        if (namesMakers(before)) return rename(text, "T3");
+        return ours ? renameText(text).replace(PLAIN_ANYWHERE, BRAND.name) : renameText(text);
+      });
+      return typeof built === "string" && ours
+        ? [
             [key, entry],
             [messageKey(built), entry],
-          ];
+          ]
+        : [[key, entry]];
     },
   );
   return JSON.stringify(Object.fromEntries(renamed));
+}
+
+/** The renamed translations that keep the makers' name, for the check of a build. */
+export function makersTranslations(source: string, english: string): string {
+  const texts = JSON.parse(english) as Record<string, unknown>;
+  const renamed = JSON.parse(renameTranslations(source, english)) as Record<string, unknown>;
+  return JSON.stringify(Object.entries(renamed).filter(([key]) => namesMakers(texts[key])));
 }
 
 /** Built and source text compared without quoting, escapes and line breaks. */

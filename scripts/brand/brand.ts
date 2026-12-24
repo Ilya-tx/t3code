@@ -324,7 +324,7 @@ export const FILE_PATCHES: ReadonlyArray<FilePatch> = [
   },
 ];
 
-/** Phrases rewritten besides the full name. A bare "T3" is never touched. */
+/** Phrases rewritten besides the full name. `rename.ts` decides about a "T3" on its own. */
 export const PHRASES: ReadonlyArray<readonly [from: string, to: string]> = [
   ["T3 home", "TX home"],
   ["T3 server", "TX server"],

@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { FILE_PATCHES, KEPT_FILES, KEPT_TEXT, KEPT_VALUES } from "./brand.ts";
-import { findLeftovers, normalizeText } from "./rename.ts";
+import { findLeftovers, makersTranslations, normalizeText } from "./rename.ts";
 
 /**
  * Fails when built output still shows the upstream name or an unapproved maker host:
@@ -56,10 +56,17 @@ const ALLOWED_MAKER_HOSTS: ReadonlyArray<MakerHostAllowance> = [
 ];
 
 // What kept modules say is expected to reach the build, and nothing else is.
+const root = NodePath.join(import.meta.dirname, "../..");
+const readSource = (file: string) => NodeFS.readFileSync(NodePath.join(root, file), "utf8");
 const keptText = normalizeText(
   [
-    ...KEPT_FILES.map((file) =>
-      NodeFS.readFileSync(NodePath.join(import.meta.dirname, "../..", file), "utf8"),
+    ...KEPT_FILES.map(readSource),
+    ...NodeFS.globSync("apps/{web,desktop}/src/i18n/translations/*.json", { cwd: root }).map(
+      (file) =>
+        makersTranslations(
+          readSource(file),
+          readSource(NodePath.join(NodePath.dirname(file), "en.json")),
+        ),
     ),
     ...KEPT_TEXT,
     ...FILE_PATCHES.map((patch) => patch.to),

@@ -6,9 +6,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { brandPlugins } from "./plugin.ts";
 import { findLeftovers, messageKey, renameDeep, renameText, renameTranslations } from "./rename.ts";
 
-const translations = (language: string) =>
+const translations = (language: string, app = "web") =>
   NodeFS.readFileSync(
-    new URL(`../../apps/web/src/i18n/translations/${language}.json`, import.meta.url),
+    new URL(`../../apps/${app}/src/i18n/translations/${language}.json`, import.meta.url),
     "utf8",
   );
 
@@ -82,6 +82,28 @@ it("renames a translation where its English text names this app", () => {
     ...german,
     a: [["x"], " stoppt TX-Aufgaben, siehe `t3 up`"],
   });
+});
+
+it.each(["web", "desktop", "mobile"])("keeps the makers' name in every language of %s", (app) => {
+  const english = translations("en", app);
+  const kept = Object.entries(JSON.parse(english) as Record<string, unknown>).filter(([, text]) =>
+    /\bT3\b/.test(renameText(JSON.stringify(text))),
+  );
+  expect(kept.length).toBeGreaterThan(0);
+  const names = (entry: unknown) =>
+    JSON.stringify(entry)
+      .replaceAll("T3 Code", "")
+      .match(/\bT3\b/g) ?? [];
+  for (const language of ["de", "es", "fr", "ja", "ko", "pl", "pt-BR", "ru", "sv", "zh"]) {
+    const source = translations(language, app);
+    const before = JSON.parse(source);
+    const after = JSON.parse(renameTranslations(source, english));
+    for (const [key] of kept) {
+      expect(names(after[key]), `${language}: ${JSON.stringify(after[key])}`).toEqual(
+        names(before[key]),
+      );
+    }
+  }
 });
 
 it("lists a renamed translation under the key of the English text as built", () => {
