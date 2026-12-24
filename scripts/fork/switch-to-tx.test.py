@@ -173,6 +173,10 @@ class World:
             self.old_app = fake_app(self.root / "Applications", "T3 Code (Beta).app", OLD, "old.id")
             self.stub("open", f"""a="$1"; (exec -a "$a/Contents/MacOS/prog" /bin/sleep 999) >/dev/null 2>&1 & echo $! > "{self.root}/pid"; v=$(sed -n 's#.*<string>\\([0-9][0-9.]*\\)</string>.*#\\1#p' "$a/Contents/Info.plist")\n{self.answers()}""")
             self.stub("osascript", f"""rm -f "{self.running}"; kill -9 $(cat "{self.root}/pid")""")
+            command = self.home / ".local/bin/t3"
+            command.parent.mkdir(parents=True)
+            (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True)
+            command.symlink_to(self.home / ".t3/bin/t3")
             for name in ("codesign", "security", "xattr"):
                 self.stub(name, "exit 0")
             self.stub("pgrep", "exit 1")  # a real password window of macOS is not the business of the tests
@@ -383,6 +387,14 @@ def back_and_forth(w):
     assert w.run("back") == 0 and w.old and (w.data / "settings.json").read_text() == "before"
     assert w.run("back") == 1 and w.old and "no switch to undo" in w.last
     assert w.run() == 0 and w.new and w.backups == 2
+
+@test
+def the_command_tx_comes_and_goes_with_TX(w):
+    tx = w.home / ".local/bin/tx"
+    assert w.run() == 0 and w.new and os.readlink(tx) == "t3"
+    assert w.run("back") == 0 and w.old and not os.path.lexists(tx)
+    tx.write_text("somebody else's")
+    assert w.run() == 0 and w.new and w.run("back") == 0 and w.old and tx.read_text() == "somebody else's"
 
 @test
 def back_without_the_internet(w):

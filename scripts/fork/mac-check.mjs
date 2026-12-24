@@ -73,6 +73,8 @@ const quit = (id) => {
     timeout: 30_000,
   });
 };
+const running = (app) =>
+  NodeChildProcess.spawnSync("pgrep", ["-f", `${app}/Contents/MacOS/`]).status === 0;
 const plist = (app, key) =>
   NodeChildProcess.execFileSync("plutil", ["-extract", key, "raw", `${app}/Contents/Info.plist`], {
     encoding: "utf8",
@@ -354,6 +356,20 @@ try {
     NodeFS.existsSync(tx) ? NodeFS.readlinkSync(tx) : "missing",
   );
 
+  // On GitHub's machines the builds point at the releases of this repository. This start points at the feed.
+  await browser.close();
+  quit(plist(newApp, "CFBundleIdentifier"));
+  for (let i = 0; i < 20 && running(newApp); i++) await sleep(1000);
+  NodeChildProcess.spawnSync("pkill", ["-9", "-f", `${newApp}/Contents/`]); // a question of macOS can hold it
+  await sleep(2000);
+  const local = ["MOCK_UPDATES=true", "MOCK_UPDATE_SERVER_PORT=3000"];
+  NodeChildProcess.execFileSync("open", [
+    ...local.flatMap((entry) => ["--env", `T3CODE_DESKTOP_${entry}`]),
+    newApp,
+    ...debug,
+  ]);
+  ({ browser, page } = await connect("update"));
+
   const feed = NodePath.join(builds, `app-${second}`);
   const server = NodeHttp.createServer((request, response) => {
     const file = NodePath.join(feed, NodePath.basename(new URL(request.url, "http://x").pathname));
@@ -389,8 +405,7 @@ try {
   expect("update installs", installed() === second, installed());
   let relaunched = false;
   for (let i = 0; i < 40 && !relaunched; i++) {
-    relaunched =
-      NodeChildProcess.spawnSync("pgrep", ["-f", `${newApp}/Contents/MacOS/`]).status === 0;
+    relaunched = running(newApp);
     await sleep(1000);
   }
   await sleep(10_000);

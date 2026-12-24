@@ -303,6 +303,19 @@ def files_in(folder):
 
 # --- the two machines -------------------------------------------------------------------------------
 
+def add_command(t3):
+    """`tx` beside `t3`: the same program under its own name. Another `tx` stays as it is."""
+    tx = t3.with_name("tx")
+    if os.path.lexists(t3) and not os.path.lexists(tx):
+        tx.symlink_to(t3.name)
+
+
+def drop_command(t3):
+    tx = t3.with_name("tx")
+    if tx.is_symlink() and os.readlink(tx) == t3.name:
+        tx.unlink()
+
+
 class Linux:
     unit = CFG.get("unit")
     unit_file = pathlib.Path(os.path.expanduser(CFG.get("unit_file", "/nonexistent")))
@@ -339,13 +352,8 @@ class Linux:
         for f in (self.unit_file, self.launcher):
             if not f.exists() or f"versions/{NEW}/" in f.read_text():
                 replace_file(backup / f.name, f, (backup / f.name).read_text().replace(f"versions/{kept}/", f"versions/{now}/"))
-        self.drop_command()
+        drop_command(self.launcher)
         self.ctl("daemon-reload", check=False)
-
-    def drop_command(self):
-        tx = self.launcher.with_name("tx")
-        if tx.is_symlink() and os.readlink(tx) == self.launcher.name:
-            tx.unlink()
 
     @property
     def start_by_hand(self):
@@ -388,9 +396,7 @@ class Linux:
         old = self.old()
         rewrite(self.unit_file, self.unit_file.read_text().replace(f"versions/{old}/", f"versions/{NEW}/").replace("Description=T3 Code server", "Description=TX server"))
         rewrite(self.launcher, self.launcher.read_text().replace(f"versions/{old}/", f"versions/{NEW}/"))
-        tx = self.launcher.with_name("tx")
-        if not os.path.lexists(tx):
-            tx.symlink_to(self.launcher.name)
+        add_command(self.launcher)
         # Last, because it decides which version runs.
         rewrite(self.state, json.dumps({"protocol": json.loads(self.state.read_text())["protocol"], "activeVersion": NEW}, indent=2) + "\n")
 
@@ -409,13 +415,14 @@ class Linux:
             os.rename(part, there)
         for f in (self.unit_file, self.launcher, self.state):  # the one that decides comes last
             replace_file(backup / f.name, f)
-        self.drop_command()
+        drop_command(self.launcher)
 
     def tidy(self, backup):
         pass
 
 
 class Mac:
+    command = pathlib.Path(os.path.expanduser("~/.local/bin/t3"))  # the app makes it, for a terminal
     old_app = pathlib.Path(CFG.get("old_app", "/nonexistent"))
     new_app = pathlib.Path(CFG.get("new_app", "/nonexistent"))
     archive = pathlib.Path(os.path.expanduser(CFG.get("archive", "/nonexistent")))
@@ -446,7 +453,7 @@ class Mac:
         return self.info(there if there.exists() else self.old_app)["CFBundleShortVersionString"]
 
     def mend(self, backup):
-        pass
+        drop_command(self.command)
 
     @property
     def start_by_hand(self):
@@ -515,6 +522,7 @@ class Mac:
         waiting = pathlib.Path(os.path.expanduser(CFG["updater_cache"]))
         if waiting.exists():
             os.rename(waiting, backup / "official-update-that-was-waiting")
+        add_command(self.command)
 
     def start(self):
         app = self.new_app if self.new_app.exists() else self.old_app
@@ -537,6 +545,7 @@ class Mac:
             if self.old_app.exists():  # installed again by hand since
                 os.rename(self.old_app, backup / f"T3-Code-taken-out-{int(time.time())}.app")
             os.rename(kept, self.old_app)
+        drop_command(self.command)
 
     def tidy(self, backup):
         shutil.rmtree(backup / "new", ignore_errors=True)
