@@ -8724,22 +8724,52 @@
   "3b920b9d4a91546f": "Wygasło",
   "8cdd7f00d12998d9": "Wygasa za chwilę",
   "6d29eb163aa86dc7": ["Wygasa za ", ["duration"]],
-  "c64dc6177aadc324": [["count", "plural", { "few": ["Odpowiedziano na ", ["count"], " zatwierdzenia podzadań"], "many": ["Odpowiedziano na ", ["count"], " zatwierdzeń podzadań"], "one": ["Odpowiedziano na ", ["count"], " zatwierdzenie podzadania"], "other": ["Odpowiedziano na ", ["count"], " zatwierdzeń podzadań"] }]],
-  "740aef2bb0e5e885": [["count", "plural", { "few": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzenia podzadań"], "many": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzeń podzadań"], "one": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzenie podzadania"], "other": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzeń podzadań"] }]],
+  "c64dc6177aadc324": [
+    ["count", "plural", { "few": ["Odpowiedziano na ", ["count"], " zatwierdzenia podzadań"], "many": ["Odpowiedziano na ", ["count"], " zatwierdzeń podzadań"], "one": ["Odpowiedziano na ", ["count"], " zatwierdzenie podzadania"], "other": ["Odpowiedziano na ", ["count"], " zatwierdzeń podzadań"] }]
+  ],
+  "740aef2bb0e5e885": [
+    [
+      "count",
+      "plural",
+      { "few": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzenia podzadań"], "many": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzeń podzadań"], "one": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzenie podzadania"], "other": ["Próbowano odpowiedzieć na ", ["count"], " zatwierdzeń podzadań"] }
+    ]
+  ],
   "dc78de041c12a7d0": [["count", "plural", { "few": ["Uzgodniono ", ["count"], " krawędzie zadań"], "many": ["Uzgodniono ", ["count"], " krawędzi zadań"], "one": ["Uzgodniono ", ["count"], " krawędź zadania"], "other": ["Uzgodniono ", ["count"], " krawędzi zadań"] }]],
   "dd0498072910917f": [["count", "plural", { "few": ["Próbowano uzgodnić ", ["count"], " krawędzie zadań"], "many": ["Próbowano uzgodnić ", ["count"], " krawędzi zadań"], "one": ["Próbowano uzgodnić ", ["count"], " krawędź zadania"], "other": ["Próbowano uzgodnić ", ["count"], " krawędzi zadań"] }]],
   "6f3487f751641bb2": [["count", "plural", { "few": ["Przeszukano historię sesji ", ["count"], " razy"], "many": ["Przeszukano historię sesji ", ["count"], " razy"], "one": ["Przeszukano historię sesji ", ["count"], " raz"], "other": ["Przeszukano historię sesji ", ["count"], " razy"] }]],
-  "e21151f3a60c2734": [["count", "plural", { "few": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "many": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "one": ["Próbowano przeszukać historię sesji ", ["count"], " raz"], "other": ["Próbowano przeszukać historię sesji ", ["count"], " razy"] }]],
+  "e21151f3a60c2734": [
+    ["count", "plural", { "few": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "many": ["Próbowano przeszukać historię sesji ", ["count"], " razy"], "one": ["Próbowano przeszukać historię sesji ", ["count"], " raz"], "other": ["Próbowano przeszukać historię sesji ", ["count"], " razy"] }]
+  ],
   "dbeaed392d764a29": [["count", "plural", { "few": ["Sprawdzono stan przełączania kont ", ["count"], " razy"], "many": ["Sprawdzono stan przełączania kont ", ["count"], " razy"], "one": ["Sprawdzono stan przełączania kont ", ["count"], " raz"], "other": ["Sprawdzono stan przełączania kont ", ["count"], " razy"] }]],
-  "50f66b54aa472f7f": [["count", "plural", { "few": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"], "many": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"], "one": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " raz"], "other": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"] }]],
+  "50f66b54aa472f7f": [
+    [
+      "count",
+      "plural",
+      { "few": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"], "many": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"], "one": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " raz"], "other": ["Próbowano sprawdzić stan przełączania kont ", ["count"], " razy"] }
+    ]
+  ],
   "877be136240c1df3": [["count", "plural", { "few": ["Zarządzano ", ["count"], " wyzwalaczami automatyzacji"], "many": ["Zarządzano ", ["count"], " wyzwalaczami automatyzacji"], "one": ["Zarządzano ", ["count"], " wyzwalaczem automatyzacji"], "other": ["Zarządzano ", ["count"], " wyzwalaczami automatyzacji"] }]],
-  "f9475a4fd95dc0c0": [["count", "plural", { "few": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"], "many": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"], "one": ["Próbowano zarządzać ", ["count"], " wyzwalaczem automatyzacji"], "other": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"] }]],
+  "f9475a4fd95dc0c0": [
+    [
+      "count",
+      "plural",
+      { "few": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"], "many": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"], "one": ["Próbowano zarządzać ", ["count"], " wyzwalaczem automatyzacji"], "other": ["Próbowano zarządzać ", ["count"], " wyzwalaczami automatyzacji"] }
+    ]
+  ],
   "cb1e4a78186f70f3": [["count", "plural", { "few": ["Wyłączono ", ["count"], " automatyzacje"], "many": ["Wyłączono ", ["count"], " automatyzacji"], "one": ["Wyłączono ", ["count"], " automatyzację"], "other": ["Wyłączono ", ["count"], " automatyzacji"] }]],
   "897316ce2d361ee8": [["count", "plural", { "few": ["Próbowano wyłączyć ", ["count"], " automatyzacje"], "many": ["Próbowano wyłączyć ", ["count"], " automatyzacji"], "one": ["Próbowano wyłączyć ", ["count"], " automatyzację"], "other": ["Próbowano wyłączyć ", ["count"], " automatyzacji"] }]],
   "53ca7dac1079bc7c": [["count", "plural", { "few": ["Odczytano ", ["count"], " pamięci automatyzacji"], "many": ["Odczytano ", ["count"], " pamięci automatyzacji"], "one": ["Odczytano ", ["count"], " pamięć automatyzacji"], "other": ["Odczytano ", ["count"], " pamięci automatyzacji"] }]],
-  "a00c927b55f8a477": [["count", "plural", { "few": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"], "many": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"], "one": ["Próbowano odczytać ", ["count"], " pamięć automatyzacji"], "other": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"] }]],
+  "a00c927b55f8a477": [
+    ["count", "plural", { "few": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"], "many": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"], "one": ["Próbowano odczytać ", ["count"], " pamięć automatyzacji"], "other": ["Próbowano odczytać ", ["count"], " pamięci automatyzacji"] }]
+  ],
   "085fd876c27f62cf": [["count", "plural", { "few": ["Zaktualizowano ", ["count"], " pamięci automatyzacji"], "many": ["Zaktualizowano ", ["count"], " pamięci automatyzacji"], "one": ["Zaktualizowano ", ["count"], " pamięć automatyzacji"], "other": ["Zaktualizowano ", ["count"], " pamięci automatyzacji"] }]],
-  "f62f665d69f4ce07": [["count", "plural", { "few": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"], "many": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"], "one": ["Próbowano zaktualizować ", ["count"], " pamięć automatyzacji"], "other": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"] }]],
+  "f62f665d69f4ce07": [
+    [
+      "count",
+      "plural",
+      { "few": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"], "many": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"], "one": ["Próbowano zaktualizować ", ["count"], " pamięć automatyzacji"], "other": ["Próbowano zaktualizować ", ["count"], " pamięci automatyzacji"] }
+    ]
+  ],
   "bf26b75a0ab83725": ["Brak · ", ["path"]],
   "2f324e8524f58104": ["To nie jest repozytorium Git · ", ["path"]],
   "3864a6c328945b28": ["Usuń ", ["name"], " z tego wątku"],
