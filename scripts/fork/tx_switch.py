@@ -13,7 +13,7 @@ Run from a plain terminal, never from a chat: stopping T3 ends every chat.
 switch-to-tx.sh runs it and writes its settings, switch.json, beside this file. TX_SWITCH_CONFIG
 names another settings file (rehearsals).
 """
-import contextlib, fcntl, hashlib, json, os, pathlib, platform, plistlib, re, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
+import contextlib, fcntl, hashlib, json, math, os, pathlib, platform, plistlib, re, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 MAC = platform.system() == "Darwin"
@@ -25,7 +25,7 @@ DB = DATA / "statev2.sqlite"
 NEW = CFG["version"]
 BUSY = ("preparing", "starting", "running", "waiting")
 GROWTH = 0.25  # of the database, see room()
-MARGIN = 1_000_000_000
+MARGIN = 3_000_000_000 if MAC else 1_000_000_000  # a Mac short of memory puts 1 to 2 GB of it on the same disk within minutes
 RESERVE = CFG.get("reserve", 200_000_000)  # part of MARGIN, kept for the way back in case the disk fills up meanwhile
 LOG = None
 
@@ -269,16 +269,29 @@ def asked():
     return MAC and subprocess.run(["pgrep", "-x", "SecurityAgent"], capture_output=True).returncode == 0
 
 
+def answer():
+    """What to click. On the way back the window can still be the one that TX opened."""
+    shows = "macOS shows a password window, perhaps behind another question. "
+    if BOX.new_app.exists():
+        return shows + 'If it says "t3code Safe Storage", type your Mac password there and click Always Allow'
+    return shows + "With the small TX icon on it, click Deny. With the icon of T3 Code, type your Mac password and click Always Allow"
+
+
 def wait(what, test, seconds, asking=0):
-    """Until test gives something. With a password window open it waits up to `asking` seconds instead."""
-    began, told = time.time(), False
-    while time.time() - began < (max(seconds, asking) if told else seconds):
+    """Until test gives something. With a password window open it waits up to `asking` seconds instead.
+    Says every minute what it waits for."""
+    began, told, question = time.time(), 0, False
+    while (spent := time.time() - began) < seconds:
         got = test()
         if got:
             return got
-        if asking and not told and asked():
-            say("If macOS asks for your password in a window of its own, answer it. The app waits for it.")
-            told = True
+        first = bool(asking) and not question and asked()
+        if first:
+            question, seconds = True, max(seconds, asking)
+        if first or spent - told >= 60:
+            told, left = spent, math.ceil((seconds - spent) / 60)
+            left = f"up to {left} more minute{'s' if left > 1 else ''}"
+            say(f"{answer()}. Waiting for that, {left}" if first or question and asked() else f"still waiting, {left}: {what}")
         time.sleep(1)
     raise Stop(f"{what}: nothing after {time.time() - began:.0f}s")
 
@@ -302,6 +315,26 @@ def files_in(folder):
 
 
 # --- the two machines -------------------------------------------------------------------------------
+
+def add_command(t3):
+    """`tx` beside `t3`: the same program under its own name. Another `tx` stays as it is. A folder
+    that cannot be changed costs the short name, never the switch or the way back."""
+    try:
+        tx = t3.with_name("tx")
+        if os.path.lexists(t3) and not os.path.lexists(tx):
+            tx.symlink_to(t3.name)
+    except OSError as error:
+        say(f"the short command tx could not be made ({why(error)}); t3 starts the same program")
+
+
+def drop_command(t3):
+    try:
+        tx = t3.with_name("tx")
+        if tx.is_symlink() and os.readlink(tx) == t3.name:
+            tx.unlink()
+    except OSError as error:
+        say(f"the command tx could not be removed ({why(error)}); it starts what t3 starts")
+
 
 class Linux:
     unit = CFG.get("unit")
@@ -339,13 +372,8 @@ class Linux:
         for f in (self.unit_file, self.launcher):
             if not f.exists() or f"versions/{NEW}/" in f.read_text():
                 replace_file(backup / f.name, f, (backup / f.name).read_text().replace(f"versions/{kept}/", f"versions/{now}/"))
-        self.drop_command()
+        drop_command(self.launcher)
         self.ctl("daemon-reload", check=False)
-
-    def drop_command(self):
-        tx = self.launcher.with_name("tx")
-        if tx.is_symlink() and os.readlink(tx) == self.launcher.name:
-            tx.unlink()
 
     @property
     def start_by_hand(self):
@@ -388,9 +416,7 @@ class Linux:
         old = self.old()
         rewrite(self.unit_file, self.unit_file.read_text().replace(f"versions/{old}/", f"versions/{NEW}/").replace("Description=T3 Code server", "Description=TX server"))
         rewrite(self.launcher, self.launcher.read_text().replace(f"versions/{old}/", f"versions/{NEW}/"))
-        tx = self.launcher.with_name("tx")
-        if not os.path.lexists(tx):
-            tx.symlink_to(self.launcher.name)
+        add_command(self.launcher)
         # Last, because it decides which version runs.
         rewrite(self.state, json.dumps({"protocol": json.loads(self.state.read_text())["protocol"], "activeVersion": NEW}, indent=2) + "\n")
 
@@ -409,13 +435,14 @@ class Linux:
             os.rename(part, there)
         for f in (self.unit_file, self.launcher, self.state):  # the one that decides comes last
             replace_file(backup / f.name, f)
-        self.drop_command()
+        drop_command(self.launcher)
 
     def tidy(self, backup):
         pass
 
 
 class Mac:
+    command = pathlib.Path(os.path.expanduser("~/.local/bin/t3"))  # the app makes it, for a terminal
     old_app = pathlib.Path(CFG.get("old_app", "/nonexistent"))
     new_app = pathlib.Path(CFG.get("new_app", "/nonexistent"))
     archive = pathlib.Path(os.path.expanduser(CFG.get("archive", "/nonexistent")))
@@ -446,7 +473,7 @@ class Mac:
         return self.info(there if there.exists() else self.old_app)["CFBundleShortVersionString"]
 
     def mend(self, backup):
-        pass
+        drop_command(self.command)
 
     @property
     def start_by_hand(self):
@@ -487,8 +514,14 @@ class Mac:
         apps = [a for a in (self.old_app, self.new_app) if (a / "Contents/Info.plist").exists()]
         for app in apps:
             if self.pids(app):
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', check=False, timeout=120)
+                say(f"closing {app.stem}. If macOS asks whether this window may control {app.stem}, click Allow")
+                if force and asked():
+                    say(f"macOS shows a password window, perhaps behind another question, and {app.stem} waits for it. With the small {app.stem} icon on it, click Deny: {app.stem} closes anyway. Without a click this goes on by itself, in up to 5 minutes")
+                try:
+                    run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', timeout=120)
+                except (Stop, subprocess.TimeoutExpired):
+                    if not (force and asked()):
+                        say(f"{app.stem} has not closed yet. You can close it yourself: click it and press Cmd-Q")
         gone = lambda: not any(self.pids(a) for a in apps)
         closed = lambda: gone() and (not held() or (force and only_readers()))
         try:
@@ -515,6 +548,8 @@ class Mac:
         waiting = pathlib.Path(os.path.expanduser(CFG["updater_cache"]))
         if waiting.exists():
             os.rename(waiting, backup / "official-update-that-was-waiting")
+        if os.path.realpath(self.command) == os.path.realpath(HOME / "bin/t3"):
+            add_command(self.command)
 
     def start(self):
         app = self.new_app if self.new_app.exists() else self.old_app
@@ -537,6 +572,7 @@ class Mac:
             if self.old_app.exists():  # installed again by hand since
                 os.rename(self.old_app, backup / f"T3-Code-taken-out-{int(time.time())}.app")
             os.rename(kept, self.old_app)
+        drop_command(self.command)
 
     def tidy(self, backup):
         shutil.rmtree(backup / "new", ignore_errors=True)
@@ -558,23 +594,25 @@ def which():
     print("TX" if s and s[0] == NEW else "old" if s else "nothing")
 
 
-def room(left=0):
+def room(left=0, unpacked=False):
     """The free disk, or a stop when the busiest moment of a switch would not fit.
 
     That is the package, the unpacked program and what TX writes again in the database. Measured on
     copies of real chats, from step 161 to 178: 115 MB for a database of 1.3 GB and 262 MB for one of
-    5.2 GB, so 9% at most. The backup shares its blocks with the original and adds nothing at first;
-    on a disk that cannot do that, it counts in full with the old program beside it, and once more for
-    the way back.
+    5.2 GB; to step 182, 150 MB for 1.9 GB; so 9% at most. The backup shares its blocks with the
+    original and adds nothing at first; on a disk that cannot do that, it counts in full with the old
+    program beside it, and once more for the way back.
+    `unpacked` is the last look, with the program on the disk already and nothing changed yet.
     """
     free = shutil.disk_usage(HOME).free
     database = sum(pathlib.Path(f"{DB}{tail}").stat().st_size for tail in ("", "-wal") if pathlib.Path(f"{DB}{tail}").exists())
     program = CFG.get("unpacked", 1_000_000_000)
-    need = left + program + int(database * GROWTH) + MARGIN
+    need = left + int(database * GROWTH) + MARGIN + (-RESERVE if unpacked else program)
     if not shares_blocks():
-        need += 2 * (database + program)
+        need += 2 * database + (1 if unpacked else 2) * program
     if free < need:
-        raise Stop(f"only {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed")
+        raise Stop(f"only {free / 1e9:.1f} GB free, {need / 1e9:.1f} GB needed. Nothing was changed"
+                   + (". Closing large programs or restarting the Mac also frees some" if MAC else ""))
     return free
 
 
@@ -830,8 +868,10 @@ def go():
         if names := busy():
             say(f"started meanwhile, so this waits again:\n{named(names)}")
             idle()
+        room(unpacked=True)  # the disk may have filled up during the wait
     except BaseException:
         free_reserve(backup)
+        BOX.tidy(backup)
         raise
     # Everything slow is done. From here T3 is away.
     if MAC:

@@ -173,6 +173,10 @@ class World:
             self.old_app = fake_app(self.root / "Applications", "T3 Code (Beta).app", OLD, "old.id")
             self.stub("open", f"""a="$1"; (exec -a "$a/Contents/MacOS/prog" /bin/sleep 999) >/dev/null 2>&1 & echo $! > "{self.root}/pid"; v=$(sed -n 's#.*<string>\\([0-9][0-9.]*\\)</string>.*#\\1#p' "$a/Contents/Info.plist")\n{self.answers()}""")
             self.stub("osascript", f"""rm -f "{self.running}"; kill -9 $(cat "{self.root}/pid")""")
+            command = self.home / ".local/bin/t3"
+            command.parent.mkdir(parents=True)
+            (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True)
+            command.symlink_to(self.home / ".t3/bin/t3")
             for name in ("codesign", "security", "xattr"):
                 self.stub(name, "exit 0")
             self.stub("pgrep", "exit 1")  # a real password window of macOS is not the business of the tests
@@ -342,7 +346,17 @@ def the_newest_or_the_named_release(w):
 @test
 def too_little_disk_stops_before_the_download(w):
     assert w.run(TX_SWITCH_TEST='{"unpacked": 1000000000000000}') == 1 and w.old and not w.got and not w.backups
-    assert "GB free" in w.last and "GB needed" in w.last
+    assert "GB free" in w.last and "GB needed. Nothing was changed" in w.last
+
+@test
+def a_disk_that_fills_up_meanwhile_stops_before_any_change(w):
+    # The first looks find room. While the package is unpacked, the chats grow beyond any disk, on paper.
+    tool, chats = "ditto" if MAC else "tar", w.data / "statev2.sqlite"
+    size = chats.stat().st_size
+    w.stub(tool, f"""{shutil.which(tool)} "$@" || exit 1; "{sys.executable}" -c "import os; os.truncate('{chats}', 8 * 10**12)" """)
+    assert w.run() == 1 and "GB needed. Nothing was changed" in w.last, w.last
+    os.truncate(chats, size)
+    assert w.old and not list(w.kit.glob("*/reserve")) and not list(w.kit.glob("*/new"))
 
 @test
 def inside_T3_it_refuses(w):
@@ -383,6 +397,29 @@ def back_and_forth(w):
     assert w.run("back") == 0 and w.old and (w.data / "settings.json").read_text() == "before"
     assert w.run("back") == 1 and w.old and "no switch to undo" in w.last
     assert w.run() == 0 and w.new and w.backups == 2
+
+@test
+def the_command_tx_comes_and_goes_with_TX(w):
+    tx = w.home / ".local/bin/tx"
+    assert w.run() == 0 and w.new and os.readlink(tx) == "t3"
+    assert w.run("back") == 0 and w.old and not os.path.lexists(tx)
+    tx.write_text("somebody else's")
+    assert w.run() == 0 and w.new and w.run("back") == 0 and w.old and tx.read_text() == "somebody else's"
+
+@test
+def a_folder_of_commands_that_cannot_change_costs_only_the_short_name(w):
+    if not MAC:
+        return "SKIP  the service has its launcher in it"
+    folder = w.home / ".local/bin"
+    folder.chmod(0o555)
+    try:
+        assert w.run() == 0 and w.new and "tx could not be made" in w.last and w.run("back") == 0 and w.old
+        folder.chmod(0o755)
+        assert w.run() == 0 and w.new and (folder / "tx").is_symlink()
+        folder.chmod(0o555)
+        assert w.run("back") == 0 and w.old and "tx could not be removed" in w.last and w.run() == 0 and w.new
+    finally:
+        folder.chmod(0o755)
 
 @test
 def back_without_the_internet(w):
@@ -494,7 +531,34 @@ def TX_waits_while_macOS_asks_for_the_password(w):
         w.write("insert into auth_sessions values('desktop-bootstrap',strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
         (w.root / "no-window").unlink()
     threading.Thread(target=answer, daemon=True).start()
-    assert w.run() == 0 and w.new and "answer it" in w.last, w.last
+    assert w.run() == 0 and w.new and "click Always Allow. Waiting for that, up to 15 more minutes" in w.last, w.last
+
+@test
+def a_question_of_macOS_on_the_way_back_says_what_to_click(w):
+    if not MAC:
+        return "SKIP  only a Mac asks"
+    assert w.run() == 0 and "control T3 Code (Beta), click Allow" in w.last
+    subprocess.run(["open", w.root / "Applications/TX.app"], env=w.env, check=True)
+    w.stub("pgrep", "exit 0")
+    real = (w.bin / "osascript").read_text().split("\n", 1)[1]
+    w.stub("osascript", f"{real}\nexit 1")  # macOS does not let the window control TX
+    opens = (w.bin / "open").read_text().split("\n", 1)[1]
+    w.stub("open", f"(sleep 3\n{opens}\n) >/dev/null 2>&1 &")
+    assert w.run("back") == 0 and w.old, w.last
+    assert "click Deny: TX closes anyway" in w.last and "press Cmd-Q" not in w.last, w.last
+    # TX is gone, its question can still be there. T3 Code opens without that answer.
+    assert "With the small TX icon on it, click Deny. With the icon of T3 Code" in w.last.split("closes anyway")[1], w.last
+    assert "Safe Storage" not in w.last, w.last
+
+@test
+def an_app_that_macOS_does_not_let_the_window_close_is_closed_by_hand(w):
+    if not MAC:
+        return "SKIP  only a Mac asks"
+    assert w.run() == 0
+    subprocess.run(["open", w.root / "Applications/TX.app"], env=w.env, check=True)
+    real = (w.bin / "osascript").read_text().split("\n", 1)[1]
+    w.stub("osascript", f"{real}\nexit 1")
+    assert w.run("back") == 0 and w.old and "press Cmd-Q" in w.last and "click Deny" not in w.last, w.last
 
 @test
 def a_way_back_that_fails_says_what_to_do(w):
