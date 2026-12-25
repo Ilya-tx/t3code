@@ -33,6 +33,19 @@ const screen = (name) =>
     "-x",
     NodePath.join(shots, `${++picture}-screen-${name}.png`),
   ]);
+/** Ends the check. What the apps wrote down goes with the pictures. */
+function finish() {
+  const logs = NodePath.join(home, ".t3/userdata/logs");
+  if (NodeFS.existsSync(logs))
+    NodeFS.cpSync(logs, NodePath.join(shots, "logs"), { recursive: true });
+  process.exit(failed ? 1 : 0);
+}
+// A page that never answers would otherwise hold the Mac until the job runs out.
+setTimeout(() => {
+  screen("too-slow");
+  expect("done within 40 minutes", false);
+  finish();
+}, 40 * 60_000);
 const dialogOpen = () => NodeChildProcess.spawnSync("pgrep", ["-x", "SecurityAgent"]).status === 0;
 const debug = ["--args", "--remote-debugging-port=9333"];
 
@@ -74,8 +87,12 @@ const quit = (id) => {
     timeout: 30_000,
   });
 };
-const running = (app) =>
-  NodeChildProcess.spawnSync("pgrep", ["-f", `${app}/Contents/MacOS/`]).status === 0;
+/** The numbers of an app's own processes. */
+const processes = (app) =>
+  NodeChildProcess.spawnSync("pgrep", ["-f", `${app}/Contents/MacOS/`], { encoding: "utf8" })
+    .stdout.split("\n")
+    .filter(Boolean);
+const running = (app) => processes(app).length > 0;
 const plist = (app, key) =>
   NodeChildProcess.execFileSync("plutil", ["-extract", key, "raw", `${app}/Contents/Info.plist`], {
     encoding: "utf8",
@@ -194,10 +211,17 @@ const signIn = (from) =>
     from.evaluate(() => window.desktopBridge.getConnectionCatalog()),
     sleep(20_000).then(() => "no answer in 20 s"),
   ]);
-/** The list of chats is there, and no error page. */
+/** The project and a chat are on the screen, and no error page. */
 async function works(page) {
-  const text = await page.evaluate(() => document.body.innerText);
-  return !text.includes("Something went wrong") && text.includes("check-project");
+  let text = "";
+  for (let i = 0; i < 20 && !text.includes("check-chat-1"); i++) {
+    text = await page.evaluate(() => document.body.innerText);
+    await sleep(1000);
+  }
+  return (
+    ["check-project", "check-chat-1"].every((name) => text.includes(name)) &&
+    !text.includes("Something went wrong")
+  );
 }
 
 const oldApp = `/Applications/${NodeFS.readdirSync("/Applications").find((entry) => entry.startsWith("T3"))}`;
@@ -350,10 +374,12 @@ try {
     const code = await swapped;
     clearInterval(watch);
     clearInterval(disk);
-    say(
-      `disk for ${name}: ${gigabytes(free - least)} at the most,`,
-      gigabytes(free - freeDisk()),
-      "after it",
+    // As room() in tx_switch.py counts it: the program, a quarter of the chats, the reserve. Then its margin.
+    const needs = 1.2e9 + NodeFS.statSync(database).size / 4;
+    expect(
+      `${name} fits in the room it asks for`,
+      free - least < needs + 2.8e9,
+      `${gigabytes(free - least)} at the most, ${gigabytes(needs)} without the margin; ${gigabytes(free - freeDisk())} after it`,
     );
     screen(`after-${name}`);
     return code;
@@ -371,7 +397,7 @@ try {
     broken === 1 && log.includes("FAILED: rehearsed failure"),
     `exit ${broken}`,
   );
-  expect("the way back says what to click", log.includes("Click Deny there"));
+  expect("the way back says what to click", log.includes("click Deny: TX closes anyway"));
   expect(
     "the old app is back in its place",
     NodeFS.existsSync(oldApp) && !NodeFS.existsSync(newApp),
@@ -419,7 +445,7 @@ try {
   ({ browser, page } = await connect("tx"));
   await look(page, "tx");
   expect("window title", (await page.title()).includes("TX"), await page.title());
-  expect("the TX window shows the project", await works(page));
+  expect("the TX window shows the project and a chat", await works(page));
   const read = await signIn(page);
   expect("saved sign-in opens in TX", holds(read), String(read).slice(0, 80));
   expect("TX has the chats", chats() === before, chats());
@@ -474,6 +500,7 @@ try {
   say("update state", JSON.stringify(now).slice(0, 500));
   expect("update downloads", now.status === "downloaded");
   await look(page, "update-ready");
+  const earlier = processes(newApp);
   await page.evaluate((v) => void window.desktopBridge.installUpdate(v), second).catch(() => {});
   await browser.close().catch(() => {});
   const installed = () => {
@@ -485,13 +512,16 @@ try {
   };
   for (let i = 0; i < 60 && installed() !== second; i++) await sleep(1000);
   expect("update installs", installed() === second, installed());
-  let relaunched = false;
-  for (let i = 0; i < 40 && !relaunched; i++) {
-    relaunched = running(newApp);
+  // The new version answers, or at least a new process waits for the password.
+  const again = () => dialogOpen() && processes(newApp).some((id) => !earlier.includes(id));
+  let answer = "";
+  for (let i = 0; i < 90 && answer !== second; i++) {
+    answer = await answering();
     await sleep(1000);
   }
+  const relaunched = installed() === second && (answer === second || again());
+  expect("app starts again by itself", relaunched, answer);
   await sleep(10_000);
-  expect("app starts again by itself", relaunched);
   screen("after-update");
   // The update has a signature that macOS does not know yet, so it may ask again. This is the answer.
   say("macOS asks for the password after the update:", dialogOpen() ? "yes" : "no");
@@ -502,17 +532,15 @@ try {
   NodeChildProcess.execFileSync("open", [newApp, ...debug]);
   ({ browser, page } = await connect("updated"));
   await look(page, "updated");
-  const again = await signIn(page);
-  expect("saved sign-in opens after the update", holds(again), String(again).slice(0, 80));
+  const still = await signIn(page);
+  expect("saved sign-in opens after the update", holds(still), String(still).slice(0, 80));
   expect("the new version runs", (await answering()) === second, await answering());
   expect("the chats are there after the update", chats() === before, chats());
-  expect("the updated window shows the project", await works(page));
+  expect("the updated window shows the project and a chat", await works(page));
   await browser.close();
   server.close();
 } catch (error) {
   screen("error");
   expect("run", false, String(error?.stack ?? error).slice(0, 800));
 }
-const logs = NodePath.join(home, ".t3/userdata/logs");
-if (NodeFS.existsSync(logs)) NodeFS.cpSync(logs, NodePath.join(shots, "logs"), { recursive: true });
-process.exit(failed ? 1 : 0);
+finish();

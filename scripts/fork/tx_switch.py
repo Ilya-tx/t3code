@@ -269,7 +269,12 @@ def asked():
     return MAC and subprocess.run(["pgrep", "-x", "SecurityAgent"], capture_output=True).returncode == 0
 
 
-ANSWER = 'macOS shows a password window. If it says "t3code Safe Storage", type your Mac password there and click Always Allow'
+def answer():
+    """What to click. On the way back the window can still be the one that TX opened."""
+    shows = "macOS shows a password window, perhaps behind another question. "
+    if BOX.new_app.exists():
+        return shows + 'If it says "t3code Safe Storage", type your Mac password there and click Always Allow'
+    return shows + "With the small TX icon on it, click Deny. With the icon of T3 Code, type your Mac password and click Always Allow"
 
 
 def wait(what, test, seconds, asking=0):
@@ -286,7 +291,7 @@ def wait(what, test, seconds, asking=0):
         if first or spent - told >= 60:
             told, left = spent, math.ceil((seconds - spent) / 60)
             left = f"up to {left} more minute{'s' if left > 1 else ''}"
-            say(f"{ANSWER}. Waiting for that, {left}" if first or question and asked() else f"still waiting, {left}: {what}")
+            say(f"{answer()}. Waiting for that, {left}" if first or question and asked() else f"still waiting, {left}: {what}")
         time.sleep(1)
     raise Stop(f"{what}: nothing after {time.time() - began:.0f}s")
 
@@ -511,11 +516,12 @@ class Mac:
             if self.pids(app):
                 say(f"closing {app.stem}. If macOS asks whether this window may control {app.stem}, click Allow")
                 if force and asked():
-                    say(f"a password window of macOS holds {app.stem} up. Click Deny there: {app.stem} closes anyway. Without a click this goes on by itself, in up to 5 minutes")
+                    say(f"macOS shows a password window, perhaps behind another question, and {app.stem} waits for it. With the small {app.stem} icon on it, click Deny: {app.stem} closes anyway. Without a click this goes on by itself, in up to 5 minutes")
                 try:
                     run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', timeout=120)
                 except (Stop, subprocess.TimeoutExpired):
-                    say(f"{app.stem} has not closed yet. You can close it yourself: click it and press Cmd-Q")
+                    if not asked():
+                        say(f"{app.stem} has not closed yet. You can close it yourself: click it and press Cmd-Q")
         gone = lambda: not any(self.pids(a) for a in apps)
         closed = lambda: gone() and (not held() or (force and only_readers()))
         try:

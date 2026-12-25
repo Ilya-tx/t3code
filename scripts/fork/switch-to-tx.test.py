@@ -542,8 +542,23 @@ def a_question_of_macOS_on_the_way_back_says_what_to_click(w):
     w.stub("pgrep", "exit 0")
     real = (w.bin / "osascript").read_text().split("\n", 1)[1]
     w.stub("osascript", f"{real}\nexit 1")  # macOS does not let the window control TX
+    opens = (w.bin / "open").read_text().split("\n", 1)[1]
+    w.stub("open", f"(sleep 3\n{opens}\n) >/dev/null 2>&1 &")
     assert w.run("back") == 0 and w.old, w.last
-    assert "Click Deny there: TX closes anyway" in w.last and "press Cmd-Q" in w.last, w.last
+    assert "click Deny: TX closes anyway" in w.last and "press Cmd-Q" not in w.last, w.last
+    # TX is gone, its question can still be there. T3 Code opens without that answer.
+    assert "With the small TX icon on it, click Deny. With the icon of T3 Code" in w.last.split("closes anyway")[1], w.last
+    assert "Safe Storage" not in w.last, w.last
+
+@test
+def an_app_that_macOS_does_not_let_the_window_close_is_closed_by_hand(w):
+    if not MAC:
+        return "SKIP  only a Mac asks"
+    assert w.run() == 0
+    subprocess.run(["open", w.root / "Applications/TX.app"], env=w.env, check=True)
+    real = (w.bin / "osascript").read_text().split("\n", 1)[1]
+    w.stub("osascript", f"{real}\nexit 1")
+    assert w.run("back") == 0 and w.old and "press Cmd-Q" in w.last and "click Deny" not in w.last, w.last
 
 @test
 def a_way_back_that_fails_says_what_to_do(w):
