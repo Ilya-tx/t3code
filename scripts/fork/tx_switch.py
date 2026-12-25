@@ -520,7 +520,7 @@ class Mac:
                 try:
                     run("osascript", "-e", f'tell application id "{self.info(app)["CFBundleIdentifier"]}" to quit', timeout=120)
                 except (Stop, subprocess.TimeoutExpired):
-                    if not asked():
+                    if not (force and asked()):
                         say(f"{app.stem} has not closed yet. You can close it yourself: click it and press Cmd-Q")
         gone = lambda: not any(self.pids(a) for a in apps)
         closed = lambda: gone() and (not held() or (force and only_readers()))
