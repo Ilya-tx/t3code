@@ -346,7 +346,17 @@ def the_newest_or_the_named_release(w):
 @test
 def too_little_disk_stops_before_the_download(w):
     assert w.run(TX_SWITCH_TEST='{"unpacked": 1000000000000000}') == 1 and w.old and not w.got and not w.backups
-    assert "GB free" in w.last and "GB needed" in w.last
+    assert "GB free" in w.last and "GB needed. Nothing was changed" in w.last
+
+@test
+def a_disk_that_fills_up_meanwhile_stops_before_any_change(w):
+    # The first looks find room. While the package is unpacked, the chats grow beyond any disk, on paper.
+    tool, chats = "ditto" if MAC else "tar", w.data / "statev2.sqlite"
+    size = chats.stat().st_size
+    w.stub(tool, f"""{shutil.which(tool)} "$@" || exit 1; "{sys.executable}" -c "import os; os.truncate('{chats}', 8 * 10**12)" """)
+    assert w.run() == 1 and "GB needed. Nothing was changed" in w.last, w.last
+    os.truncate(chats, size)
+    assert w.old and not list(w.kit.glob("*/reserve")) and not list(w.kit.glob("*/new"))
 
 @test
 def inside_T3_it_refuses(w):
@@ -401,10 +411,13 @@ def a_folder_of_commands_that_cannot_change_costs_only_the_short_name(w):
     if not MAC:
         return "SKIP  the service has its launcher in it"
     folder = w.home / ".local/bin"
-    assert w.run() == 0 and w.new
     folder.chmod(0o555)
     try:
-        assert w.run("back") == 0 and w.old and w.run() == 0 and w.new and w.run("back") == 0 and w.old
+        assert w.run() == 0 and w.new and "tx could not be made" in w.last and w.run("back") == 0 and w.old
+        folder.chmod(0o755)
+        assert w.run() == 0 and w.new and (folder / "tx").is_symlink()
+        folder.chmod(0o555)
+        assert w.run("back") == 0 and w.old and "tx could not be removed" in w.last and w.run() == 0 and w.new
     finally:
         folder.chmod(0o755)
 
@@ -518,7 +531,19 @@ def TX_waits_while_macOS_asks_for_the_password(w):
         w.write("insert into auth_sessions values('desktop-bootstrap',strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
         (w.root / "no-window").unlink()
     threading.Thread(target=answer, daemon=True).start()
-    assert w.run() == 0 and w.new and "answer it" in w.last, w.last
+    assert w.run() == 0 and w.new and "click Always Allow. Waiting for that, up to 15 more minutes" in w.last, w.last
+
+@test
+def a_question_of_macOS_on_the_way_back_says_what_to_click(w):
+    if not MAC:
+        return "SKIP  only a Mac asks"
+    assert w.run() == 0 and "control T3 Code (Beta), click Allow" in w.last
+    subprocess.run(["open", w.root / "Applications/TX.app"], env=w.env, check=True)
+    w.stub("pgrep", "exit 0")
+    real = (w.bin / "osascript").read_text().split("\n", 1)[1]
+    w.stub("osascript", f"{real}\nexit 1")  # macOS does not let the window control TX
+    assert w.run("back") == 0 and w.old, w.last
+    assert "Click Deny there: TX closes anyway" in w.last and "press Cmd-Q" in w.last, w.last
 
 @test
 def a_way_back_that_fails_says_what_to_do(w):
